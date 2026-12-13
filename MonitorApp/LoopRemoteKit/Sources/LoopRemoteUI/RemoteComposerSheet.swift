@@ -4,14 +4,17 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Shared Gemini iOS-style floating frosted-glass capsule input used across
-/// both the full-screen task composer and the task detail reply dock.
-struct RemoteGeminiInputBar: View {
+/// Genuine iOS 26 / 27 Liquid Glass bottom input bar powered by `GlassEffectContainer`,
+/// `.glassEffect(.regular.interactive())`, and `.buttonStyle(.glassProminent)`.
+/// Designed to be hosted inside `.safeAreaBar(edge: .bottom)` for native scroll-edge
+/// feathering and 120Hz UIKit keyboard tracking.
+struct RemoteNativeGlassInputBar: View {
     let placeholder: String
     @Binding var text: String
     var isFocused: FocusState<Bool>.Binding
     var isSubmitting: Bool = false
-    var leadingIcon: String? = "plus"
+    var leadingIcon: String? = nil
+    var leadingAccessibilityLabel: String = "Options"
     var leadingActive: Bool = false
     var onLeadingTap: (() -> Void)? = nil
     let onSend: () -> Void
@@ -21,84 +24,70 @@ struct RemoteGeminiInputBar: View {
     }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            if let leadingIcon, let onLeadingTap {
-                Button {
-                    triggerLightHaptic()
-                    onLeadingTap()
-                } label: {
-                    Image(systemName: leadingIcon)
-                        .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(leadingActive ? LoopPalette.accent : Color.primary.opacity(0.75))
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.plain)
-            }
-
-            TextField(placeholder, text: $text, axis: .vertical)
-                .font(.system(size: 16))
-                .foregroundStyle(.primary)
-                .lineLimit(1...5)
-                .focused(isFocused)
-                .padding(.vertical, 6)
-                .padding(.leading, leadingIcon == nil ? 6 : 0)
-
-            Button {
-                guard canSend else { return }
-                onSend()
-            } label: {
-                Group {
-                    if isSubmitting {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(0.75)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(canSend ? Color.white : Color.secondary)
+        GlassEffectContainer(spacing: 8) {
+            HStack(alignment: .bottom, spacing: 8) {
+                if let leadingIcon, let onLeadingTap {
+                    Button {
+                        RemoteHaptics.lightImpact()
+                        onLeadingTap()
+                    } label: {
+                        Image(systemName: leadingIcon)
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(leadingActive ? LoopPalette.accent : Color.primary)
+                            .frame(width: 24, height: 24)
                     }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .clipShape(Circle())
+                    .accessibilityLabel(leadingAccessibilityLabel)
                 }
-                .frame(width: 32, height: 32)
-                .background(
-                    Circle()
-                        .fill(canSend ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.primary.opacity(0.07))
-                )
+
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(placeholder, text: $text, axis: .vertical)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1...5)
+                        .focused(isFocused)
+                        .padding(.leading, 10)
+                        .padding(.vertical, 6)
+
+                    Button {
+                        guard canSend else { return }
+                        onSend()
+                    } label: {
+                        Group {
+                            if isSubmitting {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 14, weight: .bold))
+                            }
+                        }
+                        .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.circle)
+                    .clipShape(Circle())
+                    .tint(canSend ? LoopPalette.accent : Color.secondary.opacity(0.35))
+                    .disabled(!canSend)
+                    .accessibilityLabel("Send")
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22, style: .continuous))
             }
-            .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.90))
-            .disabled(!canSend)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RemoteLiquidGlassSurface(
-                shape: RoundedRectangle(cornerRadius: 28, style: .continuous),
-                tintOpacity: 0.05,
-                materialOpacity: 0.62,
-                shadowRadius: 18,
-                shadowY: 7
-            )
-        )
-        .animation(RemoteMotion.press, value: canSend)
-    }
-
-    private var surfaceFill: Color {
-        #if os(iOS)
-        Color(uiColor: .systemBackground)
-        #else
-        LoopPalette.surface
-        #endif
-    }
-
-    private func triggerLightHaptic() {
-        #if os(iOS)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        #endif
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
     }
 }
 
-/// Full-screen Gemini iOS-inspired task composer:
-/// instant keyboard focus, ambient glow, centered Loop mark & prompt headline,
-/// automatic hub/Skills routing (all tasks dispatched as `auto`), and unified Gemini glass input capsule.
+/// Native iOS 26 / 27 task composer sheet:
+/// - Presented via standard `.sheet` for receding parent parallax & drag-to-dismiss
+/// - Native `NavigationStack` toolbar (`Button(role: .close)` + Read-Only toggle)
+/// - Native `.safeAreaBar(edge: .bottom)` Liquid Glass input capsule with automatic Hub routing.
 public struct RemoteComposerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: RemoteHubStore
@@ -116,157 +105,115 @@ public struct RemoteComposerSheet: View {
         self.store = store
     }
 
+    private var hasDraftContent: Bool {
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public var body: some View {
-        ZStack {
-            canvasBackground.ignoresSafeArea()
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    Spacer(minLength: 40)
 
-            RadialGradient(
-                colors: [
-                    LoopPalette.accent.opacity(0.16),
-                    Color.blue.opacity(0.08),
-                    Color.clear,
-                ],
-                center: UnitPoint(x: 0.5, y: 0.88),
-                startRadius: 20,
-                endRadius: 340
-            )
-            .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                topChrome
-
-                Spacer(minLength: 16)
-
-                VStack(spacing: 14) {
-                    LoopRemoteMark(size: 48, flat: false)
+                    LoopRemoteMark(size: 52, flat: false)
 
                     Text("接下来推进什么任务？")
-                        .font(.system(size: 25, weight: .semibold))
-                        .tracking(-0.3)
+                        .font(.title3.weight(.semibold))
                         .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 24)
 
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.system(size: 13))
-                        .foregroundStyle(LoopPalette.error)
-                        .padding(.top, 12)
-                        .padding(.horizontal, 24)
-                }
+                    if readOnly {
+                        Label("Read-Only Audit Mode", systemImage: "lock.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(LoopPalette.warning)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(LoopPalette.warning.opacity(0.12)))
+                            .transition(.scale.combined(with: .opacity))
+                    }
 
-                Spacer(minLength: 20)
-
-                VStack(spacing: 10) {
                     if showTitleField {
-                        TextField("可选任务标题…", text: $title)
-                            .font(.system(size: 14.5, weight: .medium))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
+                        TextField("可选任务标题（6–16 字动词开头）", text: $title)
+                            .font(.subheadline)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
                             .background(
-                                Capsule()
-                                    .fill(.ultraThinMaterial)
-                                    .overlay(Capsule().fill(surfaceFill.opacity(0.68)))
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(RemoteSemanticSurface.elevatedCard)
                             )
                             .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                             )
-                            .padding(.horizontal, 18)
+                            .padding(.horizontal, 20)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
 
-                    RemoteGeminiInputBar(
-                        placeholder: "派发任务给 Loop…",
-                        text: $prompt,
-                        isFocused: $promptFocused,
-                        isSubmitting: isSubmitting,
-                        leadingIcon: showTitleField ? "textformat.abc" : "plus",
-                        leadingActive: showTitleField,
-                        onLeadingTap: {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                showTitleField.toggle()
-                            }
-                        },
-                        onSend: {
-                            Task { await dispatch() }
-                        }
-                    )
-                    .padding(.horizontal, 16)
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(LoopPalette.error)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
                 }
-                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(RemoteSemanticSurface.groupedCanvas.ignoresSafeArea())
+            .navigationTitle("New Task")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(role: .close) {
+                        dismiss()
+                    }
+                }
+
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        RemoteHaptics.lightImpact()
+                        withAnimation(RemoteMotion.snappy) {
+                            readOnly.toggle()
+                        }
+                    } label: {
+                        Label(
+                            readOnly ? "Read-Only On" : "Read-Only Off",
+                            systemImage: readOnly ? "lock.fill" : "lock.open"
+                        )
+                    }
+                    .tint(readOnly ? LoopPalette.warning : nil)
+                }
+            }
+            .safeAreaBar(edge: .bottom) {
+                RemoteNativeGlassInputBar(
+                    placeholder: "派发任务给 Loop…",
+                    text: $prompt,
+                    isFocused: $promptFocused,
+                    isSubmitting: isSubmitting,
+                    leadingIcon: showTitleField ? "textformat.abc" : "plus",
+                    leadingAccessibilityLabel: "Toggle optional title",
+                    leadingActive: showTitleField,
+                    onLeadingTap: {
+                        withAnimation(RemoteMotion.snappy) {
+                            showTitleField.toggle()
+                        }
+                    },
+                    onSend: {
+                        Task { await dispatch() }
+                    }
+                )
             }
         }
+        .interactiveDismissDisabled(hasDraftContent && !isSubmitting)
         .onAppear {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 promptFocused = true
             }
         }
-    }
-
-    // MARK: - Top Bar
-
-    private var topChrome: some View {
-        HStack {
-            Button {
-                triggerLightHaptic()
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 40, height: 40)
-                    .background(LinearGlassCircle())
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            Text("Loop")
-                .font(.system(size: 16.5, weight: .semibold))
-                .foregroundStyle(.primary)
-
-            Spacer()
-
-            Button {
-                triggerLightHaptic()
-                withAnimation(.snappy(duration: 0.2)) {
-                    readOnly.toggle()
-                }
-            } label: {
-                Image(systemName: readOnly ? "lock.fill" : "lock.open")
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(readOnly ? LoopPalette.warning : Color.primary)
-                    .frame(width: 40, height: 40)
-                    .background(LinearGlassCircle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Read-only mode")
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 10)
-    }
-
-    private var canvasBackground: Color {
-        #if os(iOS)
-        Color(uiColor: .systemBackground)
-        #else
-        LoopPalette.canvas
-        #endif
-    }
-
-    private var surfaceFill: Color {
-        #if os(iOS)
-        Color(uiColor: .systemBackground)
-        #else
-        LoopPalette.surface
-        #endif
-    }
-
-    private func triggerLightHaptic() {
-        #if os(iOS)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        #endif
     }
 
     private func dispatch() async {
@@ -276,8 +223,6 @@ public struct RemoteComposerSheet: View {
 
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Always dispatch with `node: nil` (Auto) so the Loop Hub routes
-        // automatically according to workspace & Skills rules.
         let req = RemoteSubmitTaskRequest(
             title: cleanTitle.isEmpty ? nil : cleanTitle,
             prompt: cleanPrompt,
@@ -286,11 +231,10 @@ public struct RemoteComposerSheet: View {
         )
         do {
             _ = try await store.submitTask(req)
-            #if os(iOS)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            #endif
+            RemoteHaptics.success()
             dismiss()
         } catch {
+            RemoteHaptics.error()
             errorMessage = error.localizedDescription
         }
     }
