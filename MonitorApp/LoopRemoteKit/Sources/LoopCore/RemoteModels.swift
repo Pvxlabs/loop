@@ -724,7 +724,8 @@ public enum RemoteTranscriptBuilder {
 
     public static func build(
         from messages: [RemoteActivityMessage],
-        isTerminal: Bool = false
+        isTerminal: Bool = false,
+        hasBlocker: Bool = false
     ) -> RemoteTranscriptSnapshot {
         let ordered = messages.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
         var prompts: [String] = []
@@ -787,7 +788,7 @@ public enum RemoteTranscriptBuilder {
             }
         }
 
-        let filteredActions = (isTerminal && !assistants.isEmpty)
+        let filteredActions = (hasBlocker || (isTerminal && !assistants.isEmpty))
             ? rawActions.filter { $0.kind != .error }
             : rawActions
         let coalesced = coalesceActions(filteredActions)
@@ -836,7 +837,7 @@ public enum RemoteTranscriptBuilder {
             case .tool:
                 label = runCount == 1 ? (unique.first.map { "Used \($0)" } ?? "Used 1 tool") : "Used \(runCount) tools"
             case .error:
-                label = runCount == 1 ? "Tool error" : "\(runCount) tool errors"
+                label = runCount == 1 ? "Error" : "\(runCount) errors"
             }
             let detail = (kind == .tool && runCount == 1) ? nil : (kind == .thinking ? unique.last.map { clip($0, limit: 88) } : joined)
             items.append(RemoteExecutionFeedItem(id: runID, kind: kind, label: label, detail: detail))

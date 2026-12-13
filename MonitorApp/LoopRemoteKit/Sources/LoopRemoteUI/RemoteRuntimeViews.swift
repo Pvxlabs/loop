@@ -79,12 +79,12 @@ struct RemoteRuntimeBarView: View {
                 isExpanded.toggle()
             }
         } label: {
-            HStack(spacing: 7) {
-                LinearStatusGlyph(status: task.remoteStatus, size: 13)
+            HStack(spacing: 8) {
+                LinearStatusGlyph(status: task.remoteStatus, size: 14)
 
                 if !experimentJobs.isEmpty {
                     Text("EXP")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(LoopPalette.accent)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
@@ -92,7 +92,7 @@ struct RemoteRuntimeBarView: View {
                 }
 
                 Text(shortTitle)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -100,16 +100,16 @@ struct RemoteRuntimeBarView: View {
                 Spacer(minLength: 2)
 
                 Text(elapsedLabel)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
+                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                     .foregroundStyle(.secondary)
 
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(isExpanded ? 180 : 0))
             }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
+            .padding(.horizontal, 14)
+            .frame(height: 44)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

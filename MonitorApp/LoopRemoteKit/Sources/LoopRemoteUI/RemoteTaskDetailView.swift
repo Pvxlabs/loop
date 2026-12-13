@@ -51,7 +51,8 @@ public struct RemoteTaskDetailView: View {
     private var transcript: RemoteTranscriptSnapshot {
         RemoteTranscriptBuilder.build(
             from: activityMessages,
-            isTerminal: !task.remoteStatus.isLive
+            isTerminal: !task.remoteStatus.isLive,
+            hasBlocker: task.blocker != nil
         )
     }
 
@@ -210,17 +211,17 @@ public struct RemoteTaskDetailView: View {
     // MARK: - Restored Loop macOS-Style Floating Top Bar (Genuine iOS 27 Liquid Glass)
 
     private var floatingTopMasterBar: some View {
-        GlassEffectContainer(spacing: 8) {
+        GlassEffectContainer(spacing: 10) {
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Button {
                         RemoteHaptics.lightImpact()
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -233,9 +234,9 @@ public struct RemoteTaskDetailView: View {
                         detailMenuItems
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
                     .glassEffect(.regular.interactive(), in: .circle)
@@ -248,9 +249,9 @@ public struct RemoteTaskDetailView: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 4)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 0)
+        .padding(.bottom, 4)
     }
 
     @ViewBuilder

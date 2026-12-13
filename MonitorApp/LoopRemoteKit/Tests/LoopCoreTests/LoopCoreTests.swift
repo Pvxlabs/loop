@@ -250,6 +250,23 @@ final class LoopCoreTests: XCTestCase {
         XCTAssertFalse(snap.executionFeed.contains(where: { $0.label.lowercased().contains("tool result") || $0.label.lowercased().contains("tool error") }))
         XCTAssertEqual(snap.assistantEntries.count, 1)
         XCTAssertEqual(snap.assistantEntries[0].markdown, "已完成三处标度归一化与撤单修复。")
+
+        // When a failed task already presents a blocker card, suppress duplicate provider error noise in EXECUTION.
+        let blockedSnap = RemoteTranscriptBuilder.build(
+            from: [
+                RemoteActivityMessage(
+                    id: "err_1",
+                    ordinal: 1,
+                    kind: "error",
+                    text: "Provider error · PROVIDER_START_TIMEOUT",
+                    itemType: "error",
+                    isError: true
+                )
+            ],
+            isTerminal: true,
+            hasBlocker: true
+        )
+        XCTAssertTrue(blockedSnap.executionFeed.isEmpty)
     }
 
     func testRemoteHubClientArchivesAndActivityRoutes() async throws {
