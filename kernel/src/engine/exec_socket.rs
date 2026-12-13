@@ -149,7 +149,7 @@ pub fn try_invoke(socket_path: &Path, method: &str, arguments: &Value) -> Option
     if !socket_path.exists() {
         return None;
     }
-    let mut stream = UnixStream::connect(socket_path).ok()?;
+    let mut stream = connect_with_brief_retry(socket_path)?;
     let read_timeout = if method == "loop_ask_user" {
         ASK_USER_READ_TIMEOUT_SECS
     } else {
@@ -187,6 +187,28 @@ pub fn try_invoke(socket_path: &Path, method: &str, arguments: &Value) -> Option
             .to_owned();
         Some(Err(code))
     }
+}
+
+/// Bridge transient (~100-250ms) `loop-engine` LaunchAgent/systemd restarts when
+/// `engine-exec.sock` was already present on disk so `loop-mcp` does not drop
+/// into sandboxed fallback mid-restart. Costs 0ms when no socket exists.
+fn connect_with_brief_retry(socket_path: &Path) -> Option<UnixStream> {
+    for attempt in 0..4 {
+        match UnixStream::connect(socket_path) {
+            Ok(stream) => return Some(stream),
+            Err(err)
+                if attempt < 3
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn handle_client(

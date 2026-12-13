@@ -52,6 +52,7 @@ fn registry_exposes_nine_tools_with_wait_and_event_defaults() {
             "loop_memory_read",
             "loop_memory_write",
             "loop_memory_sync",
+            "loop_memory_learn",
             "loop_cruise_list",
             "loop_cruise_run",
             "loop_memory_edit",
@@ -183,6 +184,7 @@ fn parent_task_context_and_full_result_are_returned() {
             tmux_tag: None,
             continue_session: false,
             capsule_id: None,
+            callback_chat: None,
         })
         .unwrap();
     store
@@ -314,6 +316,7 @@ fn continue_session_validates_parent_and_provider() {
             tmux_tag: None,
             continue_session: false,
             capsule_id: None,
+            callback_chat: None,
         })
         .unwrap();
     assert_eq!(
@@ -378,6 +381,7 @@ fn continue_session_submits_without_upstream_header() {
             tmux_tag: None,
             continue_session: false,
             capsule_id: None,
+            callback_chat: None,
         })
         .unwrap();
     assert!(store.claim(&parent.task_ref, "exe_parent").unwrap());
@@ -446,6 +450,7 @@ fn submit_queued(store: &Store, workspace: &str) -> String {
             tmux_tag: None,
             continue_session: false,
             capsule_id: None,
+            callback_chat: None,
         })
         .unwrap()
         .task_ref
@@ -789,10 +794,13 @@ fn send_input_requires_approval_and_a_live_pane() {
 #[test]
 fn engine_status_reports_queue_concurrency_and_workspaces() {
     let (dir, store, surface) = setup();
-    let workspace = dir.path().to_string_lossy().into_owned();
-    let running = submit_queued(&store, &workspace);
+    let canonical_ws = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let running = submit_queued(&store, &canonical_ws);
     assert!(store.claim(&running, "exe_running").unwrap());
-    let _queued = submit_queued(&store, &workspace);
+    let _queued = submit_queued(&store, &canonical_ws);
 
     let status = surface.invoke("loop_engine_status", &json!({})).unwrap();
     assert_eq!(status["host"], "p620");
@@ -803,7 +811,7 @@ fn engine_status_reports_queue_concurrency_and_workspaces() {
     assert_eq!(status["providers"][0]["provider"], "claude");
     assert_eq!(status["providers"][1]["provider"], "agy");
     assert!(status["providers"][0]["available"].is_null());
-    assert_eq!(status["active_workspaces"][0], workspace);
+    assert_eq!(status["active_workspaces"][0], canonical_ws);
 }
 
 #[test]

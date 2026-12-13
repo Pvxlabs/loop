@@ -8,7 +8,8 @@
 //! via `loop_exec_read` or stopped cleanly via `loop_exec_stop`.
 
 use crate::engine::{Result, model, projection};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -21,13 +22,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Maximum command length accepted by `loop_exec`.
 pub const MAX_COMMAND_BYTES: usize = 32 * 1024;
 /// Default synchronous wait budget before handing back a background `exec_id`.
-pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Kept safely below desktop MCP client ~30s tool-call timeouts (`CLIENT_TIMEOUT`).
+pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 /// Maximum synchronous wait budget.
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
 /// Maximum long-poll wait in `loop_exec_read`.
@@ -51,6 +53,19 @@ pub struct ExecRequest {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedExecMeta {
+    exec_id: String,
+    pid: u32,
+    pgid: i32,
+    log_path: String,
+    started_epoch_ms: u64,
+    finished: bool,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    duration_ms: u64,
+}
+
 struct SessionState {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -68,7 +83,9 @@ struct ExecSession {
     pid: u32,
     pgid: i32,
     log_path: PathBuf,
+    meta_path: PathBuf,
     started_at: Instant,
+    started_epoch_ms: u64,
     state: Mutex<SessionState>,
     changed: Condvar,
 }
@@ -110,6 +127,7 @@ impl Manager {
 
         let exec_id = format!("sh_{}", model::random_hex(16)?);
         let log_path = self.log_dir.join(format!("{exec_id}.log"));
+        let meta_path = self.log_dir.join(format!("{exec_id}.json"));
         let log_file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -140,6 +158,21 @@ impl Manager {
         let mut child = cmd.spawn().map_err(|_| "EXEC_SPAWN_FAILED")?;
         let pid = child.id();
         let pgid = i32::try_from(pid).map_err(|_| "EXEC_PID_INVALID")?;
+        let started_epoch_ms = now_epoch_ms();
+        let _ = write_persisted_meta(
+            &meta_path,
+            &PersistedExecMeta {
+                exec_id: exec_id.clone(),
+                pid,
+                pgid,
+                log_path: log_path.to_string_lossy().into_owned(),
+                started_epoch_ms,
+                finished: false,
+                exit_code: None,
+                signal: None,
+                duration_ms: 0,
+            },
+        );
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -151,7 +184,9 @@ impl Manager {
             pid,
             pgid,
             log_path: log_path.clone(),
+            meta_path,
             started_at: Instant::now(),
+            started_epoch_ms,
             state: Mutex::new(SessionState {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
@@ -229,11 +264,12 @@ impl Manager {
         wait_ms: u64,
         max_bytes: usize,
     ) -> Result<Value> {
-        let session = {
+        let maybe_session = {
             let map = self.sessions.lock().map_err(|_| "EXEC_LOCK_POISONED")?;
-            map.get(exec_id)
-                .cloned()
-                .ok_or_else(|| "EXEC_NOT_FOUND".to_owned())?
+            map.get(exec_id).cloned()
+        };
+        let Some(session) = maybe_session else {
+            return self.read_persisted(exec_id, cursor, wait_ms, max_bytes);
         };
 
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -290,11 +326,12 @@ impl Manager {
             "SIGKILL" => Signal::KILL,
             _ => return Err("SIGNAL_INVALID".into()),
         };
-        let session = {
+        let maybe_session = {
             let map = self.sessions.lock().map_err(|_| "EXEC_LOCK_POISONED")?;
-            map.get(exec_id)
-                .cloned()
-                .ok_or_else(|| "EXEC_NOT_FOUND".to_owned())?
+            map.get(exec_id).cloned()
+        };
+        let Some(session) = maybe_session else {
+            return self.stop_persisted(exec_id, signal_name, signal);
         };
 
         let already_finished = session
@@ -325,6 +362,141 @@ impl Manager {
             "pgid": session.pgid,
         }))
     }
+
+    fn meta_path_for(&self, exec_id: &str) -> Option<PathBuf> {
+        let rest = exec_id.strip_prefix("sh_")?;
+        if rest.len() != 16 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(self.log_dir.join(format!("{exec_id}.json")))
+    }
+
+    fn read_persisted(
+        &self,
+        exec_id: &str,
+        cursor: usize,
+        wait_ms: u64,
+        max_bytes: usize,
+    ) -> Result<Value> {
+        let meta_path = self
+            .meta_path_for(exec_id)
+            .ok_or_else(|| "EXEC_NOT_FOUND".to_owned())?;
+        let mut meta = load_persisted_meta(&meta_path)?;
+        let log_path = PathBuf::from(&meta.log_path);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let total_bytes = fs::metadata(&log_path)
+                .map(|m| m.len() as usize)
+                .unwrap_or(0);
+            let alive = !meta.finished && pgid_alive(meta.pgid);
+            if !alive || total_bytes > cursor || Instant::now() >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            if let Ok(updated) = load_persisted_meta(&meta_path) {
+                meta = updated;
+            }
+        }
+        if let Ok(updated) = load_persisted_meta(&meta_path) {
+            meta = updated;
+        }
+        let finished = meta.finished || !pgid_alive(meta.pgid);
+        let total_bytes = fs::metadata(&log_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let duration_ms = if meta.finished && meta.duration_ms > 0 {
+            meta.duration_ms
+        } else {
+            now_epoch_ms().saturating_sub(meta.started_epoch_ms)
+        };
+        let (chunk, next_cursor) = read_log_slice(&log_path, cursor, max_bytes)?;
+        let redacted = projection::redact(&String::from_utf8_lossy(&chunk));
+        let has_more = next_cursor < total_bytes;
+        Ok(json!({
+            "exec_id": meta.exec_id,
+            "status": if finished { "done" } else { "running" },
+            "exit_code": meta.exit_code,
+            "signal": meta.signal,
+            "duration_ms": duration_ms,
+            "cursor": cursor,
+            "next_cursor": next_cursor,
+            "total_bytes": total_bytes,
+            "has_more": has_more,
+            "output": redacted,
+            "log_path": meta.log_path,
+        }))
+    }
+
+    fn stop_persisted(
+        &self,
+        exec_id: &str,
+        signal_name: &str,
+        signal: Signal,
+    ) -> Result<Value> {
+        let meta_path = self
+            .meta_path_for(exec_id)
+            .ok_or_else(|| "EXEC_NOT_FOUND".to_owned())?;
+        let mut meta = load_persisted_meta(&meta_path)?;
+        let was_alive = !meta.finished && pgid_alive(meta.pgid);
+        let delivered = if was_alive {
+            Pid::from_raw(meta.pgid).is_some_and(|pid| kill_process_group(pid, signal).is_ok())
+        } else {
+            false
+        };
+        if delivered {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while pgid_alive(meta.pgid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Ok(updated) = load_persisted_meta(&meta_path) {
+                meta = updated;
+            }
+        }
+        let finished = meta.finished || !pgid_alive(meta.pgid);
+        Ok(json!({
+            "exec_id": meta.exec_id,
+            "signal": signal_name,
+            "delivered": delivered,
+            "status": if finished { "done" } else { "running" },
+            "exit_code": meta.exit_code,
+            "pgid": meta.pgid,
+        }))
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn pgid_alive(pgid: i32) -> bool {
+    Pid::from_raw(pgid).is_some_and(|pid| test_kill_process_group(pid).is_ok())
+}
+
+fn write_persisted_meta(meta_path: &Path, meta: &PersistedExecMeta) -> Result<()> {
+    let encoded = serde_json::to_vec(meta).map_err(|_| "EXEC_META_ENCODE_FAILED")?;
+    let tmp = meta_path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| "EXEC_META_WRITE_FAILED")?;
+    file.write_all(&encoded)
+        .and_then(|_| file.flush())
+        .map_err(|_| "EXEC_META_WRITE_FAILED")?;
+    drop(file);
+    fs::rename(&tmp, meta_path).map_err(|_| "EXEC_META_WRITE_FAILED")?;
+    Ok(())
+}
+
+fn load_persisted_meta(meta_path: &Path) -> Result<PersistedExecMeta> {
+    let bytes = fs::read(meta_path).map_err(|_| "EXEC_NOT_FOUND")?;
+    serde_json::from_slice(&bytes).map_err(|_| "EXEC_NOT_FOUND".into())
 }
 
 fn spawn_stream_reader<R: Read + Send + 'static>(
@@ -374,15 +546,33 @@ fn spawn_reaper(
         if let Some(handle) = err_handle {
             let _ = handle.join();
         }
+        let finished_now = Instant::now();
+        let duration_ms = finished_now
+            .saturating_duration_since(session.started_at)
+            .as_millis() as u64;
+        let exit_code = status.and_then(|s| s.code());
+        let signal = status.and_then(|s| s.signal());
         if let Ok(mut state) = session.state.lock() {
-            if let Some(status) = status {
-                state.exit_code = status.code();
-                state.signal = status.signal();
-            }
+            state.exit_code = exit_code;
+            state.signal = signal;
             state.finished = true;
-            state.finished_at = Some(Instant::now());
+            state.finished_at = Some(finished_now);
             session.changed.notify_all();
         }
+        let _ = write_persisted_meta(
+            &session.meta_path,
+            &PersistedExecMeta {
+                exec_id: session.exec_id.clone(),
+                pid: session.pid,
+                pgid: session.pgid,
+                log_path: session.log_path.to_string_lossy().into_owned(),
+                started_epoch_ms: session.started_epoch_ms,
+                finished: true,
+                exit_code,
+                signal,
+                duration_ms,
+            },
+        );
     });
 }
 
@@ -588,5 +778,33 @@ mod tests {
         let (out, truncated) = head_tail(&text, 25, 25);
         assert!(truncated);
         assert!(out.contains("bytes omitted"));
+    }
+
+    #[test]
+    fn cross_process_manager_reads_and_stops_via_persisted_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("shell-exec");
+        let manager_a = Manager::new(log_dir.clone(), default_child_path());
+        let started = manager_a
+            .exec(ExecRequest {
+                command: "printf 'persisted-hello\n'; sleep 20".into(),
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                timeout_ms: 200,
+                background: false,
+                env: BTreeMap::new(),
+            })
+            .unwrap();
+        assert_eq!(started["status"], "running");
+        let exec_id = started["exec_id"].as_str().unwrap().to_owned();
+
+        // Separate Manager instance with empty in-memory map (simulating a fresh
+        // `loop-mcp` stdio process or daemon reconnect) reads and stops `exec_id`.
+        let manager_b = Manager::new(log_dir, default_child_path());
+        let chunk = manager_b.read(&exec_id, 0, 500, 4096).unwrap();
+        assert!(chunk["output"].as_str().unwrap().contains("persisted-hello"));
+
+        let stopped = manager_b.stop(&exec_id, "SIGTERM").unwrap();
+        assert_eq!(stopped["delivered"], true);
+        assert_eq!(stopped["status"], "done");
     }
 }

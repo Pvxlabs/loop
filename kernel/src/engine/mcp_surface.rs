@@ -218,7 +218,7 @@ impl Surface {
     pub fn with_config(mut self, config: &EngineConfig) -> Self {
         self.max_concurrent = config.max_concurrent;
         if self.exec_socket.is_some() {
-            self.exec_socket = Some(exec_socket::socket_path_for_db(&config.db_path));
+            self.exec_socket = Some(exec_socket::socket_path_for_db(self.store.path()));
         }
         let path = config.child_path();
         self.shell.set_child_path(path.clone());
@@ -228,8 +228,10 @@ impl Surface {
             provider_status("pi", &config.pi_bin, &path),
         ];
         if self.federation.is_none() {
+            let mut effective_cfg = config.clone();
+            effective_cfg.db_path = self.store.path().to_path_buf();
             self.federation = Some(Arc::new(federation::Router::new(
-                federation::FederationConfig::from_engine_config(config),
+                federation::FederationConfig::from_engine_config(&effective_cfg),
             )));
         }
         self
@@ -262,6 +264,11 @@ impl Surface {
             return Err("INVALID_ARGUMENTS".into());
         }
         self.enforce_read_only_firewall(name)?;
+        if self.exec_socket.is_some()
+            && let Some(direct) = self.try_invoke_direct_local(name, arguments)
+        {
+            return direct;
+        }
         let needs_caller_pane_env = name == "loop_ask_user"
             && arguments.get("task_ref").is_none()
             && arguments.get("node").is_none();
@@ -278,6 +285,109 @@ impl Surface {
             return router.dispatch(self, name, arguments);
         }
         self.invoke_local(name, arguments)
+    }
+
+    /// Tier 1 direct SQLite WAL / local-file fast path for `loop-mcp --stdio`.
+    /// Serves local read-only and SQLite metadata operations directly in-process
+    /// in <1ms without hopping through `engine-exec.sock` or risking failures
+    /// during `loop-engine` restarts, while falling through transparently when
+    /// remote peer federation or unsandboxed tmux/shell access is needed.
+    fn try_invoke_direct_local(&self, name: &str, arguments: &Value) -> Option<Result<Value>> {
+        let router = self.federation.as_ref()?;
+        let target = match arguments.get("node") {
+            None | Some(Value::Null) => DirectLocalTarget::Implicit,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    DirectLocalTarget::Implicit
+                } else if trimmed.eq_ignore_ascii_case("local")
+                    || trimmed.eq_ignore_ascii_case("self")
+                    || router.matches_local_node(trimmed)
+                {
+                    DirectLocalTarget::StrictLocal
+                } else {
+                    return None;
+                }
+            }
+            Some(_) => return None,
+        };
+
+        let clean_args = federation::strip_node_arg(arguments);
+        match name {
+            "loop_list_tasks"
+            | "loop_memory_read"
+            | "loop_memory_prompt_preview"
+            | "loop_cruise_list" => Some(
+                self.invoke_local(name, &clean_args)
+                    .map(|val| router.stamp_and_record_local(val)),
+            ),
+            "loop_engine_status" => {
+                self.providers.first().and_then(|p| p.available)?;
+                Some(
+                    self.invoke_local(name, &clean_args)
+                        .map(|val| router.stamp_and_record_local(val)),
+                )
+            }
+            "loop_get_events" | "loop_rename_task" => {
+                let task_ref = clean_args
+                    .get("task_ref")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if target == DirectLocalTarget::Implicit
+                    && !task_ref.is_empty()
+                    && router.has_remote_task_affinity(task_ref)
+                {
+                    return None;
+                }
+                match self.invoke_local(name, &clean_args) {
+                    Ok(val) => Some(Ok(router.stamp_and_record_local(val))),
+                    Err(ref code)
+                        if code == "TASK_NOT_FOUND"
+                            && target == DirectLocalTarget::Implicit
+                            && router.has_peers()
+                            && federation::looks_like_discoverable_task_ref(task_ref) =>
+                    {
+                        None
+                    }
+                    Err(err) => Some(Err(err)),
+                }
+            }
+            "loop_get_task" | "loop_wait_task" => {
+                let task_ref = clean_args
+                    .get("task_ref")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if task_ref.is_empty() {
+                    return Some(self.invoke_local(name, &clean_args));
+                }
+                if target == DirectLocalTarget::Implicit
+                    && router.has_remote_task_affinity(task_ref)
+                {
+                    return None;
+                }
+                match self.store.get_task(task_ref) {
+                    Ok(Some(task)) if task.tmux_session.is_none() => Some(
+                        self.invoke_local(name, &clean_args)
+                            .map(|val| router.stamp_and_record_local(val)),
+                    ),
+                    Ok(Some(_)) => None,
+                    Ok(None) => {
+                        if target == DirectLocalTarget::Implicit
+                            && router.has_peers()
+                            && federation::looks_like_discoverable_task_ref(task_ref)
+                        {
+                            None
+                        } else {
+                            Some(Err("TASK_NOT_FOUND".into()))
+                        }
+                    }
+                    Err(err) => Some(Err(err)),
+                }
+            }
+            _ => None,
+        }
     }
 
     pub fn invoke_local(&self, name: &str, arguments: &Value) -> Result<Value> {
@@ -1718,12 +1828,68 @@ fn optional_env_map(arguments: &Value, key: &str) -> Result<BTreeMap<String, Str
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectLocalTarget {
+    Implicit,
+    StrictLocal,
+}
+
+const MAX_INFLIGHT_STDIO_CALLS: usize = 32;
+
+struct InflightLimiter {
+    active: std::sync::Mutex<usize>,
+    cvar: std::sync::Condvar,
+}
+
+impl InflightLimiter {
+    fn new() -> Self {
+        Self {
+            active: std::sync::Mutex::new(0),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> InflightTicket {
+        let mut count = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= MAX_INFLIGHT_STDIO_CALLS {
+            count = self.cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        InflightTicket {
+            limiter: Arc::clone(self),
+        }
+    }
+
+    fn wait_idle(&self) {
+        let mut count = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            count = self.cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct InflightTicket {
+    limiter: Arc<InflightLimiter>,
+}
+
+impl Drop for InflightTicket {
+    fn drop(&mut self) {
+        let mut count = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.limiter.cvar.notify_all();
+    }
+}
+
 pub fn serve_stdio(store: Arc<Store>) -> Result<()> {
     serve_stdio_with(store, tmux::Runtime::disabled())
 }
 
 pub fn serve_stdio_with(store: Arc<Store>, tmux: tmux::Runtime) -> Result<()> {
-    serve(&Surface::with_tmux(store, tmux))
+    serve(Arc::new(Surface::with_tmux(store, tmux)))
 }
 
 /// Production entry: the surface also reports the configured concurrency and
@@ -1733,14 +1899,24 @@ pub fn serve_stdio_with_config(
     tmux: tmux::Runtime,
     config: &EngineConfig,
 ) -> Result<()> {
-    serve(&Surface::with_tmux(store, tmux).with_config(config))
+    serve(Arc::new(Surface::with_tmux(store, tmux).with_config(config)))
 }
 
-fn serve(surface: &Surface) -> Result<()> {
-    let registry = registry();
+fn serve(surface: Arc<Surface>) -> Result<()> {
     let stdin = std::io::stdin();
-    let mut input = BufReader::new(stdin.lock());
-    let mut output = std::io::stdout().lock();
+    serve_streams(surface, stdin, std::io::stdout())
+}
+
+fn serve_streams<R, W>(surface: Arc<Surface>, input_stream: R, output_stream: W) -> Result<()>
+where
+    R: Read,
+    W: Write + Send + 'static,
+{
+    let registry = Arc::new(registry());
+    let mut input = BufReader::new(input_stream);
+    let output = Arc::new(std::sync::Mutex::new(output_stream));
+    let limiter = Arc::new(InflightLimiter::new());
+
     loop {
         let mut frame = Vec::new();
         let read = (&mut input)
@@ -1748,9 +1924,11 @@ fn serve(surface: &Surface) -> Result<()> {
             .read_until(b'\n', &mut frame)
             .map_err(|_| "MCP_INPUT_UNAVAILABLE")?;
         if read == 0 {
+            limiter.wait_idle();
             return Ok(());
         }
         if frame.len() > super::MAX_FRAME_BYTES {
+            limiter.wait_idle();
             return Err("REQUEST_TOO_LARGE".into());
         }
         if frame.iter().all(u8::is_ascii_whitespace) {
@@ -1759,15 +1937,34 @@ fn serve(surface: &Surface) -> Result<()> {
         let request: Value = match serde_json::from_slice(&frame) {
             Ok(value) => value,
             Err(_) => {
-                write_line(
-                    &mut output,
+                write_shared_line(
+                    &output,
                     &json!({"jsonrpc":"2.0","id":Value::Null,"error":{"code":-32700,"message":"invalid JSON"}}),
                 )?;
                 continue;
             }
         };
-        if let Some(response) = handle(surface, &registry, request) {
-            write_line(&mut output, &response)?;
+        if request["method"].as_str() == Some("tools/call") {
+            let ticket = limiter.acquire();
+            let surface_clone = Arc::clone(&surface);
+            let registry_clone = Arc::clone(&registry);
+            let output_clone = Arc::clone(&output);
+            let mut maybe_req = Some(request);
+            let spawned = std::thread::Builder::new()
+                .name("loop-mcp-call".into())
+                .spawn(move || {
+                    let _ticket = ticket;
+                    if let Some(req) = maybe_req.take()
+                        && let Some(response) = handle(&surface_clone, &registry_clone, req)
+                    {
+                        let _ = write_shared_line(&output_clone, &response);
+                    }
+                });
+            if spawned.is_err() {
+                return Err("MCP_WORKER_SPAWN_FAILED".into());
+            }
+        } else if let Some(response) = handle(&surface, &registry, request) {
+            write_shared_line(&output, &response)?;
         }
     }
 }
@@ -1806,7 +2003,8 @@ fn handle(surface: &Surface, registry: &Value, request: Value) -> Option<Value> 
         })),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            let raw_args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let arguments = clamp_stdio_sync_wait(name, raw_args);
             Some(match surface.invoke(name, &arguments) {
                 Ok(value) => json!({
                     "jsonrpc": "2.0",
@@ -1831,11 +2029,60 @@ fn handle(surface: &Surface, registry: &Value, request: Value) -> Option<Value> 
     }
 }
 
-fn write_line(output: &mut impl Write, value: &Value) -> Result<()> {
-    serde_json::to_writer(&mut *output, value).map_err(|_| "MCP_OUTPUT_UNAVAILABLE")?;
-    output
-        .write_all(b"\n")
-        .and_then(|_| output.flush())
+const STDIO_MAX_SYNC_WAIT_MS: u64 = 18_000;
+const STDIO_MAX_WAIT_TASK_SECS: u64 = 18;
+
+/// Keep single-turn synchronous MCP stdio waits safely below desktop MCP client
+/// ~30s `CLIENT_TIMEOUT` budgets while preserving out-of-range validation errors.
+fn clamp_stdio_sync_wait(name: &str, mut arguments: Value) -> Value {
+    if std::env::var("LOOP_MCP_NO_SYNC_CAP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    {
+        return arguments;
+    }
+    let Some(obj) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    match name {
+        "loop_exec" => {
+            if let Some(ms) = obj.get("timeout_ms").and_then(Value::as_u64)
+                && (STDIO_MAX_SYNC_WAIT_MS + 1..=shell_exec::MAX_TIMEOUT_MS).contains(&ms)
+            {
+                obj.insert("timeout_ms".into(), json!(STDIO_MAX_SYNC_WAIT_MS));
+            }
+        }
+        "loop_exec_read" => {
+            if let Some(ms) = obj.get("wait_ms").and_then(Value::as_u64)
+                && (STDIO_MAX_SYNC_WAIT_MS + 1..=shell_exec::MAX_READ_WAIT_MS).contains(&ms)
+            {
+                obj.insert("wait_ms".into(), json!(STDIO_MAX_SYNC_WAIT_MS));
+            }
+        }
+        "loop_wait_task" => match obj.get("timeout_s") {
+            None | Some(Value::Null) => {
+                obj.insert("timeout_s".into(), json!(STDIO_MAX_WAIT_TASK_SECS));
+            }
+            Some(val) => {
+                if let Some(secs) = val.as_u64()
+                    && (STDIO_MAX_WAIT_TASK_SECS + 1..=300).contains(&secs)
+                {
+                    obj.insert("timeout_s".into(), json!(STDIO_MAX_WAIT_TASK_SECS));
+                }
+            }
+        },
+        _ => {}
+    }
+    arguments
+}
+
+fn write_shared_line<W: Write>(output: &std::sync::Mutex<W>, value: &Value) -> Result<()> {
+    let mut encoded = serde_json::to_vec(value).map_err(|_| "MCP_OUTPUT_UNAVAILABLE")?;
+    encoded.push(b'\n');
+    let mut guard = output.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .write_all(&encoded)
+        .and_then(|_| guard.flush())
         .map_err(|_| "MCP_OUTPUT_UNAVAILABLE".to_string())?;
     Ok(())
 }
@@ -2529,5 +2776,265 @@ esac
             )
             .unwrap_err();
         assert_eq!(err, "TASK_READ_ONLY");
+    }
+
+    #[test]
+    fn direct_local_sqlite_fast_path_bypasses_dead_exec_socket_and_stamps_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fast_path.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap().with_host("imac"));
+        // Bind and drop a UnixListener without unlinking so `engine-exec.sock` exists
+        // on disk as a dead/refused socket, proving Tier 1 never touches it.
+        let sock_path = exec_socket::socket_path_for_db(&db);
+        {
+            let _dead = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        }
+        assert!(sock_path.exists());
+
+        let submitted = store
+            .submit(SubmitRequest {
+                provider: "claude".into(),
+                workspace: dir.path().to_string_lossy().into_owned(),
+                prompt: "verify direct sqlite read".into(),
+                title: Some("初始标题".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+
+        let cfg = EngineConfig::for_tests(
+            db,
+            "abcdefghijklmnopqrstuvwxyz012345",
+            "/bin/sh".into(),
+            "/bin/sh".into(),
+        );
+        let router = Arc::new(federation::Router::new(
+            federation::FederationConfig::local_only("imac"),
+        ));
+        let surface = Surface::new(Arc::clone(&store))
+            .with_config(&cfg)
+            .with_federation(router);
+
+        let started = Instant::now();
+        let status = surface.invoke("loop_engine_status", &json!({})).unwrap();
+        assert_eq!(status["node"], "imac");
+        assert_eq!(status["queued_count"], 1);
+
+        let listed = surface
+            .invoke("loop_list_tasks", &json!({ "state": "active" }))
+            .unwrap();
+        assert_eq!(listed["node"], "imac");
+        assert_eq!(listed["items"][0]["task_ref"], submitted.task_ref);
+        assert_eq!(listed["items"][0]["node"], "imac");
+
+        let detail = surface
+            .invoke("loop_get_task", &json!({ "task_ref": submitted.task_ref }))
+            .unwrap();
+        assert_eq!(detail["node"], "imac");
+        assert_eq!(detail["title"], "初始标题");
+
+        let renamed = surface
+            .invoke(
+                "loop_rename_task",
+                &json!({ "task_ref": submitted.task_ref, "title": "直连改名成功" }),
+            )
+            .unwrap();
+        assert_eq!(renamed["node"], "imac");
+        assert_eq!(renamed["updated"], true);
+
+        let events = surface
+            .invoke(
+                "loop_get_events",
+                &json!({ "task_ref": submitted.task_ref, "tail": 5 }),
+            )
+            .unwrap();
+        assert_eq!(events["node"], "imac");
+        assert!(!events["items"].as_array().unwrap().is_empty());
+
+        // Because Tier 1 bypassed `connect_with_brief_retry` (which sleeps 240ms on
+        // ConnectionRefused), all 5 calls combined complete well under 150ms.
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "direct SQLite fast path took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn serve_streams_answers_ping_and_fast_sqlite_calls_while_slow_tool_blocks() {
+        use std::sync::mpsc;
+
+        struct ChanReader(mpsc::Receiver<Vec<u8>>, std::io::Cursor<Vec<u8>>);
+        impl Read for ChanReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                loop {
+                    let n = self.1.read(buf)?;
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                    match self.0.recv() {
+                        Ok(chunk) => self.1 = std::io::Cursor::new(chunk),
+                        Err(_) => return Ok(0),
+                    }
+                }
+            }
+        }
+
+        struct ChanWriter(mpsc::Sender<Vec<u8>>);
+        impl Write for ChanWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .send(buf.to_vec())
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("concurrent_stdio.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap().with_host("imac"));
+        let task = store
+            .submit(SubmitRequest {
+                provider: "claude".into(),
+                workspace: dir.path().to_string_lossy().into_owned(),
+                prompt: "slow wait".into(),
+                title: Some("Slow Wait".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+
+        let surface = Arc::new(Surface::new(Arc::clone(&store)).without_exec_socket());
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+
+        let server = std::thread::spawn(move || {
+            serve_streams(
+                surface,
+                ChanReader(in_rx, std::io::Cursor::new(Vec::new())),
+                ChanWriter(out_tx),
+            )
+        });
+
+        // 1. Send a slow `loop_wait_task` (blocks ~1s).
+        let slow_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "loop_wait_task",
+                    "arguments": { "task_ref": task.task_ref, "timeout_s": 1, "poll_ms": 250 }
+                }
+            })
+        );
+        in_tx.send(slow_req.into_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // 2. While `id=1` is still blocked, send `ping` (`id=2`) and `loop_list_tasks` (`id=3`).
+        let fast_started = Instant::now();
+        in_tx
+            .send(
+                format!(
+                    "{}\n{}\n",
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": { "name": "loop_list_tasks", "arguments": { "state": "active" } }
+                    })
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+
+        let mut collected = String::new();
+        let mut saw_ping = false;
+        let mut saw_list = false;
+        while !(saw_ping && saw_list) {
+            let chunk = out_rx
+                .recv_timeout(Duration::from_millis(400))
+                .expect("ping and fast tools/call must not starve behind slow tools/call");
+            collected.push_str(&String::from_utf8_lossy(&chunk));
+            for line in collected.lines() {
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    if val["id"] == 2 {
+                        saw_ping = true;
+                    }
+                    if val["id"] == 3 {
+                        saw_list = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            fast_started.elapsed() < Duration::from_millis(400),
+            "ping/list starved for {:?}",
+            fast_started.elapsed()
+        );
+
+        // 3. Close stdin; `serve_streams` must wait for in-flight `id=1` to finish and flush.
+        drop(in_tx);
+        while let Ok(chunk) = out_rx.recv_timeout(Duration::from_secs(3)) {
+            collected.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        server.join().unwrap().unwrap();
+        assert!(
+            collected
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .any(|v| v["id"] == 1 && v["result"]["structuredContent"]["timed_out"] == true),
+            "expected slow loop_wait_task response before server exit"
+        );
+    }
+
+    #[test]
+    fn stdio_clamps_oversized_blocking_waits_while_preserving_validation() {
+        let clamped_exec = clamp_stdio_sync_wait(
+            "loop_exec",
+            json!({ "command": "cargo test", "timeout_ms": 120_000 }),
+        );
+        assert_eq!(clamped_exec["timeout_ms"], STDIO_MAX_SYNC_WAIT_MS);
+
+        let invalid_exec = clamp_stdio_sync_wait(
+            "loop_exec",
+            json!({ "command": "cargo test", "timeout_ms": 500_000 }),
+        );
+        assert_eq!(invalid_exec["timeout_ms"], 500_000);
+
+        let clamped_wait = clamp_stdio_sync_wait(
+            "loop_wait_task",
+            json!({ "task_ref": "tsk_0123456789abcdef01234567", "timeout_s": 120 }),
+        );
+        assert_eq!(clamped_wait["timeout_s"], STDIO_MAX_WAIT_TASK_SECS);
+
+        let default_wait = clamp_stdio_sync_wait(
+            "loop_wait_task",
+            json!({ "task_ref": "tsk_0123456789abcdef01234567" }),
+        );
+        assert_eq!(default_wait["timeout_s"], STDIO_MAX_WAIT_TASK_SECS);
+
+        let zero_wait = clamp_stdio_sync_wait(
+            "loop_wait_task",
+            json!({ "task_ref": "tsk_0123456789abcdef01234567", "timeout_s": 0 }),
+        );
+        assert_eq!(zero_wait["timeout_s"], 0);
     }
 }

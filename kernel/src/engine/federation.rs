@@ -24,6 +24,11 @@ use std::{
 const DEFAULT_CONNECT_TIMEOUT_S: u64 = 4;
 const MAX_IDLE_SESSIONS_PER_PEER: usize = 4;
 const READ_ONLY_PING_IDLE_SECS: u64 = 5;
+const MAX_SESSION_IDLE_SECS: u64 = 120;
+const SESSION_PING_TIMEOUT: Duration = Duration::from_millis(1500);
+const DISCOVERY_TIMEOUT_FLOOR_S: u64 = 4;
+const AGGREGATE_TIMEOUT_EXTRA_S: u64 = 2;
+const SSH_PEER_FAILURE_COOLDOWN: Duration = Duration::from_secs(8);
 const MAX_TASK_AFFINITY_ENTRIES: usize = 2048;
 const MAX_EXEC_AFFINITY_ENTRIES: usize = 1024;
 
@@ -291,10 +296,52 @@ fn match_node_spec<'a>(token: &str, nodes: &'a [NodeSpec]) -> Option<&'a NodeSpe
     })
 }
 
+type FrameOutcome = std::result::Result<Vec<u8>, String>;
+
+fn spawn_stdout_reader(
+    node_id: &str,
+    stdout: ChildStdout,
+) -> Result<std::sync::mpsc::Receiver<FrameOutcome>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let max_line = MAX_FRAME_BYTES * 4;
+    std::thread::Builder::new()
+        .name(format!("loop-fed-rx-{node_id}"))
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = Vec::new();
+                match (&mut reader)
+                    .take((max_line + 1) as u64)
+                    .read_until(b'\n', &mut line)
+                {
+                    Ok(0) => {
+                        let _ = tx.send(Err("NODE_UNREACHABLE_EOF".to_owned()));
+                        break;
+                    }
+                    Ok(_) if line.len() > max_line => {
+                        let _ = tx.send(Err("NODE_FRAME_TOO_LARGE".to_owned()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err("NODE_PIPE_READ_FAILED".to_owned()));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|_| format!("NODE_READER_SPAWN_FAILED_{}", node_id.to_ascii_uppercase()))?;
+    Ok(rx)
+}
+
 struct PooledSession {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: std::sync::mpsc::Receiver<FrameOutcome>,
     next_id: u64,
     last_used: Instant,
 }
@@ -327,11 +374,17 @@ impl PooledSession {
                 "-o",
                 "BatchMode=yes",
                 "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "TCPKeepAlive=yes",
+                "-o",
                 &format!("ConnectTimeout={connect_timeout_s}"),
                 "-o",
-                "ServerAliveInterval=15",
+                "ServerAliveInterval=5",
                 "-o",
-                "ServerAliveCountMax=3",
+                "ServerAliveCountMax=2",
                 ssh_target,
                 mcp_bin,
                 "--stdio",
@@ -345,22 +398,39 @@ impl PooledSession {
         let mut child = cmd
             .spawn()
             .map_err(|_| format!("NODE_SPAWN_FAILED_{}", spec.id.to_ascii_uppercase()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("NODE_STDIN_UNAVAILABLE_{}", spec.id.to_ascii_uppercase()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("NODE_STDOUT_UNAVAILABLE_{}", spec.id.to_ascii_uppercase()))?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "NODE_STDIN_UNAVAILABLE_{}",
+                spec.id.to_ascii_uppercase()
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "NODE_STDOUT_UNAVAILABLE_{}",
+                spec.id.to_ascii_uppercase()
+            ));
+        };
+        let stdout_rx = match spawn_stdout_reader(&spec.id, stdout) {
+            Ok(rx) => rx,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
 
         let mut session = Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout_rx,
             next_id: 1,
             last_used: Instant::now(),
         };
+        let handshake_timeout = Duration::from_secs(connect_timeout_s.saturating_add(4));
         let init_resp = session.roundtrip(
             "initialize",
             json!({
@@ -371,6 +441,7 @@ impl PooledSession {
                     "version": "0.1.0"
                 }
             }),
+            handshake_timeout,
         )?;
         if init_resp.get("result").is_none() {
             return Err(format!(
@@ -390,7 +461,7 @@ impl PooledSession {
     fn ping(&mut self) -> bool {
         self.is_process_alive()
             && self
-                .roundtrip("ping", json!({}))
+                .roundtrip("ping", json!({}), SESSION_PING_TIMEOUT)
                 .is_ok_and(|resp| resp.get("result").is_some())
     }
 
@@ -408,7 +479,7 @@ impl PooledSession {
             .map_err(|_| "NODE_PIPE_WRITE_FAILED".into())
     }
 
-    fn roundtrip(&mut self, method: &str, params: Value) -> Result<Value> {
+    fn roundtrip(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({
@@ -424,16 +495,22 @@ impl PooledSession {
             .and_then(|_| self.stdin.flush())
             .map_err(|_| "NODE_PIPE_WRITE_FAILED".to_owned())?;
 
-        let mut line = Vec::new();
-        let read = (&mut self.stdout)
-            .take((MAX_FRAME_BYTES * 4) as u64)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| "NODE_PIPE_READ_FAILED".to_owned())?;
-        if read == 0 {
-            return Err("NODE_UNREACHABLE_EOF".into());
+        let line = match self.stdout_rx.recv_timeout(timeout) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => return Err(err),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("NODE_RPC_TIMEOUT".into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("NODE_UNREACHABLE_EOF".into());
+            }
+        };
+        let parsed: Value = serde_json::from_slice(&line).map_err(|_| "NODE_INVALID_JSON")?;
+        if parsed.get("id").and_then(Value::as_u64) != Some(id) {
+            return Err("NODE_PROTOCOL_DESYNC".into());
         }
         self.last_used = Instant::now();
-        serde_json::from_slice(&line).map_err(|_| "NODE_INVALID_JSON".into())
+        Ok(parsed)
     }
 }
 
@@ -444,10 +521,63 @@ impl Drop for PooledSession {
     }
 }
 
+fn tool_rpc_timeout(tool: &str, clean_args: &Value, connect_timeout_s: u64) -> Duration {
+    let secs = match tool {
+        "loop_ask_user" => clean_args
+            .get("timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(1800)
+            .clamp(5, 3600)
+            .saturating_add(15),
+        "loop_wait_task" => clean_args
+            .get("timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, 300)
+            .saturating_add(8),
+        "loop_exec" => {
+            if clean_args.get("background").and_then(Value::as_bool) == Some(true) {
+                12
+            } else {
+                let ms = clean_args
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30_000)
+                    .clamp(100, 300_000);
+                (ms.div_ceil(1000)).saturating_add(10)
+            }
+        }
+        "loop_exec_read" => {
+            let ms = clean_args
+                .get("wait_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(30_000);
+            (ms.div_ceil(1000)).saturating_add(10)
+        }
+        "loop_cruise_run"
+        | "loop_memory_learn"
+        | "loop_supervisor_run"
+        | "loop_supervisor_supervise" => 95,
+        "loop_submit_task"
+        | "loop_resolve_workspace"
+        | "loop_supervisor_triage"
+        | "loop_supervisor_route"
+        | "loop_memory_sync"
+        | "loop_memory_write"
+        | "loop_memory_edit"
+        | "loop_memory_delete"
+        | "loop_memory_restore" => 35,
+        _ => connect_timeout_s.saturating_add(6).max(10),
+    };
+    Duration::from_secs(secs)
+}
+
 struct PeerPool {
     spec: NodeSpec,
     connect_timeout_s: u64,
     idle: Mutex<Vec<PooledSession>>,
+    last_ssh_failure: Mutex<Option<Instant>>,
 }
 
 impl PeerPool {
@@ -456,6 +586,42 @@ impl PeerPool {
             spec,
             connect_timeout_s,
             idle: Mutex::new(Vec::new()),
+            last_ssh_failure: Mutex::new(None),
+        }
+    }
+
+    fn is_ssh_peer(&self) -> bool {
+        self.spec.command.is_none()
+    }
+
+    fn in_failure_cooldown(&self) -> bool {
+        if !self.is_ssh_peer() {
+            return false;
+        }
+        let guard = self
+            .last_ssh_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.is_some_and(|ts| ts.elapsed() < SSH_PEER_FAILURE_COOLDOWN)
+    }
+
+    fn note_failure(&self) {
+        if self.is_ssh_peer() {
+            let mut guard = self
+                .last_ssh_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Instant::now());
+        }
+    }
+
+    fn clear_failure(&self) {
+        if self.is_ssh_peer() {
+            let mut guard = self
+                .last_ssh_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
         }
     }
 
@@ -471,17 +637,32 @@ impl PeerPool {
             if !session.is_process_alive() {
                 continue;
             }
+            let idle_elapsed = session.last_used.elapsed();
+            if idle_elapsed >= Duration::from_secs(MAX_SESSION_IDLE_SECS) {
+                // Proactively recycle long-idle SSH stdio channels so dead Wi-Fi /
+                // sleeping laptop NAT sockets do not pay a ping timeout.
+                continue;
+            }
             let needs_ping =
-                force_ping || session.last_used.elapsed() >= Duration::from_secs(READ_ONLY_PING_IDLE_SECS);
+                force_ping || idle_elapsed >= Duration::from_secs(READ_ONLY_PING_IDLE_SECS);
             if needs_ping && !session.ping() {
                 continue;
             }
             return Ok((session, true));
         }
-        let fresh = PooledSession::connect(&self.spec, self.connect_timeout_s).map_err(|_| {
-            format!("NODE_UNREACHABLE_{}", self.spec.id.to_ascii_uppercase())
-        })?;
-        Ok((fresh, false))
+        match PooledSession::connect(&self.spec, self.connect_timeout_s) {
+            Ok(fresh) => {
+                self.clear_failure();
+                Ok((fresh, false))
+            }
+            Err(_) => {
+                self.note_failure();
+                Err(format!(
+                    "NODE_UNREACHABLE_{}",
+                    self.spec.id.to_ascii_uppercase()
+                ))
+            }
+        }
     }
 
     fn checkin(&self, mut session: PooledSession) {
@@ -495,6 +676,26 @@ impl PeerPool {
     }
 
     fn call(&self, tool: &str, clean_args: &Value) -> Result<Value> {
+        let rpc_timeout = tool_rpc_timeout(tool, clean_args, self.connect_timeout_s);
+        self.call_with_timeout(tool, clean_args, rpc_timeout)
+    }
+
+    fn call_fanout(&self, tool: &str, clean_args: &Value, rpc_timeout: Duration) -> Result<Value> {
+        if self.in_failure_cooldown() {
+            return Err(format!(
+                "NODE_UNREACHABLE_{}",
+                self.spec.id.to_ascii_uppercase()
+            ));
+        }
+        self.call_with_timeout(tool, clean_args, rpc_timeout)
+    }
+
+    fn call_with_timeout(
+        &self,
+        tool: &str,
+        clean_args: &Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value> {
         let read_only = is_read_only_tool(tool);
         let mut forwarded = clean_args.clone();
         if let Some(obj) = forwarded.as_object_mut() {
@@ -506,21 +707,27 @@ impl PeerPool {
         });
 
         let (mut session, was_warm) = self.checkout(!read_only)?;
-        let response = match session.roundtrip("tools/call", params.clone()) {
+        let response = match session.roundtrip("tools/call", params.clone(), rpc_timeout) {
             Ok(resp) => {
+                self.clear_failure();
                 self.checkin(session);
                 resp
             }
             Err(_) if read_only && was_warm => {
                 drop(session);
                 let (mut fresh, _) = self.checkout(false)?;
-                let resp = fresh.roundtrip("tools/call", params).map_err(|_| {
-                    format!("NODE_UNREACHABLE_{}", self.spec.id.to_ascii_uppercase())
-                })?;
+                let resp = fresh
+                    .roundtrip("tools/call", params, rpc_timeout)
+                    .map_err(|_| {
+                        self.note_failure();
+                        format!("NODE_UNREACHABLE_{}", self.spec.id.to_ascii_uppercase())
+                    })?;
+                self.clear_failure();
                 self.checkin(fresh);
                 resp
             }
             Err(_) => {
+                self.note_failure();
                 return Err(format!(
                     "NODE_UNREACHABLE_{}",
                     self.spec.id.to_ascii_uppercase()
@@ -623,6 +830,7 @@ enum TargetMode {
 
 pub struct Router {
     local_node: String,
+    connect_timeout_s: u64,
     nodes: Vec<NodeSpec>,
     peers: BTreeMap<String, Arc<PeerPool>>,
     affinity: Mutex<AffinityCache>,
@@ -642,6 +850,7 @@ impl Router {
         }
         Self {
             local_node: config.local_node,
+            connect_timeout_s: config.connect_timeout_s,
             nodes: config.nodes,
             peers,
             affinity: Mutex::new(AffinityCache::default()),
@@ -655,6 +864,23 @@ impl Router {
 
     pub fn has_peers(&self) -> bool {
         !self.peers.is_empty()
+    }
+
+    pub(crate) fn matches_local_node(&self, token: &str) -> bool {
+        if normalize_node_token(token) == self.local_node {
+            return true;
+        }
+        match_node_spec(token, &self.nodes).is_some_and(|spec| spec.id == self.local_node)
+    }
+
+    pub(crate) fn has_remote_task_affinity(&self, task_ref: &str) -> bool {
+        self.get_task_affinity(task_ref)
+            .is_some_and(|cached| cached != self.local_node)
+    }
+
+    pub(crate) fn stamp_and_record_local(&self, value: Value) -> Value {
+        self.record_affinity_from_value(&self.local_node, &value);
+        stamp_node(value, &self.local_node)
     }
 
     pub fn dispatch(&self, surface: &Surface, name: &str, arguments: &Value) -> Result<Value> {
@@ -962,81 +1188,155 @@ impl Router {
         None
     }
 
-    fn discover_task_owner(&self, task_ref: &str) -> Option<(String, Value)> {
-        let peers: Vec<(String, Arc<PeerPool>)> = self
-            .peers
-            .iter()
-            .map(|(id, pool)| (id.clone(), pool.clone()))
-            .collect();
-        let probe_args = json!({ "task_ref": task_ref });
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = peers
-                .iter()
-                .map(|(id, pool)| {
-                    let id = id.clone();
-                    let pool = pool.clone();
-                    let args = probe_args.clone();
-                    scope.spawn(move || pool.call("loop_get_task", &args).ok().map(|v| (id, v)))
-                })
-                .collect();
-            for handle in handles {
-                if let Ok(Some(found)) = handle.join() {
-                    return Some(found);
+    fn fanout_call_all(&self, tool: &str, clean_args: &Value) -> Vec<(String, Result<Value>)> {
+        if self.peers.is_empty() {
+            return Vec::new();
+        }
+        let budget = Duration::from_secs(
+            self.connect_timeout_s
+                .saturating_add(AGGREGATE_TIMEOUT_EXTRA_S)
+                .max(DISCOVERY_TIMEOUT_FLOOR_S),
+        );
+        let deadline = Instant::now() + budget;
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Result<Value>)>();
+        let total_peers = self.peers.len();
+
+        for (id, pool) in &self.peers {
+            let id = id.clone();
+            let pool = pool.clone();
+            let tool_name = tool.to_owned();
+            let args = clean_args.clone();
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("loop-fanout-{id}"))
+                .spawn(move || {
+                    let res = pool.call_fanout(&tool_name, &args, budget);
+                    let _ = tx.send((id, res));
+                });
+        }
+        drop(tx);
+
+        let mut collected: BTreeMap<String, Result<Value>> = BTreeMap::new();
+        while collected.len() < total_peers {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok((id, res)) => {
+                    collected.insert(id, res);
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            None
-        })
+        }
+
+        self.peers
+            .keys()
+            .map(|id| {
+                let outcome = collected.remove(id).unwrap_or_else(|| {
+                    if let Some(pool) = self.peers.get(id) {
+                        pool.note_failure();
+                    }
+                    Err(format!("NODE_TIMEOUT_{}", id.to_ascii_uppercase()))
+                });
+                (id.clone(), outcome)
+            })
+            .collect()
+    }
+
+    fn discover_task_owner(&self, task_ref: &str) -> Option<(String, Value)> {
+        if self.peers.is_empty() {
+            return None;
+        }
+        let budget = Duration::from_secs(
+            self.connect_timeout_s
+                .saturating_add(1)
+                .max(DISCOVERY_TIMEOUT_FLOOR_S),
+        );
+        let deadline = Instant::now() + budget;
+        let probe_args = json!({ "task_ref": task_ref });
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Option<Value>)>();
+        let total_peers = self.peers.len();
+
+        for (id, pool) in &self.peers {
+            let id = id.clone();
+            let pool = pool.clone();
+            let args = probe_args.clone();
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("loop-disc-task-{id}"))
+                .spawn(move || {
+                    let found = pool.call_fanout("loop_get_task", &args, budget).ok();
+                    let _ = tx.send((id, found));
+                });
+        }
+        drop(tx);
+
+        let mut finished = 0usize;
+        while finished < total_peers {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok((id, Some(view))) => return Some((id, view)),
+                Ok((_, None)) => finished += 1,
+                Err(_) => break,
+            }
+        }
+        None
     }
 
     fn discover_exec_owner(&self, exec_id: &str) -> Option<String> {
-        let peers: Vec<(String, Arc<PeerPool>)> = self
-            .peers
-            .iter()
-            .map(|(id, pool)| (id.clone(), pool.clone()))
-            .collect();
+        if self.peers.is_empty() {
+            return None;
+        }
+        let budget = Duration::from_secs(
+            self.connect_timeout_s
+                .saturating_add(1)
+                .max(DISCOVERY_TIMEOUT_FLOOR_S),
+        );
+        let deadline = Instant::now() + budget;
         let probe_args = json!({
             "exec_id": exec_id,
             "cursor": 0,
             "wait_ms": 0,
             "max_bytes": 256
         });
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = peers
-                .iter()
-                .map(|(id, pool)| {
-                    let id = id.clone();
-                    let pool = pool.clone();
-                    let args = probe_args.clone();
-                    scope.spawn(move || pool.call("loop_exec_read", &args).ok().map(|_| id))
-                })
-                .collect();
-            for handle in handles {
-                if let Ok(Some(found)) = handle.join() {
-                    return Some(found);
-                }
+        let (tx, rx) = std::sync::mpsc::channel::<(String, bool)>();
+        let total_peers = self.peers.len();
+
+        for (id, pool) in &self.peers {
+            let id = id.clone();
+            let pool = pool.clone();
+            let args = probe_args.clone();
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("loop-disc-exec-{id}"))
+                .spawn(move || {
+                    let ok = pool.call_fanout("loop_exec_read", &args, budget).is_ok();
+                    let _ = tx.send((id, ok));
+                });
+        }
+        drop(tx);
+
+        let mut finished = 0usize;
+        while finished < total_peers {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok((id, true)) => return Some(id),
+                Ok((_, false)) => finished += 1,
+                Err(_) => break,
             }
-            None
-        })
+        }
+        None
     }
 
     fn aggregate_engine_status(&self, surface: &Surface) -> Result<Value> {
         let local_id = self.local_node.clone();
         let local_res = surface.invoke_local("loop_engine_status", &json!({}));
-        let peer_results: Vec<(String, Result<Value>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .peers
-                .iter()
-                .map(|(id, pool)| {
-                    let id = id.clone();
-                    let pool = pool.clone();
-                    scope.spawn(move || (id, pool.call("loop_engine_status", &json!({}))))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
-        });
+        let peer_results = self.fanout_call_all("loop_engine_status", &json!({}));
 
         let mut nodes_map = serde_json::Map::new();
         let mut online_count = 0usize;
@@ -1107,22 +1407,7 @@ impl Router {
 
         let local_id = self.local_node.clone();
         let local_res = surface.invoke_local("loop_list_tasks", &per_node_args);
-        let peer_results: Vec<(String, Result<Value>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .peers
-                .iter()
-                .map(|(id, pool)| {
-                    let id = id.clone();
-                    let pool = pool.clone();
-                    let args = per_node_args.clone();
-                    scope.spawn(move || (id, pool.call("loop_list_tasks", &args)))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
-        });
+        let peer_results = self.fanout_call_all("loop_list_tasks", &per_node_args);
 
         // If local validation failed (e.g. invalid state), propagate immediately.
         if let Err(ref code) = local_res
@@ -1186,19 +1471,7 @@ impl Router {
 
     fn aggregate_cruise_list(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {
         let local_res = surface.invoke_local("loop_cruise_list", clean_args);
-        let peer_results: Vec<(String, Result<Value>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .peers
-                .iter()
-                .map(|(id, pool)| {
-                    let id = id.clone();
-                    let pool = pool.clone();
-                    let args = clean_args.clone();
-                    scope.spawn(move || (id, pool.call("loop_cruise_list", &args)))
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
+        let peer_results = self.fanout_call_all("loop_cruise_list", clean_args);
 
         let mut snapshots = Vec::new();
         let mut first_err: Option<String> = None;
@@ -1289,22 +1562,7 @@ impl Router {
 
     fn broadcast_cruise_config(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {
         let local_snap = surface.invoke_local("loop_cruise_config", clean_args)?;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .peers
-                .iter()
-                .map(|(_, pool)| {
-                    let pool = pool.clone();
-                    let args = clean_args.clone();
-                    scope.spawn(move || {
-                        let _ = pool.call("loop_cruise_config", &args);
-                    })
-                })
-                .collect();
-            for h in handles {
-                let _ = h.join();
-            }
-        });
+        let _ = self.fanout_call_all("loop_cruise_config", clean_args);
         let mut merged = self
             .aggregate_cruise_list(surface, &json!({}))
             .unwrap_or(local_snap.clone());
@@ -1315,7 +1573,7 @@ impl Router {
     }
 
     fn federated_cruise_decide(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {
-        let mut last_err: Option<String> = None;
+        let mut last_err: Option<String>;
         match surface.invoke_local("loop_cruise_decide", clean_args) {
             Ok(_) => {
                 return self.aggregate_cruise_list(surface, &json!({}));
@@ -1377,7 +1635,7 @@ impl Router {
     }
 }
 
-fn strip_node_arg(arguments: &Value) -> Value {
+pub(crate) fn strip_node_arg(arguments: &Value) -> Value {
     let mut cloned = arguments.clone();
     if let Some(obj) = cloned.as_object_mut() {
         obj.remove("node");
@@ -1436,7 +1694,7 @@ fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
-fn looks_like_discoverable_task_ref(task_ref: &str) -> bool {
+pub(crate) fn looks_like_discoverable_task_ref(task_ref: &str) -> bool {
     if let Some(rest) = task_ref.strip_prefix("tsk_") {
         rest.len() == 24 && rest.bytes().all(|b| b.is_ascii_hexdigit())
     } else if let Some(rest) = task_ref.strip_prefix("ext_") {

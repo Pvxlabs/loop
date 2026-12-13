@@ -316,8 +316,8 @@
             "type": "integer",
             "minimum": 100,
             "maximum": 300000,
-            "default": 30000,
-            "description": "Maximum milliseconds to wait synchronously before continuing in the background."
+            "default": 15000,
+            "description": "Maximum milliseconds to wait synchronously before continuing in the background (clamped to 18000ms per stdio turn to avoid MCP client timeout disconnects)."
           },
           "background": {
             "type": "boolean",

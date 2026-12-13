@@ -24,11 +24,13 @@ fn run() -> Result<()> {
     if !stdio {
         return Err("MCP_STDIO_REQUIRED".into());
     }
-    let config = EngineConfig::from_env()?;
+    let mut config = EngineConfig::from_env()?;
+    if let Some(custom_db) = database {
+        config.db_path = custom_db;
+    }
     let runtime = tmux::Runtime::from_config(&config);
-    let path = database.unwrap_or_else(|| config.db_path.clone());
     let store = Arc::new(
-        Store::open(&path)?
+        Store::open(&config.db_path)?
             .with_host(config.host.clone())
             .with_pi_session_dir(config.pi_session_dir.clone()),
     );

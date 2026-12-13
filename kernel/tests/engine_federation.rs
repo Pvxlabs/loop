@@ -295,3 +295,109 @@ fn full_surface_exec_socket_proxies_local_and_federated_calls_without_recursion(
 
     server.stop();
 }
+
+#[test]
+fn cold_discovery_and_fanout_do_not_stall_behind_hung_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let imac_db = dir.path().join("imac/engine.sqlite3");
+    let p620_db = dir.path().join("p620/engine.sqlite3");
+    std::fs::create_dir_all(dir.path().join("imac/ws")).unwrap();
+    std::fs::create_dir_all(dir.path().join("p620/ws")).unwrap();
+
+    let imac_store = Arc::new(Store::open(&imac_db).unwrap().with_host("imac"));
+    let p620_store = Store::open(&p620_db).unwrap().with_host("workstation-p620");
+    let p620_task = p620_store
+        .submit(loop_decision_kernel::engine::store::SubmitRequest {
+            provider: "claude".into(),
+            workspace: dir.path().join("p620/ws").to_string_lossy().into_owned(),
+            prompt: "fast p620 task".into(),
+            title: Some("P620 秒回任务".into()),
+            project: Some("orion-microfm".into()),
+            model: None,
+            parent_task_id: None,
+            execution_mode: Some("stdio".into()),
+            tmux_tag: None,
+            continue_session: false,
+            capsule_id: Some("none".into()),
+            callback_chat: None,
+        })
+        .unwrap();
+
+    let mcp_bin = ensure_loop_mcp_binary();
+    // Note: "air" sorts BEFORE "p620" in BTreeMap, and here simulates a half-open /
+    // sleeping laptop SSH session (`sleep 30`). `discover_task_owner` must return
+    // P620 immediately without blocking on "air".
+    let cfg = FederationConfig {
+        local_node: "imac".into(),
+        connect_timeout_s: 1,
+        nodes: vec![
+            NodeSpec {
+                id: "imac".into(),
+                aliases: vec!["imac".into()],
+                ssh_target: None,
+                mcp_bin: None,
+                command: None,
+                args: Vec::new(),
+                workspace_prefixes: Vec::new(),
+            },
+            NodeSpec {
+                id: "air".into(),
+                aliases: vec!["air".into()],
+                ssh_target: None,
+                mcp_bin: None,
+                command: Some("/bin/sleep".into()),
+                args: vec!["30".into()],
+                workspace_prefixes: Vec::new(),
+            },
+            NodeSpec {
+                id: "p620".into(),
+                aliases: vec!["p620".into(), "workstation-p620".into()],
+                ssh_target: None,
+                mcp_bin: None,
+                command: Some("/usr/bin/env".into()),
+                args: vec![
+                    "LOOP_ENGINE_HOST=workstation-p620".into(),
+                    "LOOP_FEDERATION_DISABLED=1".into(),
+                    mcp_bin,
+                    "--stdio".into(),
+                    "--db".into(),
+                    p620_db.to_string_lossy().into_owned(),
+                ],
+                workspace_prefixes: vec!["/hot/".into()],
+            },
+        ],
+    };
+
+    let imac_surface = Surface::new(imac_store)
+        .without_exec_socket()
+        .with_federation(Arc::new(Router::new(cfg)));
+
+    let disc_started = std::time::Instant::now();
+    let fetched = imac_surface
+        .invoke("loop_get_task", &json!({ "task_ref": p620_task.task_ref }))
+        .unwrap();
+    assert_eq!(fetched["node"], "p620");
+    assert_eq!(fetched["title"], "P620 秒回任务");
+    assert!(
+        disc_started.elapsed() < std::time::Duration::from_secs(2),
+        "cold discovery blocked behind hung 'air' peer for {:?}",
+        disc_started.elapsed()
+    );
+
+    // `node: "all"` aggregation must also return within bounded fanout deadline (~4s)
+    // instead of waiting 30s for `/bin/sleep 30`, marking `air` offline cleanly.
+    let agg_started = std::time::Instant::now();
+    let cluster = imac_surface
+        .invoke("loop_engine_status", &json!({ "node": "all" }))
+        .unwrap();
+    assert_eq!(cluster["online_count"], 2);
+    assert_eq!(cluster["offline_count"], 1);
+    assert_eq!(cluster["nodes"]["imac"]["online"], true);
+    assert_eq!(cluster["nodes"]["p620"]["online"], true);
+    assert_eq!(cluster["nodes"]["air"]["online"], false);
+    assert!(
+        agg_started.elapsed() < std::time::Duration::from_secs(7),
+        "cluster fanout blocked behind hung 'air' peer for {:?}",
+        agg_started.elapsed()
+    );
+}
