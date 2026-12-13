@@ -281,6 +281,16 @@ const AGY_TRUST_DIALOG_MARKERS: [&str; 2] = [
 /// `pi` main view. The startup banner ("escape interrupt · … · ctrl+o more")
 /// is present before Ink attaches stdin, and the footer model line follows.
 const PI_READY_MARKERS: [&str; 2] = ["escape interrupt", "ctrl+o more"];
+/// Busy/retry/compaction status markers rendered around the `pi` input box.
+const PI_BUSY_MARKERS: [&str; 6] = [
+    "Retrying (",
+    "Compacting context",
+    "Auto-compacting",
+    "Summarizing branch",
+    "to cancel)",
+    "to interrupt)",
+];
+const PI_SPINNER_CHARS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 /// Project trust is prompted only when `.pi` resources exist and `--approve`
 /// was not supplied; the first option ("Trust") is pre-selected.
 const PI_TRUST_DIALOG_MARKERS: [&str; 2] = [
@@ -3591,7 +3601,102 @@ fn classify_pi_screen(screen: &str) -> Screen {
     {
         return Screen::Ready;
     }
+    if is_pi_scrolled_idle_screen(screen) {
+        return Screen::Ready;
+    }
     Screen::Waiting
+}
+
+fn is_pi_divider_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains("────")
+        && trimmed
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .all(|ch| ch == '─')
+}
+
+fn has_pi_token_stat(line: &str, arrow: char) -> bool {
+    let mut rest = line;
+    while let Some(idx) = rest.find(arrow) {
+        let after = &rest[idx + arrow.len_utf8()..];
+        if after.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn is_pi_footer_stats_line(line: &str) -> bool {
+    let has_tokens = has_pi_token_stat(line, '↑') && has_pi_token_stat(line, '↓');
+    if !has_tokens {
+        return false;
+    }
+    line.contains("%/")
+        || line.contains("?/")
+        || line.contains("(auto)")
+        || line.contains(" • ")
+        || line.contains(" → ")
+}
+
+fn line_has_pi_busy_signal(line: &str) -> bool {
+    PI_BUSY_MARKERS.iter().any(|marker| line.contains(marker))
+        || line.chars().any(|ch| PI_SPINNER_CHARS.contains(&ch))
+}
+
+/// Detect an idle `pi` TUI after long first-turn output has scrolled the top
+/// startup banner out of tmux's capture window: an input box divider (`────`)
+/// near the bottom followed closely by the footer token/model status line,
+/// with no active retry/compaction/working status around the editor.
+fn is_pi_scrolled_idle_screen(screen: &str) -> bool {
+    let non_empty: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.len() < 2 {
+        return false;
+    }
+
+    let min_div_idx = non_empty.len().saturating_sub(10);
+    let Some(div_idx) = (min_div_idx..non_empty.len())
+        .rev()
+        .find(|&idx| is_pi_divider_line(non_empty[idx]))
+    else {
+        return false;
+    };
+
+    let footer_search_end = (div_idx + 7).min(non_empty.len());
+    let Some(stats_idx) =
+        ((div_idx + 1)..footer_search_end).find(|&idx| is_pi_footer_stats_line(non_empty[idx]))
+    else {
+        return false;
+    };
+
+    let top_search_start = div_idx.saturating_sub(6);
+    let top_div_idx = (top_search_start..div_idx)
+        .rev()
+        .find(|&idx| is_pi_divider_line(non_empty[idx]));
+    let check_start = top_div_idx.unwrap_or(div_idx);
+
+    if non_empty[check_start..=stats_idx]
+        .iter()
+        .any(|line| line_has_pi_busy_signal(line))
+    {
+        return false;
+    }
+
+    if top_div_idx.is_none()
+        && (div_idx.saturating_sub(4)..div_idx).any(|idx| {
+            let line = non_empty[idx];
+            line.starts_with('─') && line_has_pi_busy_signal(line)
+        })
+    {
+        return false;
+    }
+
+    true
 }
 
 /// True when the `pi` project-trust cursor sits on the first option ("Trust").
@@ -3878,6 +3983,82 @@ mod tests {
         let ready = " ▀▀█  v1.9.1\n █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more";
         assert!(matches!(classify_pi_screen(ready), Screen::Ready));
         assert!(matches!(classify_pi_screen("starting node"), Screen::Waiting));
+    }
+
+    #[test]
+    fn pi_screen_classification_detects_scrolled_idle_footer() {
+        let scrolled_ready = [
+            "Turn 1 long output line A",
+            "Turn 1 long output line B",
+            "────────────────────────",
+            "",
+            "────────────────────────",
+            "~/dev/loop (main)",
+            "↑128k ↓23k ... gemini-4-neon • high",
+        ]
+        .join("\n");
+        assert!(matches!(classify_pi_screen(&scrolled_ready), Screen::Ready));
+
+        let scrolled_real_footer_with_ext = [
+            "Earlier output mentioning Retrying (1/3) in code",
+            "────────────────────────────────────────",
+            "────────────────────────────────────────",
+            "/work/dev/loop (main)",
+            "↑128k ↓23k R12k W4k CH85.0% $0.123 12.3%/1M (auto)   gemini-4-neon • high",
+            "loop-pi-kit: ready",
+        ]
+        .join("\n");
+        assert!(matches!(
+            classify_pi_screen(&scrolled_real_footer_with_ext),
+            Screen::Ready
+        ));
+
+        // Trust dialog still wins even if dividers and footer tokens appear on screen.
+        let trust_with_footer = [
+            "────────────────────────",
+            " Trust project folder?",
+            " This allows pi to load .pi settings and resources",
+            " → Trust",
+            "────────────────────────",
+            "↑128k ↓23k 12.3%/1M (auto)   gemini-4-neon • high",
+        ]
+        .join("\n");
+        assert!(matches!(
+            classify_pi_screen(&trust_with_footer),
+            Screen::TrustDialog {
+                highlight_on_yes: true
+            }
+        ));
+
+        // Retrying / compacting / active working indicator must keep waiting.
+        let retrying = [
+            "────────────────────────",
+            "────────────────────────",
+            "Retrying (1/3) in 2s... (esc to cancel)",
+            "~/dev/loop (main)",
+            "↑128k ↓23k 12.3%/1M (auto)   gemini-4-neon • high",
+        ]
+        .join("\n");
+        assert!(matches!(classify_pi_screen(&retrying), Screen::Waiting));
+
+        let embedded_working = [
+            "─ ⠋ Working (esc to interrupt) ─────────",
+            "────────────────────────────────────────",
+            "~/dev/loop (main)",
+            "↑128k ↓23k 12.3%/1M (auto)   gemini-4-neon • high",
+        ]
+        .join("\n");
+        assert!(matches!(
+            classify_pi_screen(&embedded_working),
+            Screen::Waiting
+        ));
+
+        // Pure startup or divider without footer status bar must stay Waiting.
+        assert!(matches!(classify_pi_screen("starting node"), Screen::Waiting));
+        let no_status_bar = "────────────────────────\n────────────────────────\n~/dev/loop (main)";
+        assert!(matches!(classify_pi_screen(no_status_bar), Screen::Waiting));
+        let missing_stats = "────────────────────────\n────────────────────────\n↑128k ↓23k";
+        assert!(matches!(classify_pi_screen(missing_stats), Screen::Waiting));
     }
 
     #[test]
