@@ -23,8 +23,8 @@ private enum TasksRoute: Hashable {
 }
 
 /// Pure native iOS 26 / 27 root shell for `LoopRemote` preserving Loop's signature Linear layout:
-/// - Native Liquid Glass **3 + 1** floating bottom dock:
-///   `Inbox` / `Tasks` / `+ Start a Loop` capsule + standalone circular Proactive Cruise orb
+/// - 100% native iOS 27 `TabView` (`Tab` + `TabRole.prominent`) in a **3 + 1** Liquid Glass bottom bar:
+///   `Inbox` / `Tasks` / `+ Start a Loop` + standalone `Loop` Cruise circle button
 ///   (tap to toggle rotating gradient-orange Cruise, long-press to open settings & proposals)
 /// - `Inbox`: unhandled tasks, alerts, and Proactive Cruise proposals
 /// - `Tasks`: `Runtime` at top, `Recent` directly below, and `Archived` full-page entry at the bottom
@@ -32,6 +32,8 @@ public struct LoopRemoteRootView: View {
     private enum RemoteTab: String, Hashable {
         case inbox
         case tasks
+        case newLoop
+        case cruise
     }
 
     @Bindable var store: RemoteHubStore
@@ -48,7 +50,6 @@ public struct LoopRemoteRootView: View {
     @State private var showPairing = false
 
     @Namespace private var filterNamespace
-    @Namespace private var dockNamespace
 
     public init(store: RemoteHubStore) {
         self.store = store
@@ -58,14 +59,94 @@ public struct LoopRemoteRootView: View {
         store.selectedNode == "all" ? "auto" : store.selectedNode
     }
 
-    private var isAtRootLevel: Bool {
-        switch activeTab {
-        case .inbox:
-            return inboxPath.isEmpty
-        case .tasks:
-            return tasksPath.isEmpty
-        }
+    private var tabSelectionBinding: Binding<RemoteTab> {
+        Binding(
+            get: { activeTab },
+            set: { newValue in
+                switch newValue {
+                case .newLoop:
+                    RemoteHaptics.lightImpact()
+                    composerDefaultNode = activeDefaultNode
+                    showComposer = true
+                case .cruise:
+                    RemoteHaptics.lightImpact()
+                    store.toggleAutoCruise()
+                case .inbox, .tasks:
+                    activeTab = newValue
+                }
+            }
+        )
     }
+
+    private var cruiseTabRole: TabRole {
+        if #available(iOS 27.0, macOS 27.0, *) {
+            return .prominent
+        }
+        return .search
+    }
+
+    #if os(iOS)
+    /// Larger bold circle ring rendered natively inside iOS 27's prominent Tab button (resting state).
+    fileprivate static let loopTabRingImage: UIImage = {
+        let size = CGSize(width: 28, height: 28)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let img = renderer.image { ctx in
+            let lineWidth: CGFloat = 3.6
+            let inset = lineWidth / 2 + 1.0
+            let rect = CGRect(origin: .zero, size: size).insetBy(dx: inset, dy: inset)
+            ctx.cgContext.setStrokeColor(UIColor.label.cgColor)
+            ctx.cgContext.setLineWidth(lineWidth)
+            ctx.cgContext.strokeEllipse(in: rect)
+        }
+        return img.withRenderingMode(.alwaysTemplate)
+    }()
+
+    /// Pre-rendered 36-frame warm-orange angular gradient ring for smooth native Cruise rotation.
+    fileprivate static let orangeCruiseFrames: [UIImage] = {
+        let frameCount = 36
+        let size = CGSize(width: 28, height: 28)
+        let lineWidth: CGFloat = 3.6
+        let radius = (min(size.width, size.height) - lineWidth) / 2 - 1.0
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let stops: [(CGFloat, CGFloat, CGFloat)] = [
+            (1.00, 0.71, 0.15), // #FFB627
+            (1.00, 0.54, 0.00), // #FF8A00
+            (1.00, 0.33, 0.00), // #FF5500
+            (1.00, 0.20, 0.00), // #FF3300
+            (1.00, 0.42, 0.00), // #FF6B00
+            (1.00, 0.71, 0.15)  // #FFB627 seamless loop
+        ]
+        let segments = 72
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return (0..<frameCount).map { frame in
+            let angleOffset = CGFloat(frame) * (2.0 * .pi / CGFloat(frameCount))
+            let img = renderer.image { ctx in
+                let cg = ctx.cgContext
+                cg.setLineWidth(lineWidth)
+                cg.setLineCap(.butt)
+                for i in 0..<segments {
+                    let t = CGFloat(i) / CGFloat(segments)
+                    let scaled = t * CGFloat(stops.count - 1)
+                    let idx = min(Int(scaled), stops.count - 2)
+                    let frac = scaled - CGFloat(idx)
+                    let c0 = stops[idx]
+                    let c1 = stops[idx + 1]
+                    let r = c0.0 + (c1.0 - c0.0) * frac
+                    let g = c0.1 + (c1.1 - c0.1) * frac
+                    let b = c0.2 + (c1.2 - c0.2) * frac
+
+                    let a0 = angleOffset + t * 2.0 * .pi
+                    let a1 = angleOffset + (CGFloat(i + 1) / CGFloat(segments)) * 2.0 * .pi + 0.02
+                    cg.setStrokeColor(UIColor(red: r, green: g, blue: b, alpha: 1.0).cgColor)
+                    cg.beginPath()
+                    cg.addArc(center: center, radius: radius, startAngle: a0, endAngle: a1, clockwise: false)
+                    cg.strokePath()
+                }
+            }
+            return img.withRenderingMode(.alwaysOriginal)
+        }
+    }()
+    #endif
 
     public var body: some View {
         Group {
@@ -118,159 +199,113 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Native iOS 26 / 27 Liquid Glass 3 + 1 Shell
+    // MARK: - 100% Native iOS 27 Liquid Glass TabView (3 + 1 Prominent Layout)
 
     private var pairedTabView: some View {
-        ZStack {
-            NavigationStack(path: $inboxPath) {
-                inboxListView
-                    .navigationTitle("Inbox")
-                    #if os(iOS)
-                    .navigationBarTitleDisplayMode(.large)
-                    #endif
-                    .toolbar { inboxToolbar }
-                    .navigationDestination(for: NavigatedRemoteTask.self) { target in
-                        RemoteTaskDetailView(store: store, initialTask: target.task)
-                            .onAppear {
-                                store.markInboxRead(target.task)
-                            }
-                    }
-            }
-            .opacity(activeTab == .inbox ? 1 : 0)
-            .allowsHitTesting(activeTab == .inbox)
-            .accessibilityHidden(activeTab != .inbox)
-
-            NavigationStack(path: $tasksPath) {
-                tasksListView
-                    .navigationTitle("Tasks")
-                    #if os(iOS)
-                    .navigationBarTitleDisplayMode(.large)
-                    #endif
-                    .toolbar { tasksToolbar }
-                    .navigationDestination(for: TasksRoute.self) { route in
-                        switch route {
-                        case .task(let target):
+        TabView(selection: tabSelectionBinding) {
+            Tab(value: RemoteTab.inbox) {
+                NavigationStack(path: $inboxPath) {
+                    inboxListView
+                        .navigationTitle("Inbox")
+                        #if os(iOS)
+                        .navigationBarTitleDisplayMode(.large)
+                        #endif
+                        .toolbar { inboxToolbar }
+                        .navigationDestination(for: NavigatedRemoteTask.self) { target in
                             RemoteTaskDetailView(store: store, initialTask: target.task)
+                                #if os(iOS)
+                                .toolbar(.hidden, for: .tabBar)
+                                #endif
                                 .onAppear {
                                     store.markInboxRead(target.task)
                                 }
-                        case .archived:
-                            RemoteArchivedTasksView(store: store) { task in
-                                tasksPath.append(.task(NavigatedRemoteTask(task: task)))
+                        }
+                        #if os(iOS)
+                        .background(
+                            CruiseTabBarBridge(
+                                isActive: store.isCruiseActive,
+                                onLongPressCruise: {
+                                    RemoteHaptics.mediumImpact()
+                                    showCruise = true
+                                }
+                            )
+                            .frame(width: 0, height: 0)
+                        )
+                        #endif
+                }
+            } label: {
+                Image(systemName: "tray")
+                    .accessibilityLabel("Inbox")
+            }
+            .badge(store.inboxUnreadCount)
+
+            Tab(value: RemoteTab.tasks) {
+                NavigationStack(path: $tasksPath) {
+                    tasksListView
+                        .navigationTitle("Tasks")
+                        #if os(iOS)
+                        .navigationBarTitleDisplayMode(.large)
+                        #endif
+                        .toolbar { tasksToolbar }
+                        .navigationDestination(for: TasksRoute.self) { route in
+                            switch route {
+                            case .task(let target):
+                                RemoteTaskDetailView(store: store, initialTask: target.task)
+                                    #if os(iOS)
+                                    .toolbar(.hidden, for: .tabBar)
+                                    #endif
+                                    .onAppear {
+                                        store.markInboxRead(target.task)
+                                    }
+                            case .archived:
+                                RemoteArchivedTasksView(store: store) { task in
+                                    tasksPath.append(.task(NavigatedRemoteTask(task: task)))
+                                }
+                                #if os(iOS)
+                                .toolbar(.hidden, for: .tabBar)
+                                #endif
                             }
                         }
-                    }
+                        #if os(iOS)
+                        .background(
+                            CruiseTabBarBridge(
+                                isActive: store.isCruiseActive,
+                                onLongPressCruise: {
+                                    RemoteHaptics.mediumImpact()
+                                    showCruise = true
+                                }
+                            )
+                            .frame(width: 0, height: 0)
+                        )
+                        #endif
+                }
+            } label: {
+                Image(systemName: "checklist")
+                    .accessibilityLabel("Tasks")
             }
-            .opacity(activeTab == .tasks ? 1 : 0)
-            .allowsHitTesting(activeTab == .tasks)
-            .accessibilityHidden(activeTab != .tasks)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if isAtRootLevel {
-                liquidGlassBottomDock
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(RemoteMotion.snappy, value: isAtRootLevel)
-    }
 
-    private var liquidGlassBottomDock: some View {
-        GlassEffectContainer(spacing: 14) {
-            HStack(spacing: 14) {
-                HStack(spacing: 4) {
-                    dockTabButton(
-                        tab: .inbox,
-                        systemImage: activeTab == .inbox ? "tray.fill" : "tray",
-                        accessibilityLabel: "Inbox",
-                        badgeCount: store.inboxUnreadCount
-                    )
-
-                    dockTabButton(
-                        tab: .tasks,
-                        systemImage: "checklist",
-                        accessibilityLabel: "Tasks",
-                        badgeCount: 0
-                    )
-
-                    Button {
-                        RemoteHaptics.lightImpact()
-                        composerDefaultNode = activeDefaultNode
-                        showComposer = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(Color.primary)
-                            .frame(width: 64, height: 48)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
+            Tab(value: RemoteTab.newLoop) {
+                Color.clear
+            } label: {
+                Image(systemName: "plus")
                     .accessibilityLabel("Start a Loop")
-                }
-                .padding(.horizontal, 6)
-                .frame(height: 58)
-                .glassEffect(.regular.interactive(), in: .capsule)
+            }
 
-                RemoteCruiseOrbButton(
-                    isActive: store.isCruiseActive,
-                    pendingProposalCount: store.pendingCruiseProposals.count,
-                    onToggle: {
-                        RemoteHaptics.lightImpact()
-                        store.toggleAutoCruise()
-                    },
-                    onOpenSettings: {
-                        RemoteHaptics.mediumImpact()
-                        showCruise = true
-                    }
-                )
+            Tab(value: RemoteTab.cruise, role: cruiseTabRole) {
+                Color.clear
+            } label: {
+                #if os(iOS)
+                Image(uiImage: store.isCruiseActive ? Self.orangeCruiseFrames[0] : Self.loopTabRingImage)
+                    .accessibilityLabel(store.isCruiseActive ? "Proactive Cruise Active" : "Proactive Cruise")
+                #else
+                Image(systemName: "circle")
+                    .accessibilityLabel("Proactive Cruise")
+                #endif
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-    }
-
-    private func dockTabButton(
-        tab: RemoteTab,
-        systemImage: String,
-        accessibilityLabel: String,
-        badgeCount: Int
-    ) -> some View {
-        let selected = activeTab == tab
-        return Button {
-            if activeTab != tab {
-                RemoteHaptics.lightImpact()
-                withAnimation(RemoteMotion.snappy) {
-                    activeTab = tab
-                }
-            }
-        } label: {
-            ZStack {
-                if selected {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.11))
-                        .matchedGeometryEffect(id: "activeDockPill", in: dockNamespace)
-                }
-
-                Image(systemName: systemImage)
-                    .font(.system(size: 19, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? Color.primary : Color.secondary)
-                    .overlay(alignment: .topTrailing) {
-                        if badgeCount > 0 {
-                            Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                                .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, badgeCount > 9 ? 5 : 4)
-                                .frame(minWidth: 17, minHeight: 17)
-                                .background(Capsule().fill(Color.red))
-                                .offset(x: 11, y: -8)
-                        }
-                    }
-            }
-            .frame(width: 68, height: 48)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityLabel)
+        #if os(iOS)
+        .tabBarMinimizeBehavior(.onScrollDown)
+        #endif
     }
 
     // MARK: - Inbox Tab (Unhandled Tasks, Alerts & Proactive Cruise Proposals)
@@ -771,7 +806,7 @@ public struct LoopRemoteRootView: View {
             switch tab {
             case .inbox:
                 inboxPath.append(NavigatedRemoteTask(task: task))
-            case .tasks:
+            case .tasks, .newLoop, .cruise:
                 tasksPath.append(.task(NavigatedRemoteTask(task: task)))
             }
         } label: {
@@ -1188,80 +1223,150 @@ struct LoopRemoteMark: View {
     }
 }
 
-// MARK: - Standalone Liquid Glass Proactive Cruise Orb Button
+#if os(iOS)
+// MARK: - Native iOS 27 TabBar Cruise Bridge (Long-Press Settings + Rotating Gradient Icon)
 
-/// Standalone circular Proactive Cruise button in the bottom dock:
-/// - Larger bold ring (29x29pt, 3.8pt stroke) inside a 58x58pt Liquid Glass orb
-/// - Tap to immediately toggle Proactive Cruise on/off
-/// - Long-press (0.42s) to open detailed Cruise settings & proposals sheet
-/// - When active, smoothly rotates a vibrant warm-orange AngularGradient ring with ambient glow
-private struct RemoteCruiseOrbButton: View {
+private final class CruiseLongPressGestureRecognizer: UILongPressGestureRecognizer {}
+
+/// Attaches to the enclosing native `UITabBarController` without altering its Liquid Glass layout:
+/// 1. Adds a targeted long-press recognizer on the rightmost prominent Cruise button to open Cruise settings.
+/// 2. Smoothly rotates the Cruise tab's gradient-orange `UIImage` frames while Proactive Cruise is active.
+private struct CruiseTabBarBridge: UIViewControllerRepresentable {
     let isActive: Bool
-    let pendingProposalCount: Int
-    let onToggle: () -> Void
-    let onOpenSettings: () -> Void
+    let onLongPressCruise: () -> Void
 
-    @State private var isPressing = false
+    func makeUIViewController(context: Context) -> BridgeViewController {
+        let vc = BridgeViewController()
+        vc.isActive = isActive
+        vc.onLongPressCruise = onLongPressCruise
+        return vc
+    }
 
-    private static let orangeRingGradient = AngularGradient(
-        gradient: Gradient(colors: [
-            Color(red: 1.00, green: 0.71, blue: 0.15), // #FFB627
-            Color(red: 1.00, green: 0.54, blue: 0.00), // #FF8A00
-            Color(red: 1.00, green: 0.33, blue: 0.00), // #FF5500
-            Color(red: 1.00, green: 0.20, blue: 0.00), // #FF3300
-            Color(red: 1.00, green: 0.42, blue: 0.00), // #FF6B00
-            Color(red: 1.00, green: 0.71, blue: 0.15)  // #FFB627 seamless loop
-        ]),
-        center: .center
-    )
+    func updateUIViewController(_ uiViewController: BridgeViewController, context: Context) {
+        uiViewController.onLongPressCruise = onLongPressCruise
+        uiViewController.setCruiseActive(isActive)
+    }
 
-    var body: some View {
-        TimelineView(.animation(paused: !isActive)) { timeline in
-            let seconds = timeline.date.timeIntervalSinceReferenceDate
-            let rotationDegrees = isActive ? (seconds * 160).truncatingRemainder(dividingBy: 360) : 0
+    @MainActor
+    final class BridgeViewController: UIViewController, UIGestureRecognizerDelegate {
+        var isActive: Bool = false
+        var onLongPressCruise: (() -> Void)?
 
-            ZStack {
-                if isActive {
-                    Circle()
-                        .stroke(Self.orangeRingGradient, lineWidth: 3.8)
-                        .frame(width: 29, height: 29)
-                        .rotationEffect(.degrees(rotationDegrees))
-                        .shadow(
-                            color: Color(red: 1.0, green: 0.42, blue: 0.0).opacity(0.48),
-                            radius: 7,
-                            x: 0,
-                            y: 0
-                        )
-                        .transition(.opacity)
-                } else {
-                    Circle()
-                        .stroke(Color.primary, lineWidth: 3.8)
-                        .frame(width: 29, height: 29)
-                        .transition(.opacity)
+        private weak var attachedTabBarController: UITabBarController?
+        private var rotationTimer: Timer?
+        private var frameIndex: Int = 0
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            attachIfNeeded()
+            syncRotation()
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            attachIfNeeded()
+            syncRotation()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            stopTimer()
+        }
+
+        deinit {
+            rotationTimer?.invalidate()
+        }
+
+        func setCruiseActive(_ active: Bool) {
+            isActive = active
+            attachIfNeeded()
+            syncRotation()
+        }
+
+        private func attachIfNeeded() {
+            guard let tbc = findTabBarController() else { return }
+            attachedTabBarController = tbc
+            let tabBar = tbc.tabBar
+            let alreadyInstalled = (tabBar.gestureRecognizers ?? []).contains {
+                $0 is CruiseLongPressGestureRecognizer
+            }
+            if !alreadyInstalled {
+                let lp = CruiseLongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+                lp.minimumPressDuration = 0.42
+                lp.cancelsTouchesInView = true
+                lp.delegate = self
+                tabBar.addGestureRecognizer(lp)
+            }
+        }
+
+        private func findTabBarController() -> UITabBarController? {
+            if let tbc = self.tabBarController {
+                return tbc
+            }
+            var cursor = self.parent
+            while let p = cursor {
+                if let tbc = p as? UITabBarController {
+                    return tbc
+                }
+                cursor = p.parent
+            }
+            return nil
+        }
+
+        @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            guard recognizer.state == .began else { return }
+            onLongPressCruise?()
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let tabBar = gestureRecognizer.view else { return false }
+            let location = gestureRecognizer.location(in: tabBar)
+            let isRTL = tabBar.effectiveUserInterfaceLayoutDirection == .rightToLeft
+            if isRTL {
+                return location.x <= 84
+            }
+            return location.x >= tabBar.bounds.width - 84
+        }
+
+        private func syncRotation() {
+            if isActive {
+                applyCruiseImage(LoopRemoteRootView.orangeCruiseFrames[frameIndex])
+                startTimerIfNeeded()
+            } else {
+                stopTimer()
+                applyCruiseImage(LoopRemoteRootView.loopTabRingImage)
+            }
+        }
+
+        private func startTimerIfNeeded() {
+            guard rotationTimer == nil else { return }
+            let timer = Timer(timeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    let frames = LoopRemoteRootView.orangeCruiseFrames
+                    self.frameIndex = (self.frameIndex + 1) % frames.count
+                    self.applyCruiseImage(frames[self.frameIndex])
                 }
             }
-            .frame(width: 58, height: 58)
-            .contentShape(Circle())
-            .glassEffect(.regular.interactive(), in: .circle)
-            .scaleEffect(isPressing ? 0.90 : 1.0)
-            .animation(.spring(response: 0.24, dampingFraction: 0.72), value: isPressing)
-            .animation(RemoteMotion.snappy, value: isActive)
+            RunLoop.main.add(timer, forMode: .common)
+            rotationTimer = timer
         }
-        .onTapGesture {
-            onToggle()
+
+        private func stopTimer() {
+            rotationTimer?.invalidate()
+            rotationTimer = nil
         }
-        .onLongPressGesture(minimumDuration: 0.42, pressing: { pressing in
-            isPressing = pressing
-        }) {
-            onOpenSettings()
+
+        private func applyCruiseImage(_ image: UIImage) {
+            guard let tbc = attachedTabBarController ?? findTabBarController() else { return }
+            if #available(iOS 18.0, *), let lastTab = tbc.tabs.last {
+                lastTab.image = image
+            }
+            if let lastItem = tbc.tabBar.items?.last {
+                lastItem.image = image
+                lastItem.selectedImage = image
+            }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isActive ? "Proactive Cruise Active" : "Proactive Cruise")
-        .accessibilityHint(
-            pendingProposalCount > 0
-                ? "Tap to toggle Proactive Cruise, long press for settings and \(pendingProposalCount) proposals"
-                : "Tap to toggle Proactive Cruise, long press for settings"
-        )
-        .accessibilityAddTraits(.isButton)
     }
 }
+#endif
