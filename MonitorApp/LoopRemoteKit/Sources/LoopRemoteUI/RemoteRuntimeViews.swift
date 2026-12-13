@@ -27,46 +27,102 @@ enum RemoteRuntimeTitleHelper {
     }
 }
 
+// MARK: - Shared Managed Job Canonicalizer & Cumulative Runtime (matches macOS ManagedJobsPanelView)
+
+enum RemoteManagedJobCanon {
+    static func supersededRetryIDs(in jobs: [ManagedJob]) -> Set<String> {
+        var latestIndexByKey: [String: Int] = [:]
+        for (idx, job) in jobs.enumerated() {
+            let key = job.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty { latestIndexByKey[key] = idx }
+        }
+        var hidden = Set<String>()
+        for (idx, job) in jobs.enumerated() {
+            guard job.status == .failed || job.status == .cancelled else { continue }
+            let key = job.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let latest = latestIndexByKey[key], latest > idx {
+                hidden.insert(job.jobRef)
+            }
+        }
+        return hidden
+    }
+
+    static func canonicalJobs(from jobs: [ManagedJob]) -> [ManagedJob] {
+        let hidden = supersededRetryIDs(in: jobs)
+        let filtered = jobs.filter { !hidden.contains($0.jobRef) }
+        let active = filtered.filter(\.isActive)
+        let inactive = filtered.filter { !$0.isActive }
+        return active + inactive
+    }
+
+    static func cumulativeElapsedSeconds(turns: [ObservedTask], jobs: [ManagedJob], now: Date = Date()) -> Int? {
+        if !turns.isEmpty {
+            var total = 0
+            var hasAny = false
+            for turn in turns {
+                let stateUpper = turn.state.uppercased()
+                let isTurnActive = stateUpper == "RUNNING"
+                    || stateUpper == "ACTIVE"
+                    || stateUpper == "QUEUED"
+                    || turn.codexRunning
+                    || turn.jobs.contains(where: \.isActive)
+                if isTurnActive {
+                    let startDate = turn.timestamps.startedAt.flatMap(TimestampParser.date(from:))
+                        ?? turn.timestamps.createdAt.flatMap(TimestampParser.date(from:))
+                    let liveElapsed = startDate.map { max(0, Int(now.timeIntervalSince($0).rounded())) }
+                    let recorded = max(0, turn.elapsedSeconds ?? 0)
+                    let value = max(recorded, liveElapsed ?? 0)
+                    if liveElapsed != nil || turn.elapsedSeconds != nil {
+                        total += value
+                        hasAny = true
+                    }
+                } else if let recorded = turn.elapsedSeconds, recorded >= 0 {
+                    total += recorded
+                    hasAny = true
+                } else if let start = (turn.timestamps.startedAt ?? turn.timestamps.createdAt).flatMap(TimestampParser.date(from:)),
+                          let end = (turn.timestamps.completedAt ?? turn.timestamps.updatedAt).flatMap(TimestampParser.date(from:)) {
+                    total += max(0, Int(end.timeIntervalSince(start).rounded()))
+                    hasAny = true
+                }
+            }
+            if hasAny, total > 0 { return total }
+        }
+        let jobSum = jobs.compactMap(\.elapsedSeconds).reduce(0, +)
+        return jobSum > 0 ? jobSum : nil
+    }
+}
+
 // MARK: - Floating macOS-Style RUNTIME Master Bar (Native iOS 27 Liquid Glass)
 
-/// Floating `36pt` native Liquid Glass RUNTIME bar modeled on Loop macOS `ManagedJobsPanelView`,
-/// hosted inside the detail top `GlassEffectContainer` and expanding into the 3-card
-/// CPU / 内存 / 磁盘 IO telemetry drawer.
+/// Floating `44pt` native Liquid Glass RUNTIME bar modeled on Loop macOS `ManagedJobsPanelView`,
+/// hosted inside the detail top `GlassEffectContainer` and toggling the floating telemetry + `loop-job` drawer.
 struct RemoteRuntimeBarView: View {
     let task: ObservedTask
+    var turns: [ObservedTask] = []
+    var jobs: [ManagedJob] = []
+    var threadTitle: String? = nil
     @Binding var isExpanded: Bool
 
-    private var visibleJobs: [ManagedJob] {
-        task.jobs.filter(\.shouldDisplayInPanel)
+    private var resolvedJobs: [ManagedJob] {
+        RemoteManagedJobCanon.canonicalJobs(from: jobs.isEmpty ? task.jobs : jobs)
     }
 
     private var experimentJobs: [ManagedJob] {
-        visibleJobs.filter(\.isExperiment)
-    }
-
-    private var opsJobs: [ManagedJob] {
-        visibleJobs.filter { !$0.isExperiment }
-    }
-
-    private var primaryJob: ManagedJob? {
-        experimentJobs.first(where: \.isActive)
-            ?? experimentJobs.first
-            ?? opsJobs.first(where: \.isActive)
-            ?? opsJobs.first
+        resolvedJobs.filter { $0.isExperiment && $0.shouldDisplayInPanel }
     }
 
     private var shortTitle: String {
-        if let job = primaryJob {
-            return RemoteRuntimeTitleHelper.compactTitle(from: job.name, limit: 20)
-        }
-        return RemoteRuntimeTitleHelper.compactTitle(from: task.remoteDisplayTitle, limit: 20)
+        let base = threadTitle ?? task.remoteDisplayTitle
+        return RemoteRuntimeTitleHelper.compactTitle(from: base, limit: 18)
     }
 
-    private var elapsedLabel: String {
-        if let text = primaryJob?.elapsedText {
-            return text
-        }
-        if let sec = task.elapsedSeconds, sec > 0 {
+    private var isLive: Bool {
+        task.remoteStatus.isLive || resolvedJobs.contains(where: \.isActive)
+    }
+
+    private func formattedElapsed(at now: Date) -> String {
+        let effectiveTurns = turns.isEmpty ? [task] : turns
+        if let sec = RemoteManagedJobCanon.cumulativeElapsedSeconds(turns: effectiveTurns, jobs: resolvedJobs, now: now) {
             return ManagedJob.formatElapsed(sec)
         }
         return RelativeTime.ago(since: task.remoteUpdatedDate)
@@ -75,7 +131,7 @@ struct RemoteRuntimeBarView: View {
     var body: some View {
         Button {
             RemoteHaptics.lightImpact()
-            withAnimation(RemoteMotion.smooth) {
+            withAnimation(RemoteMotion.snappy) {
                 isExpanded.toggle()
             }
         } label: {
@@ -99,9 +155,17 @@ struct RemoteRuntimeBarView: View {
 
                 Spacer(minLength: 2)
 
-                Text(elapsedLabel)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if isLive {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        Text(formattedElapsed(at: ctx.date))
+                            .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(formattedElapsed(at: Date()))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
 
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10.5, weight: .semibold))
@@ -117,23 +181,58 @@ struct RemoteRuntimeBarView: View {
     }
 }
 
-// MARK: - Expanded RUNTIME Telemetry Drawer (Native Liquid Glass Floating Card)
+// MARK: - Expanded RUNTIME Telemetry & `loop-job` Drawer (Bounded Lazy Scroll — Never Freezes)
 
 struct RemoteRuntimeDrawerView: View {
     let task: ObservedTask
-    var alwaysShowOps: Bool = false
+    var jobs: [ManagedJob] = []
     @State private var showOps = false
 
-    private var visibleJobs: [ManagedJob] {
-        task.jobs.filter(\.shouldDisplayInPanel)
+    private static let maxOpsScrollHeight: CGFloat = 248
+
+    private var canonicalJobs: [ManagedJob] {
+        RemoteManagedJobCanon.canonicalJobs(from: jobs.isEmpty ? task.jobs : jobs)
     }
 
     private var opsJobs: [ManagedJob] {
-        visibleJobs.filter { !$0.isExperiment }
+        canonicalJobs.filter { !$0.isExperiment }
+    }
+
+    private var activeJobs: [ManagedJob] {
+        canonicalJobs.filter(\.isActive)
     }
 
     private var telemetryJob: ManagedJob? {
-        visibleJobs.first(where: \.isActive) ?? visibleJobs.first
+        activeJobs.first ?? canonicalJobs.first
+    }
+
+    private var cpuDisplay: String {
+        let sum = activeJobs.compactMap(\.cpuPct).reduce(0, +)
+        if sum > 0 {
+            return sum >= 100 ? String(format: "%.1fc", sum / 100.0) : String(format: "%.0f%%", sum)
+        }
+        return telemetryJob?.cpuText ?? (task.remoteStatus.isLive ? "Active" : "Idle")
+    }
+
+    private var rssDisplay: String {
+        let sum = activeJobs.compactMap(\.rssBytes).reduce(0, +)
+        if sum > 0 {
+            return ManagedJob.formatBytes(sum)
+        }
+        return telemetryJob?.rssText ?? "—"
+    }
+
+    private var diskIoDisplay: String {
+        let values = activeJobs.compactMap(\.effectiveDiskIoBps)
+        if !values.isEmpty {
+            return ManagedJob.formatBytesPerSecond(values.reduce(0, +))
+        }
+        return telemetryJob?.diskIoText ?? "—"
+    }
+
+    private var opsScrollHeight: CGFloat {
+        let estimated = CGFloat(max(1, opsJobs.count)) * 66
+        return min(Self.maxOpsScrollHeight, estimated)
     }
 
     var body: some View {
@@ -160,22 +259,25 @@ struct RemoteRuntimeDrawerView: View {
 
                 Spacer()
 
-                if !opsJobs.isEmpty && !alwaysShowOps {
+                if !opsJobs.isEmpty {
                     Button {
-                        withAnimation(RemoteMotion.snappy) {
+                        RemoteHaptics.lightImpact()
+                        withAnimation(.snappy(duration: 0.2)) {
                             showOps.toggle()
                         }
                     } label: {
                         HStack(spacing: 4) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 9.5, weight: .semibold))
                             Text("Ops · \(opsJobs.count)")
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced).monospacedDigit())
                             Image(systemName: showOps ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
                         }
                         .foregroundStyle(showOps ? LoopPalette.accent : Color.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(showOps ? LoopPalette.accent.opacity(0.14) : Color.primary.opacity(0.08)))
                     }
                     .buttonStyle(.plain)
                 }
@@ -185,35 +287,55 @@ struct RemoteRuntimeDrawerView: View {
             HStack(spacing: 8) {
                 telemetryCard(
                     title: "CPU",
-                    value: telemetryJob?.cpuText ?? (task.remoteStatus.isLive ? "Active" : "Idle"),
-                    detail: telemetryJob?.workersText ?? task.normalizedNodeID,
+                    value: cpuDisplay,
+                    detail: !activeJobs.isEmpty ? "\(activeJobs.count) active" : (telemetryJob?.workersText ?? task.normalizedNodeID),
                     accent: LoopPalette.accent
                 )
                 telemetryCard(
                     title: "内存",
-                    value: telemetryJob?.rssText ?? "—",
+                    value: rssDisplay,
                     detail: telemetryJob?.pid.map { "PID \($0)" } ?? "RSS",
                     accent: LoopPalette.success
                 )
                 telemetryCard(
                     title: "磁盘 IO",
-                    value: telemetryJob?.diskIoText ?? "—",
+                    value: diskIoDisplay,
                     detail: telemetryJob?.diskIoBreakdownText ?? "NVMe",
                     accent: LoopPalette.warning
                 )
             }
 
-            if (showOps || alwaysShowOps) && !opsJobs.isEmpty {
-                VStack(spacing: 8) {
-                    ForEach(opsJobs) { job in
-                        RemoteManagedJobCardView(job: job)
+            // Bounded, virtualized `loop-job` Ops drawer (ScrollView + LazyVStack, capped at 248pt)
+            if showOps && !opsJobs.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        let runningCount = opsJobs.filter(\.isActive).count
+                        let doneCount = opsJobs.filter { $0.status == .completed }.count
+                        Text(runningCount > 0
+                             ? "LOOP-JOB · \(runningCount) RUNNING · \(doneCount)/\(opsJobs.count) DONE"
+                             : "LOOP-JOB · \(doneCount)/\(opsJobs.count) COMPLETED")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .tracking(0.4)
+                        Spacer()
                     }
+                    .padding(.top, 2)
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(spacing: 7) {
+                            ForEach(opsJobs) { job in
+                                RemoteManagedJobCardView(job: job)
+                            }
+                        }
+                        .padding(.trailing, 2)
+                    }
+                    .frame(height: opsScrollHeight)
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(12)
         .glassEffect(.regular, in: .rect(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
     }
 
     private func telemetryCard(title: String, value: String, detail: String, accent: Color) -> some View {
@@ -827,15 +949,9 @@ struct RemoteManagedJobCardView: View {
             }
 
             if let fraction = job.progressFraction, job.isActive {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.08))
-                        Capsule()
-                            .fill(LoopPalette.accent)
-                            .frame(width: max(5, geo.size.width * CGFloat(fraction)))
-                    }
-                }
-                .frame(height: 4)
+                ProgressView(value: min(1.0, max(0.0, fraction)))
+                    .progressViewStyle(.linear)
+                    .tint(LoopPalette.accent)
             }
 
             if showLogs && !job.logTail.isEmpty {

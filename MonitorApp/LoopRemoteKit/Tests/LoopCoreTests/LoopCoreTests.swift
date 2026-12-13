@@ -267,6 +267,24 @@ final class LoopCoreTests: XCTestCase {
             hasBlocker: true
         )
         XCTAssertTrue(blockedSnap.executionFeed.isEmpty)
+
+        // Truncated `[Upstream Task Context: ...]` wrapper whose `[Your Task]` tail was cut off
+        // must not leak raw system boilerplate into `userPrompts`.
+        let truncatedUpstreamSnap = RemoteTranscriptBuilder.build(
+            from: [
+                RemoteActivityMessage(
+                    id: "up_1",
+                    ordinal: 1,
+                    kind: "prompt",
+                    text: "[Upstream Task Context: tsk_54bf0336ee9d127843c20aec]\nstatus: COMPLETED\nresult: ...",
+                    truncated: true,
+                    role: "user",
+                    itemType: "message"
+                )
+            ],
+            isTerminal: false
+        )
+        XCTAssertTrue(truncatedUpstreamSnap.userPrompts.isEmpty)
     }
 
     func testRemoteHubClientArchivesAndActivityRoutes() async throws {

@@ -1020,6 +1020,12 @@ public enum RemoteTranscriptBuilder {
             return s == "[User Task]" || s == "[Your Task]"
         }) {
             text = lines[(userTaskIdx + 1)...].joined(separator: "\n")
+        } else if text.hasPrefix("[Upstream Task Context")
+               || text.hasPrefix("[Loop Shared Memory")
+               || text.hasPrefix("[Active Memory Capsule:")
+               || text.hasPrefix("[Live Repo Facts")
+               || text.hasPrefix("[Loop Runtime Capabilities]") {
+            return ""
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }

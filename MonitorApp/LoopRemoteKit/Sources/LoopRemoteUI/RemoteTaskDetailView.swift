@@ -39,16 +39,31 @@ public struct RemoteTaskDetailView: View {
         self._task = State(initialValue: initialTask)
     }
 
-    private var visibleJobs: [ManagedJob] {
-        task.jobs.filter(\.shouldDisplayInPanel)
+    private var allTurns: [ObservedTask] {
+        priorTurns + [task]
+    }
+
+    private var threadJobs: [ManagedJob] {
+        var byRef: [String: ManagedJob] = [:]
+        var order: [String] = []
+        for turn in allTurns {
+            for job in turn.jobs {
+                if byRef[job.jobRef] == nil {
+                    order.append(job.jobRef)
+                }
+                byRef[job.jobRef] = job
+            }
+        }
+        return order.compactMap { byRef[$0] }
     }
 
     private var experimentJobs: [ManagedJob] {
-        visibleJobs.filter(\.isExperiment)
+        RemoteManagedJobCanon.canonicalJobs(from: threadJobs)
+            .filter { $0.isExperiment && $0.shouldDisplayInPanel }
     }
 
-    private var opsJobs: [ManagedJob] {
-        visibleJobs.filter { !$0.isExperiment }
+    private var threadTitle: String {
+        priorTurns.first?.remoteDisplayTitle ?? store.threadTitle(for: task)
     }
 
     private var transcript: RemoteTranscriptSnapshot {
@@ -102,15 +117,9 @@ public struct RemoteTaskDetailView: View {
                         promptCard(firstPrompt)
                     }
 
-                    // 2. Inline Loop macOS `loop-exp` Experiment Board / `loop-job` Cards
+                    // 2. Inline Loop macOS `loop-exp` Experiment Board ONLY (`loop-job` ops stay tucked in top RUNTIME drawer)
                     if !experimentJobs.isEmpty {
                         RemoteExperimentCardView(experiments: experimentJobs)
-                    } else if !opsJobs.isEmpty {
-                        VStack(spacing: 10) {
-                            ForEach(opsJobs) { job in
-                                RemoteManagedJobCardView(job: job)
-                            }
-                        }
                     }
 
                     // 3. Blocker alert banner (if present)
@@ -167,15 +176,22 @@ public struct RemoteTaskDetailView: View {
             }
             .scrollDismissesKeyboard(.interactively)
 
-            // Tap-outside dismiss layer when floating RUNTIME telemetry drawer is expanded
+            // Tap-outside dismiss layer + floating RUNTIME drawer overlay (decoupled from safeAreaBar so expanding Ops never shifts or freezes layout)
             if showRuntimeDrawer {
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
+                    .zIndex(15)
                     .onTapGesture {
-                        withAnimation(RemoteMotion.smooth) {
+                        withAnimation(RemoteMotion.snappy) {
                             showRuntimeDrawer = false
                         }
                     }
+
+                RemoteRuntimeDrawerView(task: task, jobs: threadJobs)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .zIndex(20)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
             }
         }
         #if os(iOS)
@@ -228,41 +244,40 @@ public struct RemoteTaskDetailView: View {
 
     private var floatingTopMasterBar: some View {
         GlassEffectContainer(spacing: 10) {
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    Button {
-                        RemoteHaptics.lightImpact()
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel("Back")
-
-                    RemoteRuntimeBarView(task: task, isExpanded: $showRuntimeDrawer)
-
-                    Menu {
-                        detailMenuItems
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
-                    }
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel("Actions")
+            HStack(spacing: 10) {
+                Button {
+                    RemoteHaptics.lightImpact()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("Back")
 
-                if showRuntimeDrawer {
-                    RemoteRuntimeDrawerView(task: task)
-                        .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)).combined(with: .move(edge: .top)))
+                RemoteRuntimeBarView(
+                    task: task,
+                    turns: allTurns,
+                    jobs: threadJobs,
+                    threadTitle: threadTitle,
+                    isExpanded: $showRuntimeDrawer
+                )
+
+                Menu {
+                    detailMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("Actions")
             }
         }
         .padding(.horizontal, 16)
