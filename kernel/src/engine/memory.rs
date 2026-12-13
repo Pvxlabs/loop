@@ -51,7 +51,7 @@ pub const MIN_BACKFILL_RESULT_CHARS: usize = 200;
 /// is strictly older than this threshold are annotated with `stale_research=true (>14d)`.
 pub const STALE_RESEARCH_DAYS: i64 = 14;
 /// Maximum characters of `FACTS.md` included in `[Project Reality Anchor]` during L2 consolidation.
-const MAX_CONSOLIDATE_REALITY_FACTS_CHARS: usize = 1800;
+const MAX_CONSOLIDATE_REALITY_FACTS_CHARS: usize = crate::engine::repo_steward::MAX_FACTS_CHARS;
 /// Maximum recent commits included from `git log -n 20 --oneline` in `[Project Reality Anchor]`.
 const MAX_CONSOLIDATE_REALITY_GIT_COMMITS: usize = 20;
 
@@ -1632,7 +1632,7 @@ fn collect_project_reality_context_from_repo(repo_path: &Path) -> Option<String>
     Some(sections.join("\n"))
 }
 
-/// Collect a read-only reality anchor (`FACTS.md` <= 1800 chars + `git log -n 20 --oneline`) for a
+/// Collect a read-only reality anchor (`FACTS.md` <= 3600 chars + `git log -n 20 --oneline`) for a
 /// non-`global` project scope during L2 consolidation. Silently returns `None` when the scope is
 /// `global`, no matching local repository exists, or the directory is not a git repository.
 pub fn collect_project_reality_context(memory_root: &Path, project: &str) -> Option<String> {
@@ -4780,9 +4780,9 @@ mod tests {
         run_git(&["config", "user.name", "Loop Test"]);
         run_git(&["config", "user.email", "loop-test@example.com"]);
 
-        // Write a FACTS.md exceeding 1800 chars to verify clamping to <= 1800 chars.
+        // Write a FACTS.md exceeding MAX_CONSOLIDATE_REALITY_FACTS_CHARS (3600) within <= 60 lines.
         let mut long_facts = String::from("# Reality Demo Facts\n- core_marker: engine-v2\n");
-        for i in 0..45 {
+        for i in 0..56 {
             long_facts.push_str(&format!(
                 "- detail_{i:02}: deterministic-check-payload-0123456789abcdef0123456789\n"
             ));
@@ -4798,7 +4798,7 @@ mod tests {
             run_git(&["commit", "-q", "-m", &format!("chore: commit #{i:02}")]);
         }
 
-        // 1. Direct repo collection returns FACTS.md (<= 1800 chars) + latest 20 commits.
+        // 1. Direct repo collection returns FACTS.md (<= 3600 chars) + latest 20 commits.
         let ctx = collect_project_reality_context_from_repo(&git_repo)
             .expect("git repo should produce reality context");
         assert!(ctx.contains("[FACTS.md]"));

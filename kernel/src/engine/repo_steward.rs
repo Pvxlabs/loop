@@ -41,7 +41,7 @@ pub const COLD_MOUNT_ROOT: &str = "/cold";
 pub const COLD_ARCHIVE_SUBDIR: &str = "loop-worktree-archive";
 pub const FACTS_FILE_NAME: &str = "FACTS.md";
 pub const MAX_FACTS_LINES: usize = 60;
-pub const MAX_FACTS_CHARS: usize = 3200;
+pub const MAX_FACTS_CHARS: usize = 3600;
 pub const AUTO_CONVERGE_BRANCH_PREFIX: &str = "loop-auto/";
 
 pub const REQUIRED_FACTS_SECTIONS: [&str; 4] = [
@@ -1394,7 +1394,7 @@ fn cleanup_empty_managed_parents(main_root: &Path, worktree_path: &Path) {
 // 4. Live Repo Snapshot (`FACTS.md`) reading & background JEV + DeepSeek sync
 // ---------------------------------------------------------------------------
 
-/// Read `<repo_root>/FACTS.md` for prompt injection, capped at 60 lines and 3200 chars.
+/// Read `<repo_root>/FACTS.md` for prompt injection, capped at 60 lines and 3600 chars.
 /// Resolves enclosing git root (preferring the main repository root when inside a linked worktree),
 /// and falls back to non-Git workspace directories (such as `/hot/orion-research/orion-microfm`).
 pub fn read_live_repo_facts(workspace: &Path) -> Option<String> {
@@ -1659,7 +1659,7 @@ pub fn heuristic_facts_changed(
 /// Normalize and strictly validate DeepSeek's `FACTS.md` output:
 /// - strips markdown code fences
 /// - requires all 4 fixed sections
-/// - enforces <= 60 lines hard ceiling
+/// - enforces <= 60 lines and <= 3600 chars hard ceilings
 pub fn normalize_and_validate_facts_markdown(raw: &str) -> Result<String> {
     let mut text = raw.trim().to_owned();
     if let Some(rest) = text.strip_prefix("```") {
@@ -1687,6 +1687,10 @@ pub fn normalize_and_validate_facts_markdown(raw: &str) -> Result<String> {
         return Err(format!("FACTS_EXCEEDS_MAX_LINES:{}", lines.len()));
     }
     let mut normalized = lines.join("\n").trim_end().to_owned();
+    let char_count = normalized.chars().count();
+    if char_count > MAX_FACTS_CHARS {
+        return Err(format!("FACTS_EXCEEDS_MAX_CHARS:{char_count}"));
+    }
     normalized.push('\n');
     Ok(normalized)
 }
@@ -1722,7 +1726,7 @@ pub fn distill_facts_snapshot(
           ## Key Decisions & Conclusions\n\
         - IN-PLACE OVERWRITE ONLY: update or replace outdated bullets in place.\n\
         - NEVER append dated changelog entries, timestamps, or chronological logs.\n\
-        - HARD LIMIT: total output MUST be <= 60 lines (aim for 30-55 crisp lines).\n\
+        - HARD LIMIT: total output MUST be <= 60 lines and <= 3200 characters (aim for 25-45 crisp lines); every bullet MUST be a complete sentence and never stop mid-line.\n\
         - Preserve still-accurate facts from the existing FACTS.md; integrate verified new facts from the latest diff/result.";
 
     let files_list = changed_files
@@ -1752,8 +1756,11 @@ pub fn distill_facts_snapshot(
         &session_id,
         &[ChatMessage::system(sys), ChatMessage::user(user)],
         &[],
-        Some(1400),
+        Some(3200),
     )?;
+    if completion.finish_reason.eq_ignore_ascii_case("length") {
+        return Err("FACTS_TRUNCATED_BY_MAX_TOKENS".into());
+    }
     let raw = completion.content.unwrap_or_default();
     let validated = normalize_and_validate_facts_markdown(&raw)?;
     Ok(Some(validated))
@@ -2770,6 +2777,26 @@ mod tests {
             too_long.push_str(&format!("- extra line {i}\n"));
         }
         assert!(normalize_and_validate_facts_markdown(&too_long).is_err());
+
+        // Exceeding MAX_FACTS_CHARS (within <= 60 lines) rejected.
+        let mut too_many_chars = sample_valid_facts("ok");
+        too_many_chars.push_str(&format!("- {}\n", "x".repeat(MAX_FACTS_CHARS)));
+        assert!(too_many_chars.lines().count() <= MAX_FACTS_LINES);
+        assert!(normalize_and_validate_facts_markdown(&too_many_chars).is_err());
+
+        // Live repository root FACTS.md must fit cleanly within MAX_FACTS_LINES & MAX_FACTS_CHARS.
+        let repo_facts_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root")
+            .join(FACTS_FILE_NAME);
+        if repo_facts_path.is_file() {
+            let live_raw = fs::read_to_string(&repo_facts_path).unwrap();
+            let live_norm = normalize_and_validate_facts_markdown(&live_raw)
+                .expect("root FACTS.md must pass schema & budget validation");
+            let clamped = clamp_facts_for_prompt(&live_raw, MAX_FACTS_LINES, MAX_FACTS_CHARS)
+                .expect("clamped live FACTS.md");
+            assert_eq!(clamped, live_norm.trim(), "root FACTS.md must inject with zero truncation");
+        }
 
         // Conservative heuristic gate.
         assert!(!heuristic_facts_changed("existing", "", &[], "nothing"));
