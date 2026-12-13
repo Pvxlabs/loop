@@ -35,9 +35,6 @@ public struct LoopRemoteRootView: View {
     @State private var inboxPath: [NavigatedRemoteTask] = []
     @State private var tasksPath: [NavigatedRemoteTask] = []
 
-    @State private var quickPaneTask: NavigatedRemoteTask?
-    @State private var quickPaneSnapshot: RemotePaneSnapshot?
-    @State private var isLoadingQuickPane = false
     @State private var pendingCancelTask: ObservedTask?
     @State private var showCancelConfirm = false
 
@@ -109,11 +106,6 @@ public struct LoopRemoteRootView: View {
         }
         .sheet(isPresented: $showPairing) {
             RemotePairingSheet(store: store)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(item: $quickPaneTask) { target in
-            quickPaneSheet(for: target.task)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -690,11 +682,6 @@ public struct LoopRemoteRootView: View {
             Label("Open Task", systemImage: "arrow.up.right.square")
         }
 
-        Button {
-            openQuickPane(task)
-        } label: {
-            Label("Peek Terminal", systemImage: "terminal")
-        }
 
         let unread = store.isInboxUnread(task)
         Button {
@@ -734,14 +721,6 @@ public struct LoopRemoteRootView: View {
             Label("Copy Task ID", systemImage: "doc.on.doc")
         }
 
-        if let attach = task.attachNewCommand ?? task.attachCommand ?? task.tmuxSession.map({ "tmux new -As \($0)" }),
-           !attach.isEmpty {
-            Button {
-                copyToPasteboard(attach)
-            } label: {
-                Label("Copy tmux Command", systemImage: "apple.terminal")
-            }
-        }
 
         if task.remoteStatus.isLive {
             Divider()
@@ -782,60 +761,13 @@ public struct LoopRemoteRootView: View {
         .padding(.vertical, 4)
     }
 
-    // MARK: - Actions & Quick Terminal Sheet
-
-    private func openQuickPane(_ task: ObservedTask) {
-        quickPaneSnapshot = nil
-        quickPaneTask = NavigatedRemoteTask(task: task)
-        isLoadingQuickPane = true
-        Task {
-            defer { isLoadingQuickPane = false }
-            quickPaneSnapshot = try? await store.fetchPane(taskRef: task.taskRef, lines: 120)
-        }
-    }
+    // MARK: - Helpers
 
     private func copyToPasteboard(_ value: String) {
         #if os(iOS)
         UIPasteboard.general.string = value
         RemoteHaptics.lightImpact()
         #endif
-    }
-
-    private func quickPaneSheet(for task: ObservedTask) -> some View {
-        NavigationStack {
-            Group {
-                if isLoadingQuickPane && quickPaneSnapshot == nil {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(quickPaneSnapshot?.captured ?? "No pane output")
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(.primary.opacity(0.9))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
-                    }
-                }
-            }
-            .background(RemoteSemanticSurface.canvas)
-            .navigationTitle("\(task.normalizedNodeID) · Terminal")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .close) { quickPaneTask = nil }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        openQuickPane(task)
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                }
-            }
-        }
     }
 
     // MARK: - Unpaired Onboarding View

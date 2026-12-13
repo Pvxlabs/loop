@@ -5,7 +5,7 @@ import UIKit
 #endif
 
 /// Restored Loop macOS-inspired task detail layout powered by native iOS 26 / 27 Liquid Glass:
-/// - Floating top bar (`<` + `RUNTIME` master capsule + `terminal` + native morphing `...` `Menu`) inside `.safeAreaBar(edge: .top)` + `GlassEffectContainer`
+/// - Floating top bar (`<` + `RUNTIME` master capsule + native morphing `...` `Menu`) inside `.safeAreaBar(edge: .top)` + `GlassEffectContainer`
 /// - Full 120Hz native iOS interactive left-edge swipe-back gesture preserved via `InteractivePopGestureEnabler`
 /// - Pure `systemBackground` Linear content canvas & subtle semantic content cards (`PROMPT`, `LOOP-EXP`, `PLAN`, `EXECUTION`, `OUTPUT`)
 /// - Unified single-capsule Gemini-style bottom Liquid Glass input bar inside `.safeAreaBar(edge: .bottom)` with zero scroll-offset `PreferenceKey` jank.
@@ -18,18 +18,15 @@ public struct RemoteTaskDetailView: View {
     @State private var activityMessages: [RemoteActivityMessage] = []
     @State private var activityCursor: String? = nil
     @State private var activityUnavailableOnHub = false
-    @State private var liveInlinePane: String? = nil
     @State private var expandPrompt = false
     @State private var expandAllSteps = false
+    @State private var expandBlockerDetails = false
 
     @State private var customReply: String = ""
     @State private var isSubmittingAction = false
     @State private var actionFeedback: String?
     @State private var showRuntimeDrawer = false
-    @State private var showPaneSheet = false
     @State private var showCancelConfirm = false
-    @State private var paneSnapshot: RemotePaneSnapshot?
-    @State private var isLoadingPane = false
 
     @FocusState private var replyFocused: Bool
 
@@ -101,22 +98,7 @@ public struct RemoteTaskDetailView: View {
 
                     // 3. Blocker alert banner (if present)
                     if let blocker = task.blocker {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(blocker.code.replacingOccurrences(of: "_", with: " "))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(LoopPalette.warning)
-                            RemoteMarkdownView(markdown: blocker.message)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(LoopPalette.warning.opacity(0.08))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(LoopPalette.warning.opacity(0.24), lineWidth: 0.75)
-                        )
+                        blockerCard(code: blocker.code, message: blocker.message)
                     }
 
                     // 4. Structured WAITING_INPUT decision options
@@ -138,13 +120,6 @@ public struct RemoteTaskDetailView: View {
                     if task.remoteStatus.isLive,
                        let liveStatus = snap.liveHeadline ?? task.cleanLiveActivityLabel {
                         liveActivityPill(liveStatus)
-                    }
-
-                    // 8. Federated remote terminal stream fallback when native activity lives on a peer node
-                    if activityUnavailableOnHub,
-                       let paneText = liveInlinePane?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !paneText.isEmpty {
-                        inlineTerminalCard(paneText)
                     }
 
                     // 9. Streaming / Final Assistant Output (Markdown + Tables)
@@ -216,11 +191,6 @@ public struct RemoteTaskDetailView: View {
                 )
             }
         }
-        .sheet(isPresented: $showPaneSheet) {
-            paneSheet
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
         .confirmationDialog("Cancel task?", isPresented: $showCancelConfirm, titleVisibility: .visible) {
             Button("Cancel Task", role: .destructive) {
                 Task { await performCancel() }
@@ -258,22 +228,6 @@ public struct RemoteTaskDetailView: View {
                     .accessibilityLabel("Back")
 
                     RemoteRuntimeBarView(task: task, isExpanded: $showRuntimeDrawer)
-
-                    Button {
-                        RemoteHaptics.lightImpact()
-                        showRuntimeDrawer = false
-                        showPaneSheet = true
-                        Task { await loadPane() }
-                    } label: {
-                        Image(systemName: "terminal")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel("Terminal Pane")
 
                     Menu {
                         detailMenuItems
@@ -314,13 +268,6 @@ public struct RemoteTaskDetailView: View {
             }
 
             Button {
-                showPaneSheet = true
-                Task { await loadPane() }
-            } label: {
-                Label("Peek Terminal Pane", systemImage: "terminal")
-            }
-
-            Button {
                 Task {
                     if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
                         withAnimation(RemoteMotion.rowAction) { task = fresh }
@@ -340,15 +287,6 @@ public struct RemoteTaskDetailView: View {
                 copyToPasteboard(task.taskRef)
             } label: {
                 Label("Copy Task ID", systemImage: "doc.on.doc")
-            }
-
-            if let attach = task.attachNewCommand ?? task.attachCommand ?? task.tmuxSession.map({ "tmux new -As \($0)" }),
-               !attach.isEmpty {
-                Button {
-                    copyToPasteboard(attach)
-                } label: {
-                    Label("Copy tmux Command", systemImage: "apple.terminal")
-                }
             }
         }
 
@@ -624,45 +562,60 @@ public struct RemoteTaskDetailView: View {
         )
     }
 
-    private func inlineTerminalCard(_ captured: String) -> some View {
-        let lines = captured
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            .suffix(14)
-            .joined(separator: "\n")
+    private func blockerCard(code: String, message: String) -> some View {
+        let lines = message
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let headline = lines.first ?? message
+        let details = lines.dropFirst().joined(separator: "\n")
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("LIVE TERMINAL")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .tracking(0.4)
+                Text(code.replacingOccurrences(of: "_", with: " "))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(LoopPalette.warning)
                 Spacer()
-                Button {
-                    showPaneSheet = true
-                    Task { await loadPane() }
-                } label: {
-                    Text("Full Pane")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(LoopPalette.accent)
+                if !details.isEmpty {
+                    Button {
+                        withAnimation(RemoteMotion.snappy) {
+                            expandBlockerDetails.toggle()
+                        }
+                    } label: {
+                        Text(expandBlockerDetails ? "Hide details" : "Details")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(LoopPalette.warning)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(lines)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(.primary.opacity(0.86))
+            Text(headline)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+            if expandBlockerDetails, !details.isEmpty {
+                Text(details)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-                    .padding(11)
+                    .padding(.top, 2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.primary.opacity(0.04))
-            )
         }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(LoopPalette.warning.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(LoopPalette.warning.opacity(0.24), lineWidth: 0.75)
+        )
     }
 
     // MARK: - Continuous Real-Time Detail + SSE Activity Sync Loop
@@ -758,12 +711,6 @@ public struct RemoteTaskDetailView: View {
             activityUnavailableOnHub = true
         }
 
-        if activityUnavailableOnHub, task.remoteStatus.isLive {
-            if let snap = try? await store.fetchPane(taskRef: task.taskRef, lines: 48) {
-                liveInlinePane = snap.captured
-            }
-        }
-
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
                 while !Task.isCancelled {
@@ -773,11 +720,6 @@ public struct RemoteTaskDetailView: View {
                     guard !Task.isCancelled else { break }
                     if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
                         task = fresh
-                    }
-                    if activityUnavailableOnHub {
-                        if let snap = try? await store.fetchPane(taskRef: task.taskRef, lines: 48) {
-                            liveInlinePane = snap.captured
-                        }
                     }
                 }
             }
@@ -903,45 +845,6 @@ public struct RemoteTaskDetailView: View {
         }
     }
 
-    // MARK: - Peek Pane Sheet
-
-    private var paneSheet: some View {
-        NavigationStack {
-            Group {
-                if isLoadingPane && paneSnapshot == nil {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(paneSnapshot?.captured ?? "No pane output")
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(.primary.opacity(0.9))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
-                    }
-                }
-            }
-            .background(RemoteSemanticSurface.canvas)
-            .navigationTitle("Terminal Pane")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .close) { showPaneSheet = false }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        Task { await loadPane() }
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - Helpers
 
     private func copyToPasteboard(_ value: String) {
@@ -949,12 +852,6 @@ public struct RemoteTaskDetailView: View {
         UIPasteboard.general.string = value
         RemoteHaptics.lightImpact()
         #endif
-    }
-
-    private func loadPane() async {
-        isLoadingPane = true
-        defer { isLoadingPane = false }
-        paneSnapshot = try? await store.fetchPane(taskRef: task.taskRef, lines: 120)
     }
 
     private func performSendInput(_ text: String) async {

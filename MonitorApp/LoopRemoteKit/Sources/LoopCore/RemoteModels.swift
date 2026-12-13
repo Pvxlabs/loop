@@ -787,7 +787,10 @@ public enum RemoteTranscriptBuilder {
             }
         }
 
-        let coalesced = coalesceActions(rawActions)
+        let filteredActions = (isTerminal && !assistants.isEmpty)
+            ? rawActions.filter { $0.kind != .error }
+            : rawActions
+        let coalesced = coalesceActions(filteredActions)
         return RemoteTranscriptSnapshot(
             userPrompts: prompts,
             planSteps: latestPlan,
@@ -861,7 +864,8 @@ public enum RemoteTranscriptBuilder {
 
         let xmlNoise = [
             "<command-name>", "<command-message>", "<local-command-stdout>",
-            "<system-reminder>", "<task-notification>"
+            "<system-reminder>", "<task-notification>",
+            "<SYSTEM_MESSAGE>", "<EPHEMERAL_MESSAGE>"
         ]
         if xmlNoise.contains(where: { trimmed.contains($0) }) { return .noise }
 
@@ -881,9 +885,6 @@ public enum RemoteTranscriptBuilder {
             case "reasoning":
                 return .action(id: msg.id, kind: .thinking, detail: cleanThinkingDetail(trimmed))
             case "tool_result":
-                if msg.isError == true {
-                    return .action(id: msg.id, kind: .error, detail: msg.toolName ?? firstPlain)
-                }
                 return .noise
             case "tool_call":
                 if let plan = parsePlan(trimmed) { return .plan(plan) }
@@ -912,11 +913,8 @@ public enum RemoteTranscriptBuilder {
             return .noise
         }
 
-        if lowerFirst.hasPrefix("tool result") || lowerFirst.hasPrefix("tool output") {
+        if lowerFirst.hasPrefix("tool result") || lowerFirst.hasPrefix("tool output") || lowerFirst.hasPrefix("tool error") {
             return .noise
-        }
-        if lowerFirst.hasPrefix("tool error") {
-            return .action(id: msg.id, kind: .error, detail: firstPlain)
         }
         if lowerFirst.hasPrefix("thinking") {
             return .action(id: msg.id, kind: .thinking, detail: cleanThinkingDetail(trimmed))

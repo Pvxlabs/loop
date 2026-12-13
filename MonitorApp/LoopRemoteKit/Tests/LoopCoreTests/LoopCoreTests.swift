@@ -220,11 +220,21 @@ final class LoopCoreTests: XCTestCase {
                 id: "6",
                 ordinal: 6,
                 kind: "feedback",
-                text: "**Tool result**\n\n> more raw dump"
+                text: "**Tool error**\n\n> Command exited with code 1",
+                itemType: "tool_result",
+                isError: true
+            ),
+            RemoteActivityMessage(
+                id: "6b",
+                ordinal: 7,
+                kind: "feedback",
+                text: "<SYSTEM_MESSAGE>Command exited with code 1</SYSTEM_MESSAGE>",
+                itemType: "status",
+                isError: true
             ),
             RemoteActivityMessage(
                 id: "7",
-                ordinal: 7,
+                ordinal: 8,
                 kind: "result",
                 text: "**Result · COMPLETED**\n\n已完成三处标度归一化与撤单修复。",
                 itemType: "result"
@@ -237,7 +247,7 @@ final class LoopCoreTests: XCTestCase {
         XCTAssertEqual(snap.planSteps.map(\.state), [.completed, .completed])
         XCTAssertEqual(snap.executionFeed.count, 1)
         XCTAssertEqual(snap.executionFeed[0].label, "Explored 2 files")
-        XCTAssertFalse(snap.executionFeed.contains(where: { $0.label.lowercased().contains("tool result") }))
+        XCTAssertFalse(snap.executionFeed.contains(where: { $0.label.lowercased().contains("tool result") || $0.label.lowercased().contains("tool error") }))
         XCTAssertEqual(snap.assistantEntries.count, 1)
         XCTAssertEqual(snap.assistantEntries[0].markdown, "已完成三处标度归一化与撤单修复。")
     }
