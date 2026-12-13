@@ -3487,6 +3487,27 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         Ok(())
     }
 
+    /// Refresh sampler-owned disk IO throughput columns (`bytes/sec`).
+    /// `None` leaves the previously recorded value intact.
+    pub fn update_job_io_telemetry(
+        &self,
+        job_ref: &str,
+        io_read_bps: Option<f64>,
+        io_write_bps: Option<f64>,
+        disk_io_bps: Option<f64>,
+    ) -> Result<()> {
+        let now = model::now();
+        let connection = self.lock()?;
+        db(connection.execute(
+            "UPDATE task_jobs SET io_read_bps = COALESCE(?1, io_read_bps), \
+             io_write_bps = COALESCE(?2, io_write_bps), \
+             disk_io_bps = COALESCE(?3, disk_io_bps), updated_at = ?4 \
+             WHERE job_ref = ?5",
+            params![io_read_bps, io_write_bps, disk_io_bps, now, job_ref],
+        ))?;
+        Ok(())
+    }
+
     /// Force a job row to `CANCELLED`. Used by the explicit `loop-job cancel`
     /// path, where the supervisor may have raced ahead with `FAILED` for the
     /// signal exit; a user-initiated cancel must win.
@@ -5781,6 +5802,70 @@ mod tests {
             store.native_session_id("claude", &task.task_ref).unwrap(),
             Some("11111111-2222-4333-8444-555555555555".into())
         );
+    }
+
+    #[test]
+    fn update_job_io_telemetry_persists_and_preserves_previous_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("io_telemetry.sqlite3")).unwrap();
+        let task = store
+            .submit(SubmitRequest {
+                provider: "claude".into(),
+                workspace: dir.path().display().to_string(),
+                prompt: "check io".into(),
+                title: Some("IO Check".into()),
+                project: None,
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: None,
+                callback_chat: None,
+            })
+            .unwrap();
+        store
+            .register_job(&JobRegistration {
+                job_ref: "job_io_0001".into(),
+                task_ref: task.task_ref.clone(),
+                execution_ref: None,
+                name: "replay".into(),
+                command: "microfm-replay".into(),
+                cwd: dir.path().display().to_string(),
+                pid: Some(1234),
+                pgid: Some(1234),
+                state: model::JOB_RUNNING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+
+        store
+            .update_job_io_telemetry(
+                "job_io_0001",
+                Some(52_428_800.0),
+                Some(10_485_760.0),
+                Some(62_914_560.0),
+            )
+            .unwrap();
+        let row = store.get_job("job_io_0001").unwrap().unwrap();
+        assert_eq!(row.io_read_bps, Some(52_428_800.0));
+        assert_eq!(row.io_write_bps, Some(10_485_760.0));
+        assert_eq!(row.disk_io_bps, Some(62_914_560.0));
+
+        // Passing None preserves previously recorded values.
+        store
+            .update_job_io_telemetry("job_io_0001", None, Some(2_097_152.0), None)
+            .unwrap();
+        let row2 = store.get_job("job_io_0001").unwrap().unwrap();
+        assert_eq!(row2.io_read_bps, Some(52_428_800.0));
+        assert_eq!(row2.io_write_bps, Some(2_097_152.0));
+        assert_eq!(row2.disk_io_bps, Some(62_914_560.0));
     }
 
     #[test]

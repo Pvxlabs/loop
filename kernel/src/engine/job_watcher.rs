@@ -39,6 +39,7 @@ pub struct Handle {
 #[derive(Default)]
 pub struct WatchState {
     cpu: HashMap<String, (u64, Instant)>,
+    io: HashMap<String, (u64, u64, Instant)>,
     dead_since: HashMap<String, Instant>,
     progress_at: HashMap<String, Instant>,
     /// One-shot sweep of adoption rows written before the sidecar filter.
@@ -136,6 +137,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
         .cpu
         .retain(|job_ref, _| live_refs.iter().any(|live| live == job_ref));
     state
+        .io
+        .retain(|job_ref, _| live_refs.iter().any(|live| live == job_ref));
+    state
         .dead_since
         .retain(|job_ref, _| live_refs.iter().any(|live| live == job_ref));
     state
@@ -153,6 +157,7 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
             store.delete_job(&job.job_ref)?;
             state.dead_since.remove(&job.job_ref);
             state.cpu.remove(&job.job_ref);
+            state.io.remove(&job.job_ref);
             state.progress_at.remove(&job.job_ref);
             let _ = store.append_event(
                 &job.task_ref,
@@ -184,6 +189,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
 
         let mut cpu_pct = None;
         let mut rss_bytes = None;
+        let mut io_read_bps = None;
+        let mut io_write_bps = None;
+        let mut disk_io_bps = None;
         let mut observed_alive = None;
         if job.pid.is_some() || job.pgid.is_some() {
             if let Some((ticks, rss)) = jobs::proc_group_sample(job.pid, job.pgid) {
@@ -193,6 +201,20 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                 }
                 state.cpu.insert(job.job_ref.clone(), (ticks, now));
                 rss_bytes = rss;
+                if let Some((read_bytes, write_bytes)) = jobs::proc_group_io_bytes(job.pid, job.pgid) {
+                    if let Some((prev_read, prev_write, at)) = state.io.get(&job.job_ref) {
+                        let elapsed = now.duration_since(*at);
+                        io_read_bps = jobs::io_bps(*prev_read, read_bytes, elapsed);
+                        io_write_bps = jobs::io_bps(*prev_write, write_bytes, elapsed);
+                        disk_io_bps = match (io_read_bps, io_write_bps) {
+                            (Some(r), Some(w)) => Some(r + w),
+                            (Some(r), None) => Some(r),
+                            (None, Some(w)) => Some(w),
+                            (None, None) => None,
+                        };
+                    }
+                    state.io.insert(job.job_ref.clone(), (read_bytes, write_bytes, now));
+                }
             } else if job.pid.is_some() {
                 observed_alive = Some(false);
             }
@@ -246,6 +268,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                 metrics.as_deref(),
             )?;
         }
+        if io_read_bps.is_some() || io_write_bps.is_some() || disk_io_bps.is_some() {
+            store.update_job_io_telemetry(&job.job_ref, io_read_bps, io_write_bps, disk_io_bps)?;
+        }
 
         if metrics.is_some() && metrics.as_deref() != job.metrics_json.as_deref() {
             let _ = store.sync_experiment_from_job(&job.job_ref);
@@ -263,6 +288,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                 "state": job.state,
                 "cpu_pct": cpu_pct.or(job.cpu_pct),
                 "rss_bytes": rss_bytes.or(job.rss_bytes),
+                "io_read_bps": io_read_bps.or(job.io_read_bps),
+                "io_write_bps": io_write_bps.or(job.io_write_bps),
+                "disk_io_bps": disk_io_bps.or(job.disk_io_bps),
                 "progress": progress
                     .as_deref()
                     .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
@@ -290,6 +318,7 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
             store.cancel_job(&job.job_ref)?;
             state.dead_since.remove(&job.job_ref);
             state.cpu.remove(&job.job_ref);
+            state.io.remove(&job.job_ref);
             state.progress_at.remove(&job.job_ref);
             let _ = store.append_event(
                 &job.task_ref,
@@ -316,6 +345,7 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                 store.finish_job(&job.job_ref, final_state, Some(exit_code))?;
                 state.dead_since.remove(&job.job_ref);
                 state.cpu.remove(&job.job_ref);
+                state.io.remove(&job.job_ref);
                 state.progress_at.remove(&job.job_ref);
                 let _ = store.append_event(
                     &job.task_ref,
@@ -331,6 +361,7 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                     store.finish_job(&job.job_ref, model::JOB_FAILED, Some(-1))?;
                     state.dead_since.remove(&job.job_ref);
                     state.cpu.remove(&job.job_ref);
+                    state.io.remove(&job.job_ref);
                     let _ = store.append_event(
                         &job.task_ref,
                         job.execution_ref.as_deref(),

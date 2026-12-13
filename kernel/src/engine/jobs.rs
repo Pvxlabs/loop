@@ -260,6 +260,100 @@ pub fn cpu_percent(previous_ticks: u64, ticks: u64, elapsed: Duration) -> Option
     Some((ticks - previous_ticks) as f64 / CLOCK_TICKS / elapsed * 100.0)
 }
 
+/// Parse cumulative storage `(read_bytes, write_bytes)` from `/proc/<pid>/io`.
+pub fn parse_proc_io_bytes(text: &str) -> Option<(u64, u64)> {
+    let mut read_bytes: Option<u64> = None;
+    let mut write_bytes: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("read_bytes:") {
+            read_bytes = rest.trim().parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("write_bytes:") {
+            write_bytes = rest.trim().parse::<u64>().ok();
+        }
+    }
+    Some((read_bytes?, write_bytes?))
+}
+
+/// Cumulative storage `(read_bytes, write_bytes)` for one process from `/proc/<pid>/io`.
+pub fn proc_io_bytes(pid_value: i64) -> Option<(u64, u64)> {
+    let text = fs::read_to_string(format!("/proc/{pid_value}/io")).ok()?;
+    parse_proc_io_bytes(&text)
+}
+
+/// Aggregate cumulative `(read_bytes, write_bytes)` across every non-sidecar
+/// process in `pgid`, falling back to `pid`'s subtree or single `pid`.
+pub fn proc_group_io_bytes(
+    pid_value: Option<i64>,
+    pgid_value: Option<i64>,
+) -> Option<(u64, u64)> {
+    if let Some(pgid) = pgid_value.filter(|&value| value > 1)
+        && let Ok(entries) = fs::read_dir("/proc")
+    {
+        let mut total_read: u64 = 0;
+        let mut total_write: u64 = 0;
+        let mut matched = 0usize;
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(member_pid) = name.parse::<i64>() else {
+                continue;
+            };
+            let Some((pgrp, _)) = proc_stat_pgrp_and_ticks(member_pid) else {
+                continue;
+            };
+            if pgrp != pgid {
+                continue;
+            }
+            if Some(member_pid) != pid_value
+                && crate::engine::job_watcher::pid_is_resident_sidecar(member_pid)
+            {
+                continue;
+            }
+            if let Some((r, w)) = proc_io_bytes(member_pid) {
+                matched += 1;
+                total_read = total_read.saturating_add(r);
+                total_write = total_write.saturating_add(w);
+            }
+        }
+        if matched > 0 {
+            return Some((total_read, total_write));
+        }
+    }
+    let pid_value = pid_value?;
+    let subtree = proc_subtree_pids(pid_value);
+    if subtree.len() > 1 {
+        let mut total_read: u64 = 0;
+        let mut total_write: u64 = 0;
+        let mut matched = 0usize;
+        for member in subtree {
+            if member != pid_value
+                && crate::engine::job_watcher::pid_is_resident_sidecar(member)
+            {
+                continue;
+            }
+            if let Some((r, w)) = proc_io_bytes(member) {
+                matched += 1;
+                total_read = total_read.saturating_add(r);
+                total_write = total_write.saturating_add(w);
+            }
+        }
+        if matched > 0 {
+            return Some((total_read, total_write));
+        }
+    }
+    proc_io_bytes(pid_value)
+}
+
+/// Storage throughput in bytes/second over `elapsed` since the previous sample.
+pub fn io_bps(previous_bytes: u64, current_bytes: u64, elapsed: Duration) -> Option<f64> {
+    let elapsed = elapsed.as_secs_f64();
+    if elapsed <= 0.0 || current_bytes < previous_bytes {
+        return None;
+    }
+    Some((current_bytes - previous_bytes) as f64 / elapsed)
+}
+
 /// Read a telemetry file. Values larger than `TELEMETRY_FILE_LIMIT` are
 /// replaced by a bounded `{"truncated":...}` record so the JSON column stays
 /// queryable.
@@ -1007,6 +1101,18 @@ mod tests {
         let met_val: Value = serde_json::from_str(&metrics.unwrap()).unwrap();
         assert_eq!(met_val["live_fills"], 8728);
         assert_eq!(met_val["live_stops"], 12);
+    }
+
+    #[test]
+    fn parse_proc_io_bytes_and_io_bps_handle_normal_and_edge_cases() {
+        let sample = "rchar: 999999\nwchar: 888888\nsyscr: 12\nsyscw: 3\nread_bytes: 10485760\nwrite_bytes: 2097152\ncancelled_write_bytes: 0\n";
+        assert_eq!(parse_proc_io_bytes(sample), Some((10_485_760, 2_097_152)));
+        assert_eq!(parse_proc_io_bytes("rchar: 100\n"), None);
+
+        assert_eq!(io_bps(1_000, 3_000, Duration::from_secs(2)), Some(1_000.0));
+        assert_eq!(io_bps(5_000, 5_000, Duration::from_secs(2)), Some(0.0));
+        assert_eq!(io_bps(5_000, 4_000, Duration::from_secs(2)), None);
+        assert_eq!(io_bps(1_000, 2_000, Duration::ZERO), None);
     }
 
     #[cfg(target_os = "linux")]
