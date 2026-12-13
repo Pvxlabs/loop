@@ -79,6 +79,12 @@ static IDENTIFIER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").unwrap());
 static TASK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/v1/tasks/([A-Za-z0-9_-]{1,128})(/events)?$").unwrap());
+static TASK_INPUT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/v1/tasks/([A-Za-z0-9_-]{1,128})/input$").unwrap());
+static TASK_CANCEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/v1/tasks/([A-Za-z0-9_-]{1,128})/cancel$").unwrap());
+static TASK_PANE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/v1/tasks/([A-Za-z0-9_-]{1,128})/pane$").unwrap());
 static CRUISE_DECIDE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/v1/cruise/proposals/([A-Za-z0-9_-]{1,128})/decide$").unwrap());
 type Callback = Arc<dyn Fn(&str, Value) -> Result<Value> + Send + Sync>;
@@ -473,6 +479,86 @@ fn capsules_route(
     }
 }
 
+fn optional_json_object_body(body: &Value) -> std::result::Result<Value, Failure> {
+    if body.as_str().unwrap_or("").trim().is_empty() {
+        return Ok(json!({}));
+    }
+    cruise_json_body(body)
+}
+
+fn remote_nodes_route(
+    call: &Callback,
+    method: &str,
+    query: &BTreeMap<String, Value>,
+) -> Response {
+    if method != "GET" {
+        return Err(Failure::api(405, "READ_ONLY"));
+    }
+    if !allowed(query, &["node"]) {
+        return Err(Failure::api(400, "INVALID_QUERY"));
+    }
+    let node = match query.get("node") {
+        None => "all",
+        Some(v) => {
+            let s = text(v);
+            if s.is_empty() || !IDENTIFIER.is_match(s) {
+                return Err(Failure::api(400, "INVALID_QUERY"));
+            }
+            s
+        }
+    };
+    read(call, "surface", "engine_status", json!({"node": node}))
+}
+
+fn remote_task_mutation_route(
+    call: &Callback,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, Value>,
+    body: &Value,
+) -> Option<Response> {
+    if path == "/v1/tasks" && method != "GET" {
+        if !query.is_empty() {
+            return Some(Err(Failure::api(400, "INVALID_QUERY")));
+        }
+        if method != "POST" {
+            return Some(Err(Failure::api(405, "READ_ONLY")));
+        }
+        return Some(
+            cruise_json_body(body).and_then(|parsed| write(call, "surface", "submit_task", parsed)),
+        );
+    }
+    if let Some(c) = TASK_INPUT.captures(path) {
+        if !query.is_empty() {
+            return Some(Err(Failure::api(400, "INVALID_QUERY")));
+        }
+        if method != "POST" {
+            return Some(Err(Failure::api(405, "READ_ONLY")));
+        }
+        return Some(cruise_json_body(body).and_then(|mut parsed| {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert("task_ref".into(), json!(&c[1]));
+            }
+            write(call, "surface", "send_input", parsed)
+        }));
+    }
+    if let Some(c) = TASK_CANCEL.captures(path) {
+        if !query.is_empty() {
+            return Some(Err(Failure::api(400, "INVALID_QUERY")));
+        }
+        if method != "POST" {
+            return Some(Err(Failure::api(405, "READ_ONLY")));
+        }
+        return Some(optional_json_object_body(body).and_then(|mut parsed| {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert("task_ref".into(), json!(&c[1]));
+            }
+            write(call, "surface", "cancel_task", parsed)
+        }));
+    }
+    None
+}
+
 /// The only writable routes: a server-side archive preference shared by every
 /// macOS client. All other routes keep the strict GET-only boundary.
 fn archives(
@@ -628,6 +714,12 @@ fn request(a: &Value, call: &Callback) -> Response {
     }
     if path == "/v1/capsules" || path.starts_with("/v1/capsules/") {
         return capsules_route(call, method, &path, &query, &a["body"]);
+    }
+    if path == "/v1/nodes" {
+        return remote_nodes_route(call, method, &query);
+    }
+    if let Some(res) = remote_task_mutation_route(call, method, &path, &query, &a["body"]) {
+        return res;
     }
     if method != "GET" {
         return Err(Failure::api(405, "READ_ONLY"));
@@ -793,6 +885,27 @@ fn request(a: &Value, call: &Callback) -> Response {
             _ => return Err(Failure::other()),
         };
         return Ok(RouteBody::ActivityStream { args, initial });
+    }
+    if let Some(c) = TASK_PANE.captures(&path) {
+        if !allowed(&query, &["lines", "node"]) {
+            return Err(Failure::api(400, "INVALID_QUERY"));
+        }
+        let mut args = json!({"task_ref": &c[1]});
+        if let Some(raw) = query.get("lines") {
+            let parsed = integer(raw)?;
+            let Some(n) = parsed.as_i64().filter(|n| (1..=200).contains(n)) else {
+                return Err(Failure::api(400, "INVALID_QUERY"));
+            };
+            args["lines"] = json!(n);
+        }
+        if let Some(raw) = query.get("node") {
+            let s = text(raw);
+            if s.is_empty() || !IDENTIFIER.is_match(s) {
+                return Err(Failure::api(400, "INVALID_QUERY"));
+            }
+            args["node"] = json!(s);
+        }
+        return read(call, "surface", "peek_pane", args);
     }
     let task = &TASK;
     if let Some(c) = task.captures(&path) {
@@ -1885,5 +1998,140 @@ mod tests {
         assert_eq!(writes[0]["arguments"]["id"], "my-cap");
         assert_eq!(writes[1]["method"], "delete_capsule");
         assert_eq!(writes[1]["arguments"]["id"], "my-cap");
+    }
+
+    #[test]
+    fn remote_nodes_and_task_control_routes_dispatch_and_validate() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let call = callback(log.clone());
+
+        assert_eq!(
+            status(&dispatch(&call, "GET", "/v1/nodes", None, "")),
+            (401, "UNAUTHORIZED".into())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "POST", "/v1/tasks", None, r#"{"prompt":"hi"}"#)),
+            (401, "UNAUTHORIZED".into())
+        );
+
+        assert_eq!(
+            status(&dispatch(&call, "GET", "/v1/nodes", Some(TOKEN), "")),
+            (200, String::new())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "GET", "/v1/nodes?node=imac", Some(TOKEN), "")),
+            (200, String::new())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "POST", "/v1/nodes", Some(TOKEN), "")),
+            (405, "READ_ONLY".into())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "GET", "/v1/nodes?foo=bar", Some(TOKEN), "")),
+            (400, "INVALID_QUERY".into())
+        );
+
+        assert_eq!(
+            status(&dispatch(
+                &call,
+                "POST",
+                "/v1/tasks",
+                Some(TOKEN),
+                r#"{"prompt":"check","node":"p620"}"#
+            )),
+            (200, String::new())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "PUT", "/v1/tasks", Some(TOKEN), "")),
+            (405, "READ_ONLY".into())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "POST", "/v1/tasks", Some(TOKEN), "[]")),
+            (400, "INVALID_QUERY".into())
+        );
+
+        assert_eq!(
+            status(&dispatch(
+                &call,
+                "POST",
+                "/v1/tasks/tsk_42/input",
+                Some(TOKEN),
+                r#"{"input":"1","approved":true,"task_ref":"spoof"}"#
+            )),
+            (200, String::new())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "GET", "/v1/tasks/tsk_42/input", Some(TOKEN), "")),
+            (405, "READ_ONLY".into())
+        );
+
+        assert_eq!(
+            status(&dispatch(&call, "POST", "/v1/tasks/tsk_42/cancel", Some(TOKEN), "")),
+            (200, String::new())
+        );
+        assert_eq!(
+            status(&dispatch(
+                &call,
+                "POST",
+                "/v1/tasks/tsk_42/cancel",
+                Some(TOKEN),
+                r#"{"node":"imac"}"#
+            )),
+            (200, String::new())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "GET", "/v1/tasks/tsk_42/cancel", Some(TOKEN), "")),
+            (405, "READ_ONLY".into())
+        );
+
+        assert_eq!(
+            status(&dispatch(
+                &call,
+                "GET",
+                "/v1/tasks/tsk_42/pane?lines=80&node=p620",
+                Some(TOKEN),
+                ""
+            )),
+            (200, String::new())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "GET", "/v1/tasks/tsk_42/pane?lines=999", Some(TOKEN), "")),
+            (400, "INVALID_QUERY".into())
+        );
+        assert_eq!(
+            status(&dispatch(&call, "POST", "/v1/tasks/tsk_42/pane", Some(TOKEN), "")),
+            (405, "READ_ONLY".into())
+        );
+
+        let logged = log.lock().unwrap();
+        let reads: Vec<_> = logged
+            .iter()
+            .filter(|(op, _)| op == "observer_http.read")
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(reads[0]["target"], "surface");
+        assert_eq!(reads[0]["method"], "engine_status");
+        assert_eq!(reads[0]["arguments"]["node"], "all");
+        assert_eq!(reads[1]["arguments"]["node"], "imac");
+        assert_eq!(reads[2]["target"], "surface");
+        assert_eq!(reads[2]["method"], "peek_pane");
+        assert_eq!(reads[2]["arguments"]["task_ref"], "tsk_42");
+        assert_eq!(reads[2]["arguments"]["lines"], 80);
+        assert_eq!(reads[2]["arguments"]["node"], "p620");
+
+        let writes: Vec<_> = logged
+            .iter()
+            .filter(|(op, _)| op == "observer_http.write")
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(writes[0]["target"], "surface");
+        assert_eq!(writes[0]["method"], "submit_task");
+        assert_eq!(writes[0]["arguments"]["node"], "p620");
+        assert_eq!(writes[1]["method"], "send_input");
+        assert_eq!(writes[1]["arguments"]["task_ref"], "tsk_42");
+        assert_eq!(writes[2]["method"], "cancel_task");
+        assert_eq!(writes[2]["arguments"]["task_ref"], "tsk_42");
+        assert_eq!(writes[3]["method"], "cancel_task");
+        assert_eq!(writes[3]["arguments"]["node"], "imac");
     }
 }

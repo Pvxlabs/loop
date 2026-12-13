@@ -125,13 +125,23 @@ fn run() -> Result<()> {
         .without_exec_socket(),
     );
     let exec_sock_path = exec_socket::socket_path_for_db(&config.db_path);
-    let exec_server =
-        exec_socket::start_with_surface(exec_sock_path.clone(), shell_manager, daemon_surface)?;
+    let exec_server = exec_socket::start_with_surface(
+        exec_sock_path.clone(),
+        shell_manager,
+        daemon_surface.clone(),
+    )?;
     eprintln!("loop-engine: exec_socket={}", exec_sock_path.display());
 
     let runtime = observer_http::Runtime::default();
     let heartbeat = scheduler.heartbeat();
-    let make_callback = || http::callback(store.clone(), config.token.clone(), heartbeat.clone());
+    let make_callback = || {
+        http::callback_with_surface(
+            store.clone(),
+            config.token.clone(),
+            heartbeat.clone(),
+            Some(daemon_surface.clone()),
+        )
+    };
     let bound = runtime.invoke(
         "observer_http.bind",
         &json!({"port": config.port, "audit_methods": false}),

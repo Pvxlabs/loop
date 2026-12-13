@@ -6,21 +6,39 @@
 //! shares one server-side archive preference.
 
 use crate::engine::{
-    Result, Store, capsules, cruise, dataprep, memory, model, projection,
+    Result, Store, capsules, cruise, dataprep, mcp_surface::Surface, memory, model, projection,
     store::{ArchiveWrite, ArchivedTaskRow},
 };
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const PAGE: usize = 100;
+
+type ApiErr = (u16, Cow<'static, str>);
+
+fn static_err(err: (u16, &'static str)) -> ApiErr {
+    (err.0, Cow::Borrowed(err.1))
+}
 
 pub fn callback(
     store: Arc<Store>,
     token: String,
     heartbeat: Arc<AtomicU64>,
+) -> impl Fn(&str, Value) -> Result<Value> + Send + Sync + 'static {
+    callback_with_surface(store, token, heartbeat, None)
+}
+
+pub fn callback_with_surface(
+    store: Arc<Store>,
+    token: String,
+    heartbeat: Arc<AtomicU64>,
+    surface: Option<Arc<Surface>>,
 ) -> impl Fn(&str, Value) -> Result<Value> + Send + Sync + 'static {
     move |operation: &str, arguments: Value| match operation {
         "observer_http.context" => Ok(json!({
@@ -34,35 +52,127 @@ pub fn callback(
             "value": crate::observer_http::releases_dir()
                 .map(|path| path.to_string_lossy().into_owned())
         })),
-        "observer_http.read" => Ok(read(&store, &heartbeat, &arguments)),
-        // The unified engine is the only server that accepts archive writes;
-        // every other target stays on the read-only projection below.
-        "observer_http.write" => Ok(write(&store, &arguments)),
+        "observer_http.read" => Ok(read(&store, &heartbeat, surface.as_deref(), &arguments)),
+        "observer_http.write" => Ok(write(&store, surface.as_deref(), &arguments)),
         _ => Err("OBSERVER_HTTP_OPERATION_UNKNOWN".into()),
     }
 }
 
-fn write(store: &Store, args: &Value) -> Value {
+fn write(store: &Store, surface: Option<&Surface>, args: &Value) -> Value {
     let target = args["target"].as_str().unwrap_or("");
     let method = args["method"].as_str().unwrap_or("");
     let arguments = &args["arguments"];
-    let outcome: std::result::Result<Value, (u16, &'static str)> = match (target, method) {
-        ("store", "list_archives") => list_archives(store),
-        ("store", "archive_tasks") => archive_tasks(store, arguments),
-        ("store", "unarchive_task") => unarchive_task(store, arguments),
-        ("store", "cruise_config") => update_cruise_config(store, arguments),
-        ("store", "cruise_run") => run_cruise(store, arguments),
-        ("store", "cruise_decide") => decide_cruise(store, arguments),
-        ("store", "dataprep_run") => run_dataprep(store, arguments),
-        ("store", "dataprep_schedule") => update_dataprep_schedule(store, arguments),
-        ("store", "upsert_capsule") => upsert_capsule(store, arguments),
-        ("store", "delete_capsule") => delete_capsule(store, arguments),
-        _ => Err((404, "NOT_FOUND")),
+    let outcome: std::result::Result<Value, ApiErr> = match (target, method) {
+        ("store", "list_archives") => list_archives(store).map_err(static_err),
+        ("store", "archive_tasks") => archive_tasks(store, arguments).map_err(static_err),
+        ("store", "unarchive_task") => unarchive_task(store, arguments).map_err(static_err),
+        ("store", "cruise_config") => update_cruise_config(store, arguments).map_err(static_err),
+        ("store", "cruise_run") => run_cruise(store, arguments).map_err(static_err),
+        ("store", "cruise_decide") => decide_cruise(store, arguments).map_err(static_err),
+        ("store", "dataprep_run") => run_dataprep(store, arguments).map_err(static_err),
+        ("store", "dataprep_schedule") => {
+            update_dataprep_schedule(store, arguments).map_err(static_err)
+        }
+        ("store", "upsert_capsule") => upsert_capsule(store, arguments).map_err(static_err),
+        ("store", "delete_capsule") => delete_capsule(store, arguments).map_err(static_err),
+        ("surface", "submit_task") => invoke_surface(surface, "loop_submit_task", arguments),
+        ("surface", "send_input") => {
+            let resolved = resolve_task_node_argument(store, arguments);
+            invoke_surface(surface, "loop_send_input", &resolved)
+        }
+        ("surface", "cancel_task") => {
+            let resolved = resolve_task_node_argument(store, arguments);
+            invoke_surface(surface, "loop_cancel_task", &resolved)
+        }
+        _ => Err((404, Cow::Borrowed("NOT_FOUND"))),
     };
     match outcome {
         Ok(value) => json!({"value": value}),
         Err((status, code)) => json!({"fault": {"kind": "api", "code": code, "status": status}}),
     }
+}
+
+fn invoke_surface(
+    surface: Option<&Surface>,
+    tool: &str,
+    arguments: &Value,
+) -> std::result::Result<Value, ApiErr> {
+    let Some(surface) = surface else {
+        return Err((503, Cow::Borrowed("REMOTE_UNAVAILABLE")));
+    };
+    surface
+        .invoke(tool, arguments)
+        .map_err(|err| map_surface_error(&err))
+}
+
+/// For task-scoped remote actions (`send_input`, `cancel_task`, `peek_pane`),
+/// infer the target node from `federated_tasks.origin_host` when the caller
+/// omitted `node` and the task does not live in the local SQLite store.
+fn resolve_task_node_argument(store: &Store, arguments: &Value) -> Value {
+    let explicit_node = arguments
+        .get("node")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if explicit_node {
+        return arguments.clone();
+    }
+    let Some(task_ref) = arguments.get("task_ref").and_then(Value::as_str) else {
+        return arguments.clone();
+    };
+    if store.get_task(task_ref).ok().flatten().is_some() {
+        return arguments.clone();
+    }
+    if let Ok(Some(rec)) = store.get_federated_task(task_ref) {
+        let origin = rec.origin_host.trim();
+        if !origin.is_empty() {
+            let mut patched = arguments.clone();
+            if let Some(obj) = patched.as_object_mut() {
+                obj.insert("node".into(), json!(origin));
+            }
+            return patched;
+        }
+    }
+    arguments.clone()
+}
+
+fn map_surface_error(err: &str) -> ApiErr {
+    let code = err.trim();
+    let status = match code {
+        "TASK_NOT_FOUND" => 404,
+        "TASK_NOT_WAITING"
+        | "TASK_ALREADY_TERMINAL"
+        | "TASK_NOT_CANCELLABLE"
+        | "TMUX_SESSION_DEAD"
+        | "TASK_NO_TMUX_SESSION" => 409,
+        "REMOTE_UNAVAILABLE"
+        | "NODE_UNREACHABLE"
+        | "NODE_OFFLINE"
+        | "PROJECTION_UNAVAILABLE" => 503,
+        "INVALID_ARGUMENTS"
+        | "APPROVAL_REQUIRED"
+        | "INPUT_TOO_LARGE"
+        | "LINES_INVALID"
+        | "NODE_INVALID"
+        | "NODE_UNKNOWN"
+        | "NODE_ALL_UNSUPPORTED_FOR_TOOL" => 400,
+        _ if code.starts_with("INVALID_")
+            || code.ends_with("_REQUIRED")
+            || code.ends_with("_INVALID")
+            || code.ends_with("_EMPTY")
+            || code.ends_with("_TOO_LARGE") => 400,
+        _ if code.starts_with("SSH_")
+            || code.starts_with("PEER_")
+            || code.starts_with("NODE_UNREACHABLE")
+            || code.contains("UNAVAILABLE") => 503,
+        _ => 500,
+    };
+    let clean = if code.is_empty() {
+        Cow::Borrowed("REMOTE_ERROR")
+    } else {
+        Cow::Owned(code.to_owned())
+    };
+    (status, clean)
 }
 
 fn archive_page(rows: &[ArchivedTaskRow]) -> Value {
@@ -378,25 +488,35 @@ fn archive_timestamp(value: &Value) -> std::result::Result<Option<String>, (u16,
     }
 }
 
-fn read(store: &Store, heartbeat: &AtomicU64, args: &Value) -> Value {
+fn read(
+    store: &Store,
+    heartbeat: &AtomicU64,
+    surface: Option<&Surface>,
+    args: &Value,
+) -> Value {
     let target = args["target"].as_str().unwrap_or("");
     let method = args["method"].as_str().unwrap_or("");
     let arguments = &args["arguments"];
     let now = model::now();
     let live = model::unix_now().saturating_sub(heartbeat.load(Ordering::Acquire)) < 10;
-    let outcome: std::result::Result<Value, (u16, &'static str)> = match (target, method) {
+    let outcome: std::result::Result<Value, ApiErr> = match (target, method) {
         ("store", "health") => Ok(projection::health(&now, live)),
-        ("store", "list_tasks") => list_tasks(store, arguments, &now),
-        ("store", "task") => task(store, arguments, &now),
-        ("store", "task_events") => events(store, arguments, &now),
-        ("store", "task_activity") => activity(store, arguments, &now),
-        ("store", "list_archives") => list_archives(store),
-        ("store", "list_capsules") => list_capsules(store),
-        ("store", "cruise_state") => cruise_state(store, arguments),
-        ("store", "dataprep_state") => dataprep_state(store),
+        ("store", "list_tasks") => list_tasks(store, arguments, &now).map_err(static_err),
+        ("store", "task") => task(store, arguments, &now).map_err(static_err),
+        ("store", "task_events") => events(store, arguments, &now).map_err(static_err),
+        ("store", "task_activity") => activity(store, arguments, &now).map_err(static_err),
+        ("store", "list_archives") => list_archives(store).map_err(static_err),
+        ("store", "list_capsules") => list_capsules(store).map_err(static_err),
+        ("store", "cruise_state") => cruise_state(store, arguments).map_err(static_err),
+        ("store", "dataprep_state") => dataprep_state(store).map_err(static_err),
+        ("surface", "engine_status") => invoke_surface(surface, "loop_engine_status", arguments),
+        ("surface", "peek_pane") => {
+            let resolved = resolve_task_node_argument(store, arguments);
+            invoke_surface(surface, "loop_peek_pane", &resolved)
+        }
         ("network", "list") => Ok(projection::observation_page()),
-        ("network", _) => Err((404, "OBSERVATION_NOT_FOUND")),
-        _ => Err((503, "PROJECTION_UNAVAILABLE")),
+        ("network", _) => Err((404, Cow::Borrowed("OBSERVATION_NOT_FOUND"))),
+        _ => Err((503, Cow::Borrowed("PROJECTION_UNAVAILABLE"))),
     };
     match outcome {
         Ok(value) => json!({"value": value}),
@@ -1234,6 +1354,167 @@ mod tests {
         // 5. Deleting nonexistent capsule returns 404
         let (status, _) = http_call("DELETE", "/v1/capsules/neural-lab", None);
         assert_eq!(status, 404);
+
+        runtime
+            .invoke("observer_http.close", &bound, make())
+            .unwrap();
+    }
+
+    #[test]
+    fn resolve_task_node_infers_origin_host_for_federated_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("fed_resolve.sqlite3")).unwrap());
+        store
+            .upsert_federated_tasks(&[crate::engine::store::FederatedTaskRecord {
+                task_ref: "tsk_remote_1".into(),
+                origin_host: "imac".into(),
+                state: "active".into(),
+                updated_at: model::now(),
+                payload_json: json!({"task_ref": "tsk_remote_1", "status": "RUNNING"}).to_string(),
+            }])
+            .unwrap();
+
+        let resolved = resolve_task_node_argument(&store, &json!({"task_ref": "tsk_remote_1"}));
+        assert_eq!(resolved["node"], "imac");
+
+        let explicit = resolve_task_node_argument(
+            &store,
+            &json!({"task_ref": "tsk_remote_1", "node": "air"}),
+        );
+        assert_eq!(explicit["node"], "air");
+
+        let local = store
+            .submit(crate::engine::store::SubmitRequest {
+                provider: "pi".into(),
+                workspace: dir.path().to_string_lossy().into_owned(),
+                prompt: "local test".into(),
+                title: Some("Local".into()),
+                project: None,
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: None,
+                callback_chat: None,
+            })
+            .unwrap();
+        let local_resolved =
+            resolve_task_node_argument(&store, &json!({"task_ref": local.task_ref}));
+        assert!(local_resolved.get("node").is_none());
+    }
+
+    #[test]
+    fn http_remote_api_nodes_submit_pane_input_and_cancel() {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::Duration,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("remote_http.sqlite3")).unwrap());
+        let surface = Arc::new(Surface::new(store.clone()).without_exec_socket());
+        let token = "abcdefghijklmnopqrstuvwxyz012345";
+        let runtime = crate::observer_http::Runtime::default();
+        let heartbeat = Arc::new(AtomicU64::new(model::unix_now()));
+        let make = || {
+            callback_with_surface(
+                store.clone(),
+                token.into(),
+                heartbeat.clone(),
+                Some(surface.clone()),
+            )
+        };
+        let bound = runtime
+            .invoke(
+                "observer_http.bind",
+                &json!({"port": 0, "audit_methods": false}),
+                make(),
+            )
+            .unwrap();
+        runtime
+            .invoke("observer_http.start", &bound, make())
+            .unwrap();
+        let port = bound["address"][1].as_u64().unwrap() as u16;
+
+        let http_call = |method: &str, path: &str, body: Option<&str>| -> (u16, Value) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = match body {
+                Some(b) => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                ),
+                None => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            };
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            let (head, resp_body) = buf.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, serde_json::from_str(resp_body).unwrap())
+        };
+
+        // 1. GET /v1/nodes returns live engine status
+        let (status, nodes) = http_call("GET", "/v1/nodes", None);
+        assert_eq!(status, 200);
+        assert!(nodes.get("active_count").is_some() || nodes.get("nodes").is_some());
+
+        // 2. POST /v1/tasks submits a queued task
+        let submit_body = json!({
+            "prompt": "验证远程提交",
+            "title": "验证远程提交",
+            "workspace": dir.path().to_string_lossy(),
+            "provider": "pi"
+        })
+        .to_string();
+        let (status, submitted) = http_call("POST", "/v1/tasks", Some(&submit_body));
+        assert_eq!(status, 200);
+        let task_ref = submitted["task_ref"].as_str().unwrap().to_owned();
+
+        // 3. GET /v1/tasks/{ref}/pane succeeds for existing task and 404s for missing
+        let (status, pane) = http_call("GET", &format!("/v1/tasks/{task_ref}/pane?lines=40"), None);
+        assert_eq!(status, 200);
+        assert_eq!(pane["task_ref"], task_ref);
+
+        let (status, missing_pane) = http_call("GET", "/v1/tasks/tsk_missing/pane", None);
+        assert_eq!(status, 404);
+        assert_eq!(missing_pane["error"], "TASK_NOT_FOUND");
+
+        // 4. POST /v1/tasks/{ref}/input requires approved=true
+        let (status, err) = http_call(
+            "POST",
+            &format!("/v1/tasks/{task_ref}/input"),
+            Some(r#"{"input":"1"}"#),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(err["error"], "APPROVAL_REQUIRED");
+
+        // 5. POST /v1/tasks/{ref}/cancel requires approved=true and cancels the queued task
+        let (status, err) = http_call("POST", &format!("/v1/tasks/{task_ref}/cancel"), None);
+        assert_eq!(status, 400);
+        assert_eq!(err["error"], "APPROVAL_REQUIRED");
+
+        let (status, cancelled) = http_call(
+            "POST",
+            &format!("/v1/tasks/{task_ref}/cancel"),
+            Some(r#"{"approved":true}"#),
+        );
+        assert_eq!(status, 200, "cancelled={cancelled}");
+        assert_eq!(cancelled["state"], "CANCELLED");
+        assert_eq!(cancelled["cancel_requested"], true);
 
         runtime
             .invoke("observer_http.close", &bound, make())
