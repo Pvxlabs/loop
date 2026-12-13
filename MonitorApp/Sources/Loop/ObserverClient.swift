@@ -1544,30 +1544,16 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
 
     func archiveTasks(_ items: [RemoteArchiveEntry]) async throws -> ArchiveListPage {
         guard !items.isEmpty else { return try await archives() }
-        var grouped: [Int: [RemoteArchiveEntry]] = [:]
-        var unknown: [RemoteArchiveEntry] = []
-        for item in items {
-            if let owner = taskOwners[item.taskRef], owner < clients.count {
-                grouped[owner, default: []].append(item)
-            } else {
-                unknown.append(item)
-            }
-        }
+        // Mirror archives across all reachable Observers (both origin node and P620 Hub)
+        // so Loop macOS and iOS LoopRemote stay 100% synchronized.
         var wrote = false
         var firstError: Error?
-        for (index, entries) in grouped {
+        for client in clients {
             do {
-                _ = try await clients[index].archiveTasks(entries)
+                _ = try await client.archiveTasks(items)
                 wrote = true
-            } catch { firstError = firstError ?? error }
-        }
-        if !unknown.isEmpty {
-            for client in clients {
-                do {
-                    _ = try await client.archiveTasks(unknown)
-                    wrote = true
-                    break
-                } catch { firstError = firstError ?? error }
+            } catch {
+                firstError = firstError ?? error
             }
         }
         guard wrote else { throw firstError ?? MonitorError.invalidEndpoint }

@@ -8,13 +8,13 @@ import UIKit
 /// transitions, swipe rows, and button presses lively, tactile elasticity.
 enum RemoteMotion {
     /// Elastic spring for floating glass popovers & drawers.
-    static let popover: Animation = .spring(response: 0.36, dampingFraction: 0.74, blendDuration: 0.10)
+    static let popover: Animation = .spring(response: 0.36, dampingFraction: 0.72, blendDuration: 0.08)
     /// Playful, responsive spring for Dock tab & filter pill sliding.
-    static let switchTab: Animation = .spring(response: 0.38, dampingFraction: 0.72, blendDuration: 0.08)
-    /// Tactile spring for Inbox swipe snap-back, armed color shifts, and row removal.
-    static let rowAction: Animation = .spring(response: 0.34, dampingFraction: 0.76, blendDuration: 0.08)
+    static let switchTab: Animation = .spring(response: 0.36, dampingFraction: 0.70, blendDuration: 0.06)
+    /// Tactile spring for Inbox/Tasks swipe snap-back, armed color shifts, and row removal.
+    static let rowAction: Animation = .spring(response: 0.32, dampingFraction: 0.76, blendDuration: 0.06)
     /// Quick bounce-back on button press/release.
-    static let press: Animation = .spring(response: 0.24, dampingFraction: 0.62)
+    static let press: Animation = .spring(response: 0.22, dampingFraction: 0.62)
 }
 
 /// Subtle elastic press scale feedback for glass pills, dock tabs, and action buttons.
@@ -24,56 +24,104 @@ struct RemoteBouncyButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? pressedScale : 1.0)
-            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .opacity(configuration.isPressed ? 0.94 : 1.0)
             .animation(RemoteMotion.press, value: configuration.isPressed)
     }
 }
 
-/// Reusable translucent Liquid Glass surface with top-left specular rim highlight
-/// and layered soft ambient elevation.
+/// Gemini iOS / iOS 26-inspired high-translucency Liquid Glass lens:
+/// - High optical clarity (`tintOpacity` kept ultra-low so content underneath refracts visibly)
+/// - Dedicated background shadow caster (prevents `UIVisualEffectView` rectangular shadow clipping inside ScrollViews)
+/// - Top convex lens specular highlight band + dual concentric prismatic/caustic edge rims.
 struct RemoteLiquidGlassSurface<S: InsettableShape>: View {
     let shape: S
-    var tintOpacity: Double = 0.28
-    var shadowRadius: CGFloat = 20
-    var shadowY: CGFloat = 8
+    var tintOpacity: Double = 0.06
+    var materialOpacity: Double = 0.66
+    var shadowRadius: CGFloat = 18
+    var shadowY: CGFloat = 7
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        shape
-            .fill(.ultraThinMaterial)
-            .overlay(
-                shape.fill(surfaceTint.opacity(colorScheme == .dark ? tintOpacity * 0.7 : tintOpacity))
-            )
-            .overlay(
-                shape.fill(
+        ZStack {
+            // 1. Dedicated vector shadow caster behind the blur (eliminates rectangular UIVisualEffectView shadow boxes)
+            shape
+                .fill(colorScheme == .dark ? Color.black.opacity(0.22) : Color.white.opacity(0.06))
+                .shadow(
+                    color: colorScheme == .dark
+                        ? Color.black.opacity(0.40)
+                        : Color(red: 0.09, green: 0.14, blue: 0.28).opacity(0.11),
+                    radius: shadowRadius,
+                    x: 0,
+                    y: shadowY
+                )
+                .shadow(
+                    color: colorScheme == .dark
+                        ? Color(red: 0.44, green: 0.54, blue: 0.98).opacity(0.10)
+                        : Color(red: 0.36, green: 0.48, blue: 0.94).opacity(0.07),
+                    radius: 4,
+                    x: 0,
+                    y: 1.5
+                )
+
+            // 2. High-clarity translucent glass blur (lets scrolling rows refract cleanly through)
+            shape
+                .fill(.ultraThinMaterial)
+                .opacity(colorScheme == .dark ? min(0.84, materialOpacity + 0.10) : materialOpacity)
+
+            // 3. Subtle crystal tint (only raised slightly on floating menus for text contrast)
+            if tintOpacity > 0.001 {
+                shape
+                    .fill(surfaceTint.opacity(colorScheme == .dark ? tintOpacity * 0.65 : tintOpacity))
+            }
+
+            // 4. Convex top-edge lens reflection (restricted to top 36% so the glass core stays crystal clear)
+            shape
+                .fill(
                     LinearGradient(
-                        colors: [
-                            Color.white.opacity(colorScheme == .dark ? 0.14 : 0.42),
-                            Color.white.opacity(colorScheme == .dark ? 0.02 : 0.06),
-                            Color.clear,
+                        stops: [
+                            .init(color: Color.white.opacity(colorScheme == .dark ? 0.22 : 0.52), location: 0.0),
+                            .init(color: Color.white.opacity(colorScheme == .dark ? 0.04 : 0.12), location: 0.28),
+                            .init(color: Color.clear, location: 0.46),
+                            .init(color: Color(red: 0.45, green: 0.68, blue: 1.0).opacity(colorScheme == .dark ? 0.06 : 0.07), location: 1.0),
                         ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
                 )
-            )
-            .overlay(
-                shape.strokeBorder(
+
+            // 5. Outer refractive definition hairline (visible even over pure #FFFFFF white canvas)
+            shape
+                .strokeBorder(
                     LinearGradient(
-                        colors: [
-                            Color.white.opacity(colorScheme == .dark ? 0.28 : 0.78),
-                            Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08),
-                            Color.white.opacity(colorScheme == .dark ? 0.14 : 0.38),
+                        stops: [
+                            .init(color: Color(red: 0.44, green: 0.54, blue: 0.96).opacity(colorScheme == .dark ? 0.46 : 0.34), location: 0.0),
+                            .init(color: Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09), location: 0.48),
+                            .init(color: Color(red: 0.32, green: 0.72, blue: 0.98).opacity(colorScheme == .dark ? 0.36 : 0.30), location: 1.0),
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.9
+                    lineWidth: 0.75
                 )
-            )
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: shadowRadius, y: shadowY)
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 3, y: 1)
+
+            // 6. Inner pure-light specular caustic rim (Gemini iOS / Liquid Glass signature edge gleam)
+            shape
+                .inset(by: 0.7)
+                .strokeBorder(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.white.opacity(colorScheme == .dark ? 0.48 : 0.96), location: 0.0),
+                            .init(color: Color.white.opacity(colorScheme == .dark ? 0.08 : 0.24), location: 0.42),
+                            .init(color: Color.clear, location: 0.62),
+                            .init(color: Color.white.opacity(colorScheme == .dark ? 0.28 : 0.72), location: 1.0),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.05
+                )
+        }
     }
 
     private var surfaceTint: Color {
@@ -100,9 +148,10 @@ struct RemoteGlassPopoverContainer<Content: View>: View {
         .background(
             RemoteLiquidGlassSurface(
                 shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
-                tintOpacity: 0.36,
-                shadowRadius: 26,
-                shadowY: 12
+                tintOpacity: 0.20,
+                materialOpacity: 0.80,
+                shadowRadius: 24,
+                shadowY: 10
             )
         )
     }
@@ -126,7 +175,7 @@ struct RemotePopoverSectionHeader: View {
 struct RemotePopoverDivider: View {
     var body: some View {
         Divider()
-            .opacity(0.38)
+            .opacity(0.32)
             .padding(.vertical, 4)
     }
 }

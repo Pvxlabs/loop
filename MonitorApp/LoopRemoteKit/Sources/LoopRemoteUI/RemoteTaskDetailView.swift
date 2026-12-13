@@ -11,17 +11,25 @@ private struct DetailScrollOffsetKey: PreferenceKey {
     }
 }
 
-/// Loop macOS-inspired task detail view for high-frequency mobile monitoring & unblocking:
-/// - Floating `<` + macOS `RUNTIME` master bar (short title, EXP badge, elapsed, expandable telemetry/Ops)
-/// - Top-right frosted action controls (`terminal` + unified 24pt glass popover, zero native iOS Menu)
-/// - Styled `loop-exp` experiment board, `loop-job` cards, and horizontally scrollable Markdown tables
-/// - Unified Gemini iOS-style floating glass input bar that automatically hides while scrolling.
+/// Loop macOS-inspired live task detail view for high-frequency mobile monitoring & unblocking:
+/// - Real-time SSE (`/v1/tasks/{ref}/activity/stream`) + 2s detail/job telemetry sync
+/// - Clean coalesced execution feed & step plan (`RemoteTranscriptBuilder`) — zero raw `Tool result` dumps
+/// - Federated remote terminal tail fallback when native activity lives on a peer node
+/// - Floating `<` + macOS `RUNTIME` master bar + unified 24pt translucent Liquid Glass popovers
+/// - Unified Gemini iOS-style floating glass input bar that auto-hides while scrolling.
 public struct RemoteTaskDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: RemoteHubStore
     let initialTask: ObservedTask
 
     @State private var task: ObservedTask
+    @State private var activityMessages: [RemoteActivityMessage] = []
+    @State private var activityCursor: String? = nil
+    @State private var activityUnavailableOnHub = false
+    @State private var liveInlinePane: String? = nil
+    @State private var expandPrompt = false
+    @State private var expandAllSteps = false
+
     @State private var customReply: String = ""
     @State private var isSubmittingAction = false
     @State private var actionFeedback: String?
@@ -56,6 +64,13 @@ public struct RemoteTaskDetailView: View {
         visibleJobs.filter { !$0.isExperiment }
     }
 
+    private var transcript: RemoteTranscriptSnapshot {
+        RemoteTranscriptBuilder.build(
+            from: activityMessages,
+            isTerminal: !task.remoteStatus.isLive
+        )
+    }
+
     private var shouldShowComposer: Bool {
         let eligible = task.remoteStatus == .waitingInput || task.remoteStatus.isLive
         guard eligible else { return false }
@@ -64,46 +79,16 @@ public struct RemoteTaskDetailView: View {
     }
 
     public var body: some View {
+        let snap = transcript
+
         ZStack(alignment: .bottom) {
             linearCanvasBackground.ignoresSafeArea()
 
-            // Main high-density reading & telemetry scroll canvas
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // Clearance for floating top macOS RUNTIME bar
+                VStack(alignment: .leading, spacing: 16) {
                     Spacer().frame(height: 52)
 
-                    // Compact macOS-style short title + single-line metadata strip
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(task.taskRef)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                            Text("·")
-                                .foregroundStyle(.tertiary)
-                            Text(task.normalizedNodeID)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                            Text("·")
-                                .foregroundStyle(.tertiary)
-                            Text(ProviderDisplay.name(for: task.routing.provider.identifier ?? task.routing.surface.identifier))
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            if let progress = task.progressPercent, progress > 0, task.remoteStatus != .completed {
-                                Text("·")
-                                    .foregroundStyle(.tertiary)
-                                Text("\(Int(progress.rounded()))%")
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced).monospacedDigit())
-                                    .foregroundStyle(LoopPalette.accent)
-                            }
-                        }
-
-                        Text(task.remoteDisplayTitle)
-                            .font(.system(size: 20, weight: .bold))
-                            .tracking(-0.2)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    headerSection
 
                     if let feedback = actionFeedback {
                         HStack(spacing: 6) {
@@ -116,13 +101,15 @@ public struct RemoteTaskDetailView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
-                    // Inline Loop macOS `loop-exp` Experiment Board
-                    if !experimentJobs.isEmpty {
-                        RemoteExperimentCardView(experiments: experimentJobs)
+                    // 1. User Prompt (cleanly unwrapped, collapsible when long)
+                    if let firstPrompt = snap.userPrompts.last {
+                        promptCard(firstPrompt)
                     }
 
-                    // Inline `loop-job` cards when no experiment board is present
-                    if experimentJobs.isEmpty && !opsJobs.isEmpty {
+                    // 2. Inline Loop macOS `loop-exp` Experiment Board / `loop-job` Cards
+                    if !experimentJobs.isEmpty {
+                        RemoteExperimentCardView(experiments: experimentJobs)
+                    } else if !opsJobs.isEmpty {
                         VStack(spacing: 10) {
                             ForEach(opsJobs) { job in
                                 RemoteManagedJobCardView(job: job)
@@ -130,7 +117,7 @@ public struct RemoteTaskDetailView: View {
                         }
                     }
 
-                    // Blocker alert banner (if present)
+                    // 3. Blocker alert banner (if present)
                     if let blocker = task.blocker {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(blocker.code.replacingOccurrences(of: "_", with: " "))
@@ -141,43 +128,66 @@ public struct RemoteTaskDetailView: View {
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .fill(LoopPalette.warning.opacity(0.08))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .strokeBorder(LoopPalette.warning.opacity(0.24), lineWidth: 0.75)
                         )
                     }
 
-                    // Structured WAITING_INPUT decision options
+                    // 4. Structured WAITING_INPUT decision options
                     if let pending = task.effectivePendingQuestion {
                         decisionSection(pending)
                     }
 
-                    // Current live activity
-                    if !task.currentActivity.label.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("ACTIVITY")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .tracking(0.4)
-                            RemoteMarkdownView(markdown: task.currentActivity.label)
-                        }
+                    // 5. Live Step Plan Checklist (`Plan · X/Y`)
+                    if !snap.planSteps.isEmpty {
+                        planSection(snap.planSteps)
                     }
 
-                    // Rich Markdown summary (supports styled scrollable tables)
-                    if let summary = task.finalResult?.summary, !summary.isEmpty {
+                    // 6. Coalesced Live Execution Feed (`Explored 3 files`, `Ran 2 commands`, zero raw `Tool result`)
+                    if !snap.executionFeed.isEmpty {
+                        executionFeedSection(snap.executionFeed)
+                    }
+
+                    // 7. Live pulse status bar while running
+                    if task.remoteStatus.isLive,
+                       let liveStatus = snap.liveHeadline ?? task.cleanLiveActivityLabel {
+                        liveActivityPill(liveStatus)
+                    }
+
+                    // 8. Federated remote terminal stream fallback when native activity lives on a peer node
+                    if activityUnavailableOnHub,
+                       let paneText = liveInlinePane?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !paneText.isEmpty {
+                        inlineTerminalCard(paneText)
+                    }
+
+                    // 9. Streaming / Final Assistant Output (Markdown + Tables)
+                    let outputMarkdown: String? = {
+                        if !snap.assistantEntries.isEmpty {
+                            return snap.assistantEntries.map(\.markdown).joined(separator: "\n\n")
+                        }
+                        if let summary = task.finalResult?.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !summary.isEmpty {
+                            return summary
+                        }
+                        return nil
+                    }()
+
+                    if let outputMarkdown {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("OUTPUT")
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .tracking(0.4)
-                            RemoteMarkdownView(markdown: summary)
+                            RemoteMarkdownView(markdown: outputMarkdown)
                         }
                     }
 
-                    Spacer().frame(height: 88)
+                    Spacer().frame(height: 92)
                 }
                 .padding(.horizontal, 18)
                 .background(
@@ -332,13 +342,478 @@ public struct RemoteTaskDetailView: View {
             }
             Button("Keep Running", role: .cancel) {}
         }
-        .task {
-            if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-                task = fresh
+        .onChange(of: store.lastSyncedAt) { _, _ in
+            if let live = store.liveSnapshot(for: task.taskRef) {
+                mergeSnapshotFromStore(live)
             }
+        }
+        .task(id: task.taskRef) {
+            await runLiveDetailAndActivityLoop()
         }
         .onDisappear {
             scrollRestoreTask?.cancel()
+        }
+    }
+
+    // MARK: - Header & Live Transcript Sections
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if task.remoteStatus.isLive {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(LoopPalette.success)
+                            .frame(width: 6, height: 6)
+                        Text("LIVE")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(LoopPalette.success)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(LoopPalette.success.opacity(0.12)))
+                }
+
+                Text(task.normalizedNodeID)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                Text(ProviderDisplay.name(for: task.routing.provider.identifier ?? task.routing.surface.identifier))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                if let progress = task.progressPercent, progress > 0, task.remoteStatus != .completed {
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text("\(Int(progress.rounded()))%")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(LoopPalette.accent)
+                }
+
+                if store.isArchived(task) {
+                    Text("· Archived")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text(task.remoteDisplayTitle)
+                .font(.system(size: 20, weight: .bold))
+                .tracking(-0.2)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func promptCard(_ prompt: String) -> some View {
+        let isLong = prompt.count > 180 || prompt.components(separatedBy: .newlines).count > 4
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("PROMPT")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.4)
+                Spacer()
+                if isLong {
+                    Button {
+                        withAnimation(RemoteMotion.rowAction) {
+                            expandPrompt.toggle()
+                        }
+                    } label: {
+                        Text(expandPrompt ? "Collapse" : "More")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(LoopPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(prompt)
+                .font(.system(size: 14))
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineSpacing(3)
+                .lineLimit(isLong && !expandPrompt ? 4 : nil)
+                .textSelection(.enabled)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
+        )
+    }
+
+    private func planSection(_ steps: [RemotePlanStep]) -> some View {
+        let doneCount = steps.filter { $0.state == .completed }.count
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("PLAN")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.4)
+                Spacer()
+                Text("\(doneCount)/\(steps.count)")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(LoopPalette.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(steps) { step in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Group {
+                            switch step.state {
+                            case .completed:
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(LoopPalette.accent)
+                            case .inProgress:
+                                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                    .foregroundStyle(LoopPalette.warning)
+                            case .pending:
+                                Image(systemName: "circle")
+                                    .foregroundStyle(Color.secondary.opacity(0.45))
+                            }
+                        }
+                        .font(.system(size: 13.5, weight: .medium))
+
+                        Text(step.title)
+                            .font(.system(size: 13.5, weight: step.state == .inProgress ? .semibold : .regular))
+                            .foregroundStyle(step.state == .completed ? .secondary : .primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.primary.opacity(0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private func executionFeedSection(_ items: [RemoteExecutionFeedItem]) -> some View {
+        let shouldFold = items.count > 6 && !expandAllSteps
+        let displayed: [RemoteExecutionFeedItem] = shouldFold
+            ? Array(items.prefix(2)) + Array(items.suffix(3))
+            : items
+        let hiddenCount = max(0, items.count - 5)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("EXECUTION")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.4)
+                Spacer()
+                if items.count > 6 {
+                    Button {
+                        withAnimation(RemoteMotion.rowAction) {
+                            expandAllSteps.toggle()
+                        }
+                    } label: {
+                        Text(expandAllSteps ? "Fold" : "\(items.count) steps")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(LoopPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(Array(displayed.enumerated()), id: \.element.id) { idx, item in
+                    if shouldFold && idx == 2 {
+                        Button {
+                            withAnimation(RemoteMotion.rowAction) {
+                                expandAllSteps = true
+                            }
+                        } label: {
+                            Text("… \(hiddenCount) earlier steps …")
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 22)
+                                .padding(.vertical, 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: item.kind.symbolName)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(item.kind == .error ? LoopPalette.error : .secondary)
+                            .frame(width: 14)
+
+                        Text(item.label)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(item.kind == .error ? LoopPalette.error : .primary)
+
+                        if let detail = item.detail, !detail.isEmpty {
+                            Text(detail)
+                                .font(.system(size: 12.5, design: item.kind == .thinking ? .default : .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.primary.opacity(0.025))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private func liveActivityPill(_ statusText: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(statusText)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(LoopPalette.accent.opacity(0.06))
+        )
+    }
+
+    private func inlineTerminalCard(_ captured: String) -> some View {
+        let lines = captured
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .suffix(14)
+            .joined(separator: "\n")
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("LIVE TERMINAL")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.4)
+                Spacer()
+                Button {
+                    showPaneSheet = true
+                    Task { await loadPane() }
+                } label: {
+                    Text("Full Pane")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(LoopPalette.accent)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(lines)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.primary.opacity(0.86))
+                    .textSelection(.enabled)
+                    .padding(11)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.04))
+            )
+        }
+    }
+
+    // MARK: - Continuous Real-Time Detail + SSE Activity Sync Loop
+
+    private func mergeSnapshotFromStore(_ fresh: ObservedTask) {
+        let preservedJobs = fresh.jobs.isEmpty && !task.jobs.isEmpty ? task.jobs : fresh.jobs
+        if preservedJobs != fresh.jobs {
+            // Keep rich detail `jobs` until the next `fetchTaskDetail` completes
+            task = ObservedTask(
+                schemaVersion: fresh.schemaVersion,
+                taskRef: fresh.taskRef,
+                executionRef: fresh.executionRef ?? task.executionRef,
+                project: fresh.project,
+                title: fresh.title,
+                host: fresh.host,
+                state: fresh.state,
+                stage: fresh.stage,
+                executionState: fresh.executionState,
+                executionStage: fresh.executionStage,
+                model: fresh.model,
+                reasoning: fresh.reasoning,
+                currentActivity: fresh.currentActivity,
+                blocker: fresh.blocker,
+                timestamps: fresh.timestamps,
+                elapsedSeconds: fresh.elapsedSeconds ?? task.elapsedSeconds,
+                codexRunning: fresh.codexRunning,
+                retryRequired: fresh.retryRequired,
+                mutationBoundary: fresh.mutationBoundary,
+                routing: fresh.routing,
+                phases: fresh.phases,
+                progressPercent: fresh.progressPercent,
+                progressBasis: fresh.progressBasis,
+                recentEvents: fresh.recentEvents,
+                hostOperations: fresh.hostOperations,
+                hostOperationsHasMore: fresh.hostOperationsHasMore,
+                finalResult: fresh.finalResult ?? task.finalResult,
+                artifacts: fresh.artifacts,
+                artifactsStatus: fresh.artifactsStatus,
+                menuState: fresh.menuState,
+                observationId: fresh.observationId,
+                nativeConversation: fresh.nativeConversation,
+                codexUri: fresh.codexUri,
+                observationFreshness: fresh.observationFreshness,
+                observationLivenessReason: fresh.observationLivenessReason,
+                observationLivenessValidUntil: fresh.observationLivenessValidUntil,
+                executionMode: fresh.executionMode,
+                tmuxSession: fresh.tmuxSession,
+                attachCommand: fresh.attachCommand,
+                attachNewCommand: fresh.attachNewCommand,
+                parentTaskId: fresh.parentTaskId,
+                pendingQuestion: fresh.pendingQuestion ?? task.pendingQuestion,
+                jobs: preservedJobs,
+                capsuleId: fresh.capsuleId,
+                capsuleName: fresh.capsuleName,
+                callbackChat: fresh.callbackChat,
+                readOnly: fresh.readOnly
+            )
+        } else {
+            task = fresh
+        }
+    }
+
+    private func acceptActivityPage(_ page: RemoteActivityPage) {
+        if page.availability == "UNAVAILABLE" {
+            activityUnavailableOnHub = true
+            return
+        }
+        activityUnavailableOnHub = false
+        if !page.items.isEmpty {
+            var byID = Dictionary(uniqueKeysWithValues: activityMessages.map { ($0.id, $0) })
+            for item in page.items where item.revision >= (byID[item.id]?.revision ?? -1) {
+                byID[item.id] = item
+            }
+            let merged = byID.values.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+            if merged != activityMessages {
+                activityMessages = Array(merged.suffix(400))
+            }
+        }
+        if let next = page.nextCursor, !next.isEmpty {
+            activityCursor = next
+        }
+    }
+
+    private func runLiveDetailAndActivityLoop() async {
+        // 1. Immediate fresh detail fetch
+        if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
+            task = fresh
+        }
+
+        // 2. Initial activity fetch if executionRef exists
+        if let execRef = task.executionRef, !execRef.isEmpty {
+            if let page = try? await store.fetchActivity(taskRef: task.taskRef, executionRef: execRef, after: nil, limit: 240) {
+                acceptActivityPage(page)
+            }
+        } else {
+            activityUnavailableOnHub = true
+        }
+
+        if activityUnavailableOnHub, task.remoteStatus.isLive {
+            if let snap = try? await store.fetchPane(taskRef: task.taskRef, lines: 48) {
+                liveInlinePane = snap.captured
+            }
+        }
+
+        // 3. Concurrent SSE activity stream + 2s detail/job heartbeat while live
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                while !Task.isCancelled {
+                    let live = task.remoteStatus.isLive || task.remoteStatus == .waitingInput
+                    guard live else { break }
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
+                        task = fresh
+                    }
+                    if activityUnavailableOnHub {
+                        if let snap = try? await store.fetchPane(taskRef: task.taskRef, lines: 48) {
+                            liveInlinePane = snap.captured
+                        }
+                    }
+                }
+            }
+
+            group.addTask { @MainActor in
+                while !Task.isCancelled {
+                    let live = task.remoteStatus.isLive || task.remoteStatus == .waitingInput
+                    guard live else { break }
+                    guard !activityUnavailableOnHub,
+                          let execRef = task.executionRef,
+                          !execRef.isEmpty else {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        continue
+                    }
+
+                    if let stream = await store.streamActivity(
+                        taskRef: task.taskRef,
+                        executionRef: execRef,
+                        after: activityCursor,
+                        limit: 200
+                    ) {
+                        do {
+                            for try await page in stream {
+                                guard !Task.isCancelled else { return }
+                                acceptActivityPage(page)
+                                if activityUnavailableOnHub { break }
+                            }
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            continue
+                        } catch {
+                            // Fall through to HTTP delta poll on proxy/cellular timeout
+                        }
+                    }
+
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    guard !Task.isCancelled else { break }
+                    if let page = try? await store.fetchActivity(
+                        taskRef: task.taskRef,
+                        executionRef: execRef,
+                        after: activityCursor,
+                        limit: 200
+                    ) {
+                        acceptActivityPage(page)
+                    }
+                }
+
+                // Final tail sweep once task transitions to terminal
+                if !Task.isCancelled,
+                   !activityUnavailableOnHub,
+                   let execRef = task.executionRef,
+                   !execRef.isEmpty,
+                   let page = try? await store.fetchActivity(
+                       taskRef: task.taskRef,
+                       executionRef: execRef,
+                       after: activityCursor,
+                       limit: 200
+                   ) {
+                    acceptActivityPage(page)
+                }
+            }
         }
     }
 
@@ -360,7 +835,7 @@ public struct RemoteTaskDetailView: View {
         guard !replyFocused else { return }
 
         if !isInputHiddenForScroll {
-            withAnimation(.snappy(duration: 0.22)) {
+            withAnimation(RemoteMotion.popover) {
                 isInputHiddenForScroll = true
             }
         }
@@ -370,28 +845,28 @@ public struct RemoteTaskDetailView: View {
             try? await Task.sleep(nanoseconds: 450_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.snappy(duration: 0.26)) {
+                withAnimation(RemoteMotion.popover) {
                     isInputHiddenForScroll = false
                 }
             }
         }
     }
 
-    // MARK: - Unified Frosted-Glass Detail Overflow Popover
+    // MARK: - Unified Translucent Liquid Glass Detail Overflow Popover
 
     private var detailActionPopover: some View {
-        RemoteGlassPopoverContainer(maxWidth: 236) {
+        RemoteGlassPopoverContainer(maxWidth: 244) {
             RemotePopoverSectionHeader(title: "\(task.taskRef) · \(task.normalizedNodeID)")
 
             RemotePopoverRow(title: "Runtime Telemetry", icon: "gauge.with.dots.needle.67percent") {
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(RemoteMotion.popover) {
                     showActionPopover = false
                     showRuntimeDrawer = true
                 }
             }
 
             RemotePopoverRow(title: "Peek Terminal Pane", icon: "terminal") {
-                withAnimation(.snappy(duration: 0.2)) {
+                withAnimation(RemoteMotion.popover) {
                     showActionPopover = false
                     showPaneSheet = true
                 }
@@ -399,10 +874,34 @@ public struct RemoteTaskDetailView: View {
             }
 
             RemotePopoverRow(title: "Refresh Task", icon: "arrow.clockwise") {
-                withAnimation(.snappy(duration: 0.2)) { showActionPopover = false }
+                withAnimation(RemoteMotion.popover) { showActionPopover = false }
                 Task {
                     if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-                        withAnimation(.snappy(duration: 0.22)) { task = fresh }
+                        withAnimation(RemoteMotion.rowAction) { task = fresh }
+                    }
+                    if let execRef = task.executionRef, !execRef.isEmpty,
+                       let page = try? await store.fetchActivity(taskRef: task.taskRef, executionRef: execRef, after: activityCursor) {
+                        acceptActivityPage(page)
+                    }
+                }
+            }
+
+            if task.canRemoteArchive {
+                RemotePopoverDivider()
+                let archived = store.isArchived(task)
+                RemotePopoverRow(
+                    title: archived ? "Unarchive Task" : "Archive Task",
+                    icon: archived ? "tray.and.arrow.up" : "archivebox"
+                ) {
+                    withAnimation(RemoteMotion.popover) {
+                        showActionPopover = false
+                    }
+                    if archived {
+                        store.unarchiveTask(task)
+                        actionFeedback = "Restored from archive"
+                    } else {
+                        store.archiveTask(task)
+                        dismiss()
                     }
                 }
             }
@@ -410,7 +909,7 @@ public struct RemoteTaskDetailView: View {
             if task.remoteStatus.isLive {
                 RemotePopoverDivider()
                 RemotePopoverRow(title: "Cancel Task", icon: "stop.circle", destructive: true) {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    withAnimation(RemoteMotion.popover) {
                         showActionPopover = false
                         showCancelConfirm = true
                     }
@@ -462,18 +961,18 @@ public struct RemoteTaskDetailView: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(recommended ? LoopPalette.accent.opacity(0.08) : Color.primary.opacity(0.035))
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .strokeBorder(
                                             recommended ? LoopPalette.accent.opacity(0.28) : Color.primary.opacity(0.07),
                                             lineWidth: 0.75
                                         )
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.98))
                             .disabled(isSubmittingAction)
                         }
                     }
@@ -550,11 +1049,11 @@ public struct RemoteTaskDetailView: View {
             #if os(iOS)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             #endif
-            withAnimation(.snappy(duration: 0.22)) {
+            withAnimation(RemoteMotion.rowAction) {
                 actionFeedback = "Input sent"
             }
             if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-                withAnimation(.snappy(duration: 0.24)) {
+                withAnimation(RemoteMotion.rowAction) {
                     task = fresh
                 }
             }
@@ -574,11 +1073,11 @@ public struct RemoteTaskDetailView: View {
             #if os(iOS)
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             #endif
-            withAnimation(.snappy(duration: 0.22)) {
+            withAnimation(RemoteMotion.rowAction) {
                 actionFeedback = "Cancellation requested"
             }
             if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-                withAnimation(.snappy(duration: 0.24)) {
+                withAnimation(RemoteMotion.rowAction) {
                     task = fresh
                 }
             }

@@ -392,6 +392,63 @@ enum RemoteDemoData {
         )
     }
 
+    static func sampleActivity(for taskRef: String, executionRef: String) -> RemoteActivityPage {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        return RemoteActivityPage(
+            taskRef: taskRef,
+            executionRef: executionRef,
+            observedAt: ISO8601DateFormatter().string(from: Date()),
+            availability: "AVAILABLE",
+            items: [
+                RemoteActivityMessage(
+                    id: "m1",
+                    ordinal: 1,
+                    timestampMs: nowMs - 45_000,
+                    kind: "user",
+                    text: "排查并修复三处标度与单边撤单缺陷，跑完回归单测",
+                    role: "user",
+                    itemType: "message"
+                ),
+                RemoteActivityMessage(
+                    id: "m2",
+                    ordinal: 2,
+                    timestampMs: nowMs - 38_000,
+                    kind: "feedback",
+                    text: "**Plan** · 2/3 steps\n- [x] 核对盘口标度归一化与撤单状态机\n- [/] 运行 AVX2 与撮合回归测试\n- [ ] 输出对拍验收报告",
+                    itemType: "tool_call"
+                ),
+                RemoteActivityMessage(
+                    id: "m3",
+                    ordinal: 3,
+                    timestampMs: nowMs - 25_000,
+                    kind: "feedback",
+                    text: "Read src/quote_engine.rs",
+                    itemType: "tool_call",
+                    toolName: "view_file"
+                ),
+                RemoteActivityMessage(
+                    id: "m4",
+                    ordinal: 4,
+                    timestampMs: nowMs - 14_000,
+                    kind: "feedback",
+                    text: "**Tool result**\n\n> raw output hidden",
+                    itemType: "tool_result"
+                ),
+                RemoteActivityMessage(
+                    id: "m5",
+                    ordinal: 5,
+                    timestampMs: nowMs - 6_000,
+                    kind: "feedback",
+                    text: "Ran cargo test --release --lib",
+                    itemType: "tool_call",
+                    toolName: "bash"
+                ),
+            ],
+            nextCursor: "demo_cursor_5",
+            hasMore: false
+        )
+    }
+
     static func makeTask(
         taskRef: String,
         title: String,

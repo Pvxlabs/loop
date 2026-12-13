@@ -22,6 +22,7 @@ private struct RemoteErrorEnvelope: Decodable {
 public actor RemoteHubClient {
     public let baseURL: URL
     private let session: URLSession
+    private let streamSession: URLSession
     private let tokenProvider: @Sendable () throws -> String
 
     public init(
@@ -35,6 +36,7 @@ public actor RemoteHubClient {
         self.baseURL = baseURL
         self.tokenProvider = tokenProvider
         self.session = session ?? Self.makeDefaultSession()
+        self.streamSession = session ?? Self.makeStreamSession()
     }
 
     public init(baseURL: URL, bearerToken: String, session: URLSession? = nil) throws {
@@ -52,6 +54,18 @@ public actor RemoteHubClient {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 25
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config, delegate: RemoteNoRedirects(), delegateQueue: nil)
+    }
+
+    public static func makeStreamSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 40
         config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: config, delegate: RemoteNoRedirects(), delegateQueue: nil)
@@ -93,6 +107,117 @@ public actor RemoteHubClient {
         return try await send("GET", "v1/tasks/\(ref)/events", query: query)
     }
 
+    public func activity(
+        _ taskRef: String,
+        executionRef: String,
+        after: String? = nil,
+        limit: Int = 200
+    ) async throws -> RemoteActivityPage {
+        let ref = try checkedIdentifier(taskRef)
+        let exec = try checkedIdentifier(executionRef)
+        let clamped = max(1, min(600, limit))
+        var query = [
+            URLQueryItem(name: "execution_ref", value: exec),
+            URLQueryItem(name: "limit", value: String(clamped)),
+            URLQueryItem(name: "compact", value: "1"),
+        ]
+        if let after, !after.isEmpty {
+            query.append(URLQueryItem(name: "after", value: after))
+        }
+        let page: RemoteActivityPage = try await send("GET", "v1/tasks/\(ref)/activity", query: query)
+        guard page.schemaVersion == "1" else { throw RemoteClientError.incompatibleSchema }
+        return page
+    }
+
+    public func activityStream(
+        _ taskRef: String,
+        executionRef: String,
+        after: String? = nil,
+        limit: Int = 200
+    ) -> AsyncThrowingStream<RemoteActivityPage, Error>? {
+        guard let ref = try? checkedIdentifier(taskRef),
+              let exec = try? checkedIdentifier(executionRef),
+              let token = try? tokenProvider(),
+              !token.isEmpty,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let clamped = max(1, min(600, limit))
+        var query = [
+            URLQueryItem(name: "execution_ref", value: exec),
+            URLQueryItem(name: "limit", value: String(clamped)),
+            URLQueryItem(name: "compact", value: "1"),
+        ]
+        if let after, !after.isEmpty {
+            query.append(URLQueryItem(name: "after", value: after))
+        }
+        components.path = "/v1/tasks/\(ref)/activity/stream"
+        components.queryItems = query
+        guard let url = components.url else { return nil }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        let sseSession = self.streamSession
+
+        return AsyncThrowingStream { continuation in
+            let streamTask = Task {
+                do {
+                    let (bytes, response) = try await sseSession.bytes(for: request)
+                    guard let http = response as? HTTPURLResponse else {
+                        continuation.finish(throwing: RemoteClientError.invalidResponse)
+                        return
+                    }
+                    guard http.statusCode == 200, http.mimeType == "text/event-stream" else {
+                        continuation.finish(throwing: RemoteClientError.server(http.statusCode, "SSE_UNAVAILABLE"))
+                        return
+                    }
+                    let decoder = JSONDecoder()
+                    decoder.keyDecodingStrategy = .convertFromSnakeCase
+                    var currentEvent = ""
+                    for try await rawLine in bytes.lines {
+                        if Task.isCancelled { break }
+                        if rawLine.hasPrefix(":") { continue }
+                        if rawLine.hasPrefix("event:") {
+                            currentEvent = rawLine.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                            continue
+                        }
+                        if rawLine.hasPrefix("data:") {
+                            let payload = rawLine.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                            let eventName = currentEvent.isEmpty ? "page" : currentEvent
+                            currentEvent = ""
+                            if eventName == "done" {
+                                continuation.finish()
+                                return
+                            }
+                            if eventName == "error" {
+                                continuation.finish(throwing: RemoteClientError.invalidResponse)
+                                return
+                            }
+                            if eventName == "page",
+                               let data = payload.data(using: .utf8),
+                               let page = try? decoder.decode(RemoteActivityPage.self, from: data),
+                               page.schemaVersion == "1" {
+                                continuation.yield(page)
+                            }
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    if Task.isCancelled {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
+                }
+            }
+            continuation.onTermination = { _ in
+                streamTask.cancel()
+            }
+        }
+    }
+
     public func pane(_ taskRef: String, lines: Int = 80, node: String? = nil) async throws -> RemotePaneSnapshot {
         let ref = try checkedIdentifier(taskRef)
         let clamped = max(1, min(200, lines))
@@ -101,6 +226,31 @@ public actor RemoteHubClient {
             query.append(URLQueryItem(name: "node", value: try checkedIdentifier(node)))
         }
         return try await send("GET", "v1/tasks/\(ref)/pane", query: query)
+    }
+
+    // MARK: - Server-Side Archives (`GET|POST|DELETE /v1/archives`)
+
+    public func archives() async throws -> ArchiveListPage {
+        let page: ArchiveListPage = try await send("GET", "v1/archives")
+        guard page.schemaVersion == "1" else { throw RemoteClientError.incompatibleSchema }
+        return page
+    }
+
+    public func archiveTasks(_ items: [RemoteArchiveEntry]) async throws -> ArchiveListPage {
+        guard !items.isEmpty, items.count <= 500 else {
+            return try await archives()
+        }
+        let body = try encodeJSON(ArchiveWriteRequest(items: items))
+        let page: ArchiveListPage = try await send("POST", "v1/archives", body: body)
+        guard page.schemaVersion == "1" else { throw RemoteClientError.incompatibleSchema }
+        return page
+    }
+
+    public func unarchiveTask(_ taskRef: String) async throws -> ArchiveListPage {
+        let ref = try checkedIdentifier(taskRef)
+        let page: ArchiveListPage = try await send("DELETE", "v1/archives/\(ref)")
+        guard page.schemaVersion == "1" else { throw RemoteClientError.incompatibleSchema }
+        return page
     }
 
     // MARK: - Control Endpoints
@@ -138,21 +288,16 @@ public actor RemoteHubClient {
         executionRef: String? = nil,
         title: String
     ) async throws {
-        struct ArchivePayload: Encodable {
-            let taskRef: String
-            let executionRef: String?
-            let title: String
-        }
-        struct ArchiveAck: Decodable {}
         let ref = try checkedIdentifier(taskRef)
         let cleanTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
-        let payload = ArchivePayload(
+        let iso = ISO8601DateFormatter().string(from: Date())
+        let entry = RemoteArchiveEntry(
             taskRef: ref,
             executionRef: executionRef,
-            title: cleanTitle.isEmpty ? ref : cleanTitle
+            title: cleanTitle.isEmpty ? ref : cleanTitle,
+            archivedAt: iso
         )
-        let body = try encodeJSON(payload)
-        let _: ArchiveAck = try await send("POST", "v1/archives", body: body)
+        _ = try await archiveTasks([entry])
     }
 
     // MARK: - Transport Internals

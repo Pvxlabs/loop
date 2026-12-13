@@ -118,12 +118,33 @@ public enum RemoteTaskStatus: String, CaseIterable, Sendable, Equatable {
     }
 
     public var isLive: Bool {
-        self == .waitingInput || self == .running || self == .blocked
+        self == .waitingInput || self == .running
+    }
+
+    public var canArchive: Bool {
+        !isLive
     }
 }
 
 public extension ObservedTask {
-    /// Canonical cross-platform status projection for iOS Remote views.
+    /// True while this snapshot represents an actively running or waiting turn (mirrors macOS `isLiveTurn`).
+    var isRemoteLiveTurn: Bool {
+        if jobs.contains(where: \.isActive) && !["CANCELLED", "STOPPED", "CANCEL_REQUESTED", "CANCELLATION_PENDING"].contains(state) {
+            return true
+        }
+        if stage == "IDLE" { return false }
+        if ["COMPLETED", "IN_REVIEW", "FAILED", "CANCELLED", "STOPPED"].contains(state) {
+            return false
+        }
+        let liveStates: Set<String> = [
+            "RUNNING", "QUEUED", "STARTING", "CLAIMED", "DISPATCHING",
+            "TURN_STARTED", "FINALIZING", "WAITING_JOBS", "WAITING_INPUT"
+        ]
+        let liveStages: Set<String> = ["RUNNING", "QUEUED", "STARTING", "WAITING_JOBS", "WAITING_INPUT"]
+        return liveStates.contains(state) || liveStages.contains(stage)
+    }
+
+    /// Canonical cross-platform status projection for iOS Remote views (aligned 1-to-1 with macOS `StatusSystem.swift`).
     var remoteStatus: RemoteTaskStatus {
         let terminalStates: Set<String> = ["COMPLETED", "IN_REVIEW", "FAILED", "CANCELLED", "STOPPED"]
         let isWaiting = (stage == "WAITING_INPUT" || state == "WAITING_INPUT" || pendingQuestion != nil)
@@ -136,9 +157,25 @@ public extension ObservedTask {
         if stage == "IDLE" && state == "RUNNING" { return .completed }
 
         let blockedStates: Set<String> = ["BLOCKED", "RECOVERY_REQUIRED", "TRANSPORT_UNCERTAIN"]
-        if blockedStates.contains(state) || blockedStates.contains(executionState) || retryRequired {
+        if blockedStates.contains(state) || blockedStates.contains(executionState) {
             return .blocked
         }
+
+        let queuedOrStarting = [
+            "QUEUED", "STARTING", "CLAIMED", "DISPATCHING",
+            "TURN_STARTED", "FINALIZING", "WAITING_JOBS", "WAITING_INPUT"
+        ].contains(state) || ["QUEUED", "STARTING", "WAITING_JOBS", "WAITING_INPUT"].contains(stage)
+        let authoritativelyRunning = (state == "RUNNING" && stage != "FAILED") || queuedOrStarting || hasLiveJobs
+
+        if state == "FAILED" || (!authoritativelyRunning && executionState == "FAILED") {
+            return .failed
+        }
+        if retryRequired && !terminalStates.contains(state) {
+            return .blocked
+        }
+
+        if ["COMPLETED", "IN_REVIEW"].contains(state) { return .completed }
+        if ["CANCELLED", "STOPPED"].contains(state) { return .cancelled }
 
         let liveStates: Set<String> = [
             "RUNNING", "QUEUED", "STARTING", "CLAIMED", "DISPATCHING",
@@ -146,12 +183,44 @@ public extension ObservedTask {
             "CANCEL_REQUESTED", "CANCELLATION_PENDING"
         ]
         let liveStages: Set<String> = ["RUNNING", "QUEUED", "STARTING", "WAITING_JOBS"]
-        if state == "FAILED" { return .failed }
-        if ["COMPLETED", "IN_REVIEW"].contains(state) { return .completed }
-        if ["CANCELLED", "STOPPED"].contains(state) { return .cancelled }
         if liveStates.contains(state) || liveStages.contains(stage) || codexRunning { return .running }
-        if executionState == "FAILED" { return .failed }
         return .unknown
+    }
+
+    /// True when this task can be archived (matches macOS `MonitorStore.canArchive`).
+    var canRemoteArchive: Bool {
+        remoteStatus.canArchive || (remoteStatus == .running && stage == "IDLE")
+    }
+
+    /// Human-readable live activity label that never leaks raw `"Tool result"` / `"Tool ·"` headers.
+    var cleanLiveActivityLabel: String? {
+        let raw = currentActivity.label
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let firstLine = raw.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? raw
+        let lower = firstLine.lowercased()
+        if lower.hasPrefix("tool result") || lower.hasPrefix("tool output") {
+            return remoteStatus.isLive ? "Analyzing tool output…" : nil
+        }
+        if lower.hasPrefix("tool error") {
+            return "Handling tool error…"
+        }
+        if lower.hasPrefix("tool ·") || lower.hasPrefix("tool:") {
+            let tool = firstLine.components(separatedBy: CharacterSet(charactersIn: "·:")).dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
+            let leaf = tool.components(separatedBy: "__").last ?? tool
+            return leaf.isEmpty ? "Running tool…" : "Running \(leaf)…"
+        }
+        if lower == "thinking" || lower.hasPrefix("thinking") {
+            return remoteStatus.isLive ? "Thinking…" : nil
+        }
+        if lower.hasPrefix("prompt injected") || lower.hasPrefix("session ") || lower.hasPrefix("tmux ") {
+            return remoteStatus.isLive ? "Starting execution…" : nil
+        }
+        return firstLine
     }
 
     /// Normalized short node identifier (`p620`, `imac`, `air`, etc.).

@@ -114,9 +114,10 @@ struct RemoteRuntimeBarView: View {
             .background(
                 RemoteLiquidGlassSurface(
                     shape: Capsule(),
-                    tintOpacity: 0.26,
-                    shadowRadius: 15,
-                    shadowY: 6
+                    tintOpacity: 0.05,
+                    materialOpacity: 0.60,
+                    shadowRadius: 14,
+                    shadowY: 5
                 )
             )
         }
@@ -229,8 +230,9 @@ struct RemoteRuntimeDrawerView: View {
         .padding(12)
         .background(
             RemoteLiquidGlassSurface(
-                shape: RoundedRectangle(cornerRadius: 20, style: .continuous),
-                tintOpacity: 0.34,
+                shape: RoundedRectangle(cornerRadius: 22, style: .continuous),
+                tintOpacity: 0.14,
+                materialOpacity: 0.76,
                 shadowRadius: 22,
                 shadowY: 9
             )

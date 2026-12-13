@@ -4,10 +4,24 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Root navigation shell for `LoopRemote` (iOS), modeled after Linear iOS:
-/// pure edge-to-edge canvas, crisp 1-line task rows, Linear-style bidirectional
-/// swipeable Inbox rows (Unread/Read & Delete/Archive), translucent Liquid Glass
-/// chrome with specular rim highlights, and lively spring physics.
+private struct NavigatedRemoteTask: Identifiable, Hashable {
+    let task: ObservedTask
+    var id: String { task.taskRef }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.task.taskRef == rhs.task.taskRef
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(task.taskRef)
+    }
+}
+
+/// Root navigation shell for `LoopRemote` (iOS), fusing Linear iOS precision with
+/// Gemini iOS high-translucency Liquid Glass & dual-rim specular highlights:
+/// - 120Hz native UIKit directional swipe engine (zero ScrollView conflict, zero cancel-tap bug, zero pill overflow)
+/// - Full `/v1/archives` parity with Loop macOS + swipe-to-archive & long-press context actions on both Inbox & Tasks
+/// - Unclipped Liquid Glass filter pills & elastic spring transitions.
 public struct LoopRemoteRootView: View {
     private enum RemoteTab: String, CaseIterable {
         case inbox
@@ -17,6 +31,13 @@ public struct LoopRemoteRootView: View {
 
     @Bindable var store: RemoteHubStore
     @State private var activeTab: RemoteTab = .tasks
+    @State private var navigatedTask: NavigatedRemoteTask?
+    @State private var quickPaneTask: NavigatedRemoteTask?
+    @State private var quickPaneSnapshot: RemotePaneSnapshot?
+    @State private var isLoadingQuickPane = false
+    @State private var pendingCancelTask: ObservedTask?
+    @State private var showCancelConfirm = false
+
     @State private var showComposer = false
     @State private var composerDefaultNode = "auto"
     @State private var showPairing = false
@@ -52,7 +73,7 @@ public struct LoopRemoteRootView: View {
 
                     // Unified tap-outside backdrop for any open Liquid Glass popover
                     if showHubMenu || showTopMenu {
-                        Color.black.opacity(0.04)
+                        Color.black.opacity(0.03)
                             .ignoresSafeArea()
                             .onTapGesture {
                                 withAnimation(RemoteMotion.popover) {
@@ -63,7 +84,7 @@ public struct LoopRemoteRootView: View {
                             .transition(.opacity)
                     }
 
-                    // Top-right unified Liquid Glass popover (replaces native iOS Menu)
+                    // Top-right unified Liquid Glass popover
                     if showTopMenu {
                         VStack {
                             HStack {
@@ -89,6 +110,12 @@ public struct LoopRemoteRootView: View {
                 }
             }
             .animation(RemoteMotion.popover, value: store.isPaired)
+            .navigationDestination(item: $navigatedTask) { target in
+                RemoteTaskDetailView(store: store, initialTask: target.task)
+                    .onAppear {
+                        store.markInboxRead(target.task)
+                    }
+            }
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
             .fullScreenCover(isPresented: $showComposer) {
@@ -102,12 +129,61 @@ public struct LoopRemoteRootView: View {
             .sheet(isPresented: $showPairing) {
                 RemotePairingSheet(store: store)
             }
+            .sheet(item: $quickPaneTask) { target in
+                quickPaneSheet(for: target.task)
+            }
+            .confirmationDialog(
+                "Cancel running task?",
+                isPresented: $showCancelConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Cancel Task", role: .destructive) {
+                    if let target = pendingCancelTask {
+                        Task {
+                            _ = try? await store.cancelTask(taskRef: target.taskRef)
+                        }
+                    }
+                    pendingCancelTask = nil
+                }
+                Button("Keep Running", role: .cancel) {
+                    pendingCancelTask = nil
+                }
+            }
             .task {
                 if store.isPaired && !store.isDemoMode {
                     store.startPolling()
                 }
             }
         }
+    }
+
+    // MARK: - Row Action Helpers
+
+    private func openTaskDetail(_ task: ObservedTask) {
+        store.markInboxRead(task)
+        navigatedTask = NavigatedRemoteTask(task: task)
+    }
+
+    private func openQuickPane(_ task: ObservedTask) {
+        quickPaneSnapshot = nil
+        quickPaneTask = NavigatedRemoteTask(task: task)
+        isLoadingQuickPane = true
+        Task {
+            defer { isLoadingQuickPane = false }
+            quickPaneSnapshot = try? await store.fetchPane(taskRef: task.taskRef, lines: 120)
+        }
+    }
+
+    private func requestCancelTask(_ task: ObservedTask) {
+        pendingCancelTask = task
+        showCancelConfirm = true
+    }
+
+    private func copyToPasteboard(_ value: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = value
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
     }
 
     // MARK: - Top Header (Linear iOS Style — Liquid Glass Popover)
@@ -139,7 +215,7 @@ public struct LoopRemoteRootView: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, 10)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
     }
 
     private var degradedConnectionPill: some View {
@@ -183,21 +259,18 @@ public struct LoopRemoteRootView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(LoopPalette.warning.opacity(0.08))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(LoopPalette.warning.opacity(0.24), lineWidth: 0.75)
+            RemoteLiquidGlassSurface(
+                shape: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                tintOpacity: 0.08,
+                materialOpacity: 0.68,
+                shadowRadius: 10,
+                shadowY: 4
+            )
         )
     }
 
     private var topActionsPopover: some View {
-        RemoteGlassPopoverContainer(maxWidth: 256) {
+        RemoteGlassPopoverContainer(maxWidth: 262) {
             if activeTab == .inbox {
                 RemotePopoverSectionHeader(title: "Inbox")
 
@@ -234,6 +307,23 @@ public struct LoopRemoteRootView: View {
                             store.restoreDismissedInbox()
                             showTopMenu = false
                         }
+                    }
+                }
+
+                RemotePopoverDivider()
+            } else if activeTab == .tasks {
+                RemotePopoverSectionHeader(title: "Tasks")
+
+                let archivedCount = store.archivedTasksForNode.count
+                RemotePopoverRow(
+                    title: "Show archived",
+                    icon: "archivebox",
+                    checked: store.showArchivedInTasks,
+                    trailingText: archivedCount > 0 ? "\(archivedCount)" : nil
+                ) {
+                    withAnimation(RemoteMotion.rowAction) {
+                        store.showArchivedInTasks.toggle()
+                        showTopMenu = false
                     }
                 }
 
@@ -340,7 +430,7 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Inbox Tab (Linear iOS Bidirectional Swipeable Rows)
+    // MARK: - Inbox Tab (120Hz Native UIKit Swipe + Long-Press Context Actions)
 
     private var inboxView: some View {
         ScrollView {
@@ -350,60 +440,59 @@ public struct LoopRemoteRootView: View {
                     emptyState(store.showReadInInbox ? "All clear" : "No unread items")
                 } else {
                     ForEach(items) { task in
-                        LinearSwipeableInboxRow(
-                            task: task,
-                            isUnread: store.isInboxUnread(task),
-                            onToggleRead: {
+                        let unread = store.isInboxUnread(task)
+                        let canArchive = task.canRemoteArchive
+                        LinearSwipeableRow(
+                            leadingAction: SwipeRowAction(
+                                title: unread ? "Read" : "Unread",
+                                icon: unread ? "tray.and.arrow.down" : "tray.and.arrow.down.fill",
+                                tint: Color(red: 0.30, green: 0.40, blue: 0.92),
+                                removesRow: !store.showReadInInbox && unread
+                            ) {
                                 withAnimation(RemoteMotion.rowAction) {
                                     store.toggleInboxRead(task)
                                 }
                             },
-                            onDelete: {
+                            trailingAction: SwipeRowAction(
+                                title: canArchive ? "Archive" : "Hide",
+                                icon: canArchive ? "archivebox.fill" : "eye.slash.fill",
+                                tint: Color(red: 0.90, green: 0.31, blue: 0.31),
+                                removesRow: true
+                            ) {
                                 withAnimation(RemoteMotion.rowAction) {
                                     store.dismissFromInbox(task)
                                 }
                             },
-                            destination: {
-                                RemoteTaskDetailView(store: store, initialTask: task)
-                                    .onAppear {
-                                        store.markInboxRead(task)
-                                    }
+                            contextActions: buildContextActions(for: task),
+                            onTap: {
+                                openTaskDetail(task)
                             }
-                        )
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .move(edge: .top)),
-                            removal: .opacity.combined(with: .scale(scale: 0.94))
-                        ))
+                        ) {
+                            LinearInboxRow(task: task, isUnread: unread)
+                        }
                     }
                 }
-                Spacer().frame(height: 110)
+                Spacer().frame(height: 112)
             }
-            .animation(RemoteMotion.rowAction, value: store.inboxTasks.map(\.taskRef))
         }
         .refreshable {
             await store.refreshNow()
         }
     }
 
-    // MARK: - Tasks Tab
+    // MARK: - Tasks Tab (Synced Archives + Swipe-to-Archive + Long-Press + Unclipped Glass Pills)
 
     private var tasksView: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 nodeFilterStrip
-                    .padding(.horizontal, 18)
                     .padding(.top, 2)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 10)
 
                 if !store.attentionTasks.isEmpty {
                     linearSectionHeader("Needs Input", defaultNode: activeDefaultNode)
                     ForEach(store.attentionTasks) { task in
-                        NavigationLink {
-                            RemoteTaskDetailView(store: store, initialTask: task)
-                        } label: {
-                            LinearTaskRow(task: task)
-                        }
-                        .buttonStyle(.plain)
+                        taskSwipeRow(for: task)
                     }
                     sectionDivider
                 }
@@ -411,31 +500,41 @@ public struct LoopRemoteRootView: View {
                 if !store.liveTasks.isEmpty {
                     linearSectionHeader("In Progress", defaultNode: activeDefaultNode)
                     ForEach(store.liveTasks) { task in
-                        NavigationLink {
-                            RemoteTaskDetailView(store: store, initialTask: task)
-                        } label: {
-                            LinearTaskRow(task: task)
-                        }
-                        .buttonStyle(.plain)
+                        taskSwipeRow(for: task)
                     }
                     sectionDivider
                 }
 
                 linearSectionHeader("Completed", defaultNode: activeDefaultNode)
                 if store.completedTasks.isEmpty {
-                    emptyState("No completed tasks")
+                    emptyState("No unarchived completed tasks")
                 } else {
                     ForEach(store.completedTasks.prefix(40)) { task in
-                        NavigationLink {
-                            RemoteTaskDetailView(store: store, initialTask: task)
-                        } label: {
-                            LinearTaskRow(task: task)
-                        }
-                        .buttonStyle(.plain)
+                        taskSwipeRow(for: task)
                     }
                 }
 
-                Spacer().frame(height: 110)
+                if store.showArchivedInTasks {
+                    let archivedList = store.archivedTasksForNode
+                    if !archivedList.isEmpty {
+                        sectionDivider
+                        HStack {
+                            Text("Archived · \(archivedList.count)")
+                                .font(.system(size: 14, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
+
+                        ForEach(archivedList.prefix(40)) { task in
+                            taskSwipeRow(for: task, isArchivedSection: true)
+                        }
+                    }
+                }
+
+                Spacer().frame(height: 112)
             }
         }
         .refreshable {
@@ -443,20 +542,139 @@ public struct LoopRemoteRootView: View {
         }
     }
 
+    private func taskSwipeRow(for task: ObservedTask, isArchivedSection: Bool = false) -> some View {
+        let unread = store.isInboxUnread(task)
+        let leading = SwipeRowAction(
+            title: unread ? "Read" : "Unread",
+            icon: unread ? "tray.and.arrow.down" : "tray.and.arrow.down.fill",
+            tint: Color(red: 0.30, green: 0.40, blue: 0.92),
+            removesRow: false
+        ) {
+            withAnimation(RemoteMotion.rowAction) {
+                store.toggleInboxRead(task)
+            }
+        }
+
+        let trailing: SwipeRowAction = {
+            if isArchivedSection || store.isArchived(task) {
+                return SwipeRowAction(
+                    title: "Restore",
+                    icon: "tray.and.arrow.up.fill",
+                    tint: Color(red: 0.30, green: 0.40, blue: 0.92),
+                    removesRow: true
+                ) {
+                    withAnimation(RemoteMotion.rowAction) {
+                        store.unarchiveTask(task)
+                    }
+                }
+            } else if task.canRemoteArchive {
+                return SwipeRowAction(
+                    title: "Archive",
+                    icon: "archivebox.fill",
+                    tint: Color(red: 0.90, green: 0.31, blue: 0.31),
+                    removesRow: true
+                ) {
+                    withAnimation(RemoteMotion.rowAction) {
+                        store.archiveTask(task)
+                    }
+                }
+            } else {
+                return SwipeRowAction(
+                    title: "Terminal",
+                    icon: "terminal.fill",
+                    tint: Color(red: 0.24, green: 0.27, blue: 0.34),
+                    removesRow: false
+                ) {
+                    openQuickPane(task)
+                }
+            }
+        }()
+
+        return LinearSwipeableRow(
+            leadingAction: leading,
+            trailingAction: trailing,
+            contextActions: buildContextActions(for: task),
+            onTap: {
+                openTaskDetail(task)
+            }
+        ) {
+            LinearTaskRow(task: task, isArchived: isArchivedSection)
+        }
+    }
+
+    private func buildContextActions(for task: ObservedTask) -> [RowContextAction] {
+        var actions: [RowContextAction] = []
+
+        actions.append(RowContextAction(title: "Open Task", systemImage: "arrow.up.right.square") {
+            openTaskDetail(task)
+        })
+
+        actions.append(RowContextAction(title: "Peek Terminal", systemImage: "terminal") {
+            openQuickPane(task)
+        })
+
+        let unread = store.isInboxUnread(task)
+        actions.append(RowContextAction(
+            title: unread ? "Mark as Read" : "Mark as Unread",
+            systemImage: unread ? "envelope.open" : "envelope.badge"
+        ) {
+            withAnimation(RemoteMotion.rowAction) {
+                store.toggleInboxRead(task)
+            }
+        })
+
+        if store.isArchived(task) {
+            actions.append(RowContextAction(title: "Restore from Archive", systemImage: "tray.and.arrow.up") {
+                withAnimation(RemoteMotion.rowAction) {
+                    store.unarchiveTask(task)
+                }
+            })
+        } else if task.canRemoteArchive {
+            actions.append(RowContextAction(title: "Archive Task", systemImage: "archivebox") {
+                withAnimation(RemoteMotion.rowAction) {
+                    store.archiveTask(task)
+                }
+            })
+        }
+
+        actions.append(RowContextAction(title: "Copy Task ID", systemImage: "doc.on.doc") {
+            copyToPasteboard(task.taskRef)
+        })
+
+        if let attach = task.attachNewCommand ?? task.attachCommand ?? task.tmuxSession.map({ "tmux new -As \($0)" }),
+           !attach.isEmpty {
+            actions.append(RowContextAction(title: "Copy tmux Command", systemImage: "apple.terminal") {
+                copyToPasteboard(attach)
+            })
+        }
+
+        if task.remoteStatus.isLive {
+            actions.append(RowContextAction(title: "Cancel Task", systemImage: "stop.circle", destructive: true) {
+                requestCancelTask(task)
+            })
+        }
+
+        return actions
+    }
+
     private var activeDefaultNode: String {
         store.selectedNode == "all" ? "auto" : store.selectedNode
     }
 
+    /// Unclipped horizontal filter strip — `.scrollClipDisabled()` + inside horizontal padding
+    /// prevents the `All` Liquid Glass capsule shadow from ever clipping into a gray box.
     private var nodeFilterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 filterTab(id: "all", label: "All")
                 ForEach(store.nodesSnapshot?.nodes ?? []) { node in
                     filterTab(id: node.displayName, label: node.displayName)
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 6)
         }
+        .scrollClipDisabled()
     }
 
     private func filterTab(id: String, label: String) -> some View {
@@ -469,27 +687,28 @@ public struct LoopRemoteRootView: View {
         } label: {
             HStack(spacing: 8) {
                 Text(label)
-                    .font(.system(size: 15, weight: selected ? .medium : .regular))
+                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
 
                 if selected {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.12))
-                        .frame(width: 0.75, height: 13)
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(width: 0.75, height: 12)
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary)
                 }
             }
-            .padding(.horizontal, selected ? 14 : 6)
-            .padding(.vertical, 8)
+            .padding(.horizontal, selected ? 14 : 7)
+            .padding(.vertical, 7.5)
             .background {
                 if selected {
                     RemoteLiquidGlassSurface(
                         shape: Capsule(),
-                        tintOpacity: 0.34,
-                        shadowRadius: 8,
-                        shadowY: 3
+                        tintOpacity: 0.05,
+                        materialOpacity: 0.62,
+                        shadowRadius: 10,
+                        shadowY: 4
                     )
                     .matchedGeometryEffect(id: "activeFilterPill", in: filterNamespace)
                 }
@@ -591,7 +810,7 @@ public struct LoopRemoteRootView: View {
                         .padding(.leading, 72)
                 }
 
-                Spacer().frame(height: 110)
+                Spacer().frame(height: 112)
             }
         }
         .refreshable {
@@ -608,7 +827,7 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Floating Bottom Liquid Glass Dock + Direct `+` Full-Screen Composer Button
+    // MARK: - Floating Bottom High-Clarity Liquid Glass Dock + `+` Orb
 
     private var floatingBottomDock: some View {
         HStack(spacing: 12) {
@@ -638,13 +857,13 @@ public struct LoopRemoteRootView: View {
             .background(
                 RemoteLiquidGlassSurface(
                     shape: Capsule(),
-                    tintOpacity: 0.24,
-                    shadowRadius: 22,
-                    shadowY: 9
+                    tintOpacity: 0.04,
+                    materialOpacity: 0.58,
+                    shadowRadius: 20,
+                    shadowY: 8
                 )
             )
 
-            // Direct `+` button — immediately switches into Gemini iOS-style composer
             Button {
                 triggerLightHaptic()
                 withAnimation(RemoteMotion.popover) {
@@ -685,10 +904,21 @@ public struct LoopRemoteRootView: View {
                     .background {
                         if selected {
                             Capsule()
-                                .fill(Color.primary.opacity(0.08))
+                                .fill(Color.primary.opacity(0.075))
                                 .overlay(
                                     Capsule()
-                                        .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.6)
+                                        .strokeBorder(
+                                            LinearGradient(
+                                                colors: [
+                                                    Color.white.opacity(0.85),
+                                                    Color(red: 0.44, green: 0.54, blue: 0.96).opacity(0.25),
+                                                    Color.white.opacity(0.45),
+                                                ],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            ),
+                                            lineWidth: 0.85
+                                        )
                                 )
                                 .matchedGeometryEffect(id: "dockActiveTab", in: tabNamespace)
                         }
@@ -707,7 +937,7 @@ public struct LoopRemoteRootView: View {
         .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.91))
     }
 
-    // MARK: - Floating Hub Switcher Popover (Unified Liquid Glass Card)
+    // MARK: - Floating Hub Switcher Popover
 
     private var floatingHubMenu: some View {
         RemoteGlassPopoverContainer(maxWidth: 270) {
@@ -766,6 +996,44 @@ public struct LoopRemoteRootView: View {
                     withAnimation(RemoteMotion.popover) {
                         showHubMenu = false
                         store.unpair()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Quick Terminal Pane Sheet
+
+    private func quickPaneSheet(for task: ObservedTask) -> some View {
+        NavigationStack {
+            Group {
+                if isLoadingQuickPane && quickPaneSnapshot == nil {
+                    ProgressView()
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(quickPaneSnapshot?.captured ?? "No pane output")
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                    }
+                    .background(linearCanvasBackground)
+                }
+            }
+            .navigationTitle("\(task.normalizedNodeID) · Terminal")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { quickPaneTask = nil }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        openQuickPane(task)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
                     }
                 }
             }
@@ -838,21 +1106,22 @@ public struct LoopRemoteRootView: View {
     }
 }
 
-// MARK: - Reusable Linear iOS Visual Primitives
+// MARK: - Reusable Linear + Gemini iOS Visual Primitives
 
-/// Floating translucent Liquid Glass circular button background (`<`, `...`, `+`).
+/// Floating high-translucency Liquid Glass circular orb (`<`, `...`, `+`).
 struct LinearGlassCircle: View {
     var body: some View {
         RemoteLiquidGlassSurface(
             shape: Circle(),
-            tintOpacity: 0.24,
-            shadowRadius: 16,
+            tintOpacity: 0.04,
+            materialOpacity: 0.58,
+            shadowRadius: 15,
             shadowY: 6
         )
     }
 }
 
-/// Crisp Linear-style status glyph (half-filled yellow/amber progress ring, indigo checkmark, etc.).
+/// Crisp Linear-style status glyph.
 struct LinearStatusGlyph: View {
     let status: RemoteTaskStatus
     var size: CGFloat = 15
@@ -899,9 +1168,10 @@ struct LinearStatusGlyph: View {
     }
 }
 
-/// Ultra-clean 1-line Linear task row — single status glyph + title + node label.
+/// Ultra-clean 1-line Linear task row (`10pt` inner horizontal padding inside the `10pt` outer swipe stage = `20pt` total).
 private struct LinearTaskRow: View {
     let task: ObservedTask
+    var isArchived: Bool = false
 
     var body: some View {
         let status = task.remoteStatus
@@ -910,7 +1180,7 @@ private struct LinearTaskRow: View {
 
             Text(task.remoteDisplayTitle)
                 .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(.primary)
+                .foregroundStyle(isArchived ? Color.secondary : Color.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
@@ -920,177 +1190,226 @@ private struct LinearTaskRow: View {
                 .font(.system(size: 12, weight: .regular, design: .monospaced))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 10)
         .padding(.vertical, 12.5)
         .contentShape(Rectangle())
     }
 }
 
-// MARK: - Linear iOS Bidirectional Swipeable Inbox Row
+// MARK: - 120Hz Native UIKit Directional Swipe + Long-Press Row Engine
 
-/// Linear iOS-style swipeable Inbox row:
-/// - Swipe right: soft gray pill -> haptic snap to indigo `#4B63E7` (`Unread` / `Read`)
-/// - Swipe left: soft gray pill -> haptic snap to coral red `#E54D4D` (`Delete` / archive)
-/// - Dynamic rounded card cutout (`26pt`) while dragging, directional lock so vertical scrolling stays smooth.
-private struct LinearSwipeableInboxRow<Destination: View>: View {
-    private enum DragAxis {
-        case undecided
-        case horizontal
-        case vertical
-    }
+struct SwipeRowAction {
+    let title: String
+    let icon: String
+    let tint: Color
+    let removesRow: Bool
+    let handler: () -> Void
+}
 
-    let task: ObservedTask
-    let isUnread: Bool
-    let onToggleRead: () -> Void
-    let onDelete: () -> Void
-    @ViewBuilder let destination: () -> Destination
+struct RowContextAction {
+    let title: String
+    let systemImage: String
+    var destructive: Bool = false
+    let handler: () -> Void
+}
+
+/// Linear iOS-grade bidirectional swipeable & long-pressable row shared across `Inbox` and `Tasks`:
+/// - Uses a native UIKit horizontal `UIPanGestureRecognizer` (`abs(vx) > abs(vy) * 1.15`) so vertical
+///   `UIScrollView` scrolling runs at 120Hz ProMotion with zero touch delay or conflict.
+/// - `UITapGestureRecognizer` requires the horizontal pan recognizer to fail (`tap.require(toFail: pan)`),
+///   so cancelling or releasing a swipe NEVER triggers row navigation!
+/// - Entire active swipe stage is clipped inside `RoundedRectangle(cornerRadius: 22)` inset by `10pt`
+///   with a 100% opaque foreground card, preventing any pill overflow or color bleed.
+private struct LinearSwipeableRow<RowContent: View>: View {
+    let leadingAction: SwipeRowAction?
+    let trailingAction: SwipeRowAction?
+    let contextActions: [RowContextAction]
+    let onTap: () -> Void
+    @ViewBuilder let content: () -> RowContent
 
     @State private var offset: CGFloat = 0
-    @State private var dragAxis: DragAxis = .undecided
-    @State private var armedDirection: Int = 0 // -1 = delete, 0 = none, 1 = toggle read
+    @State private var armedDirection: Int = 0 // -1 = trailing, 0 = none, 1 = leading
+    @State private var isPressedTap: Bool = false
 
-    private let triggerThreshold: CGFloat = 84
-    private let maxRubberBand: CGFloat = 132
+    private let triggerThreshold: CGFloat = 80
+    private let maxRubberBand: CGFloat = 124
 
-    private var rightArmed: Bool { offset >= triggerThreshold }
-    private var leftArmed: Bool { offset <= -triggerThreshold }
-
-    private var indigoFill: Color { Color(red: 0.30, green: 0.40, blue: 0.92) }
-    private var coralRedFill: Color { Color(red: 0.90, green: 0.31, blue: 0.31) }
+    private var isSwiping: Bool { abs(offset) > 0.5 }
+    private var rightArmed: Bool { offset >= triggerThreshold && leadingAction != nil }
+    private var leftArmed: Bool { offset <= -triggerThreshold && trailingAction != nil }
 
     var body: some View {
         ZStack {
-            // Pill backdrop revealed behind the sliding row
-            if abs(offset) > 1 {
+            if isSwiping {
                 swipeBackdrop
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 2)
             }
 
-            // Foreground row card with smooth rounded edge cutout during drag
-            NavigationLink {
-                destination()
-            } label: {
-                LinearInboxRow(task: task, isUnread: isUnread)
-                    .background(
-                        RoundedRectangle(cornerRadius: abs(offset) > 2 ? 26 : 0, style: .continuous)
-                            .fill(canvasBackground)
-                    )
-            }
-            .buttonStyle(.plain)
-            .offset(x: offset)
-            .simultaneousGesture(swipeGesture)
+            content()
+                .background(
+                    RoundedRectangle(cornerRadius: isSwiping ? 22 : 0, style: .continuous)
+                        .fill(isPressedTap && !isSwiping ? pressedRowFill : canvasBackground)
+                )
+                .offset(x: offset)
         }
-        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: isSwiping ? 22 : 0, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 1)
+        #if os(iOS)
+        .overlay(
+            UIKitRowGestureOverlay(
+                allowLeading: leadingAction != nil,
+                allowTrailing: trailingAction != nil,
+                contextActions: contextActions,
+                onPressChanged: { pressing in
+                    isPressedTap = pressing
+                },
+                onTap: {
+                    guard abs(offset) < 1 else { return }
+                    onTap()
+                },
+                onPanChanged: { dx in
+                    handlePanChanged(dx)
+                },
+                onPanEnded: { dx, vx in
+                    handlePanEnded(dx: dx, vx: vx)
+                }
+            )
+            .padding(.horizontal, 10)
+        )
+        #else
+        .onTapGesture { onTap() }
+        #endif
     }
 
     @ViewBuilder
     private var swipeBackdrop: some View {
         let isRight = offset > 0
+        let action = isRight ? leadingAction : trailingAction
         let armed = isRight ? rightArmed : leftArmed
-        let activeColor = isRight ? indigoFill : coralRedFill
-        let fillColor = armed ? activeColor : Color.primary.opacity(0.075)
+        let fillColor = armed ? (action?.tint ?? Color.accentColor) : Color.primary.opacity(0.075)
         let fgColor: Color = armed ? .white : .secondary
         let revealProgress = min(1.0, abs(offset) / triggerThreshold)
 
-        RoundedRectangle(cornerRadius: 24, style: .continuous)
+        RoundedRectangle(cornerRadius: 22, style: .continuous)
             .fill(fillColor)
             .overlay {
-                HStack {
-                    if isRight {
-                        HStack(spacing: 8) {
-                            Image(systemName: isUnread ? "tray.and.arrow.down" : "tray.and.arrow.down.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                            Text(isUnread ? "Read" : "Unread")
-                                .font(.system(size: 15, weight: .medium))
-                        }
-                        .foregroundStyle(fgColor)
-                        .padding(.leading, 22)
-                        .scaleEffect(armed ? 1.03 : (0.94 + 0.06 * revealProgress))
-                        .opacity(Double(min(1.0, revealProgress * 1.4)))
+                if let action {
+                    HStack {
+                        if isRight {
+                            HStack(spacing: 7) {
+                                Image(systemName: action.icon)
+                                    .font(.system(size: 15, weight: .semibold))
+                                Text(action.title)
+                                    .font(.system(size: 14.5, weight: .medium))
+                            }
+                            .foregroundStyle(fgColor)
+                            .padding(.leading, 18)
+                            .scaleEffect(armed ? 1.03 : (0.94 + 0.06 * revealProgress))
+                            .opacity(Double(min(1.0, revealProgress * 1.45)))
 
-                        Spacer()
-                    } else {
-                        Spacer()
+                            Spacer(minLength: 0)
+                        } else {
+                            Spacer(minLength: 0)
 
-                        HStack(spacing: 8) {
-                            Text("Delete")
-                                .font(.system(size: 15, weight: .medium))
-                            Image(systemName: "xmark.bin.fill")
-                                .font(.system(size: 16, weight: .semibold))
+                            HStack(spacing: 7) {
+                                Text(action.title)
+                                    .font(.system(size: 14.5, weight: .medium))
+                                Image(systemName: action.icon)
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .foregroundStyle(fgColor)
+                            .padding(.trailing, 18)
+                            .scaleEffect(armed ? 1.03 : (0.94 + 0.06 * revealProgress))
+                            .opacity(Double(min(1.0, revealProgress * 1.45)))
                         }
-                        .foregroundStyle(fgColor)
-                        .padding(.trailing, 22)
-                        .scaleEffect(armed ? 1.03 : (0.94 + 0.06 * revealProgress))
-                        .opacity(Double(min(1.0, revealProgress * 1.4)))
                     }
                 }
             }
             .animation(RemoteMotion.rowAction, value: armed)
     }
 
-    private var swipeGesture: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .local)
-            .onChanged { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
+    private func handlePanChanged(_ rawDx: CGFloat) {
+        var dx = rawDx
+        if dx > 0 && leadingAction == nil { dx *= 0.16 }
+        if dx < 0 && trailingAction == nil { dx *= 0.16 }
 
-                if dragAxis == .undecided {
-                    if abs(dx) > abs(dy) * 1.2 {
-                        dragAxis = .horizontal
-                    } else if abs(dy) > 8 {
-                        dragAxis = .vertical
-                    }
-                }
+        let clamped: CGFloat
+        if abs(dx) <= maxRubberBand {
+            clamped = dx
+        } else {
+            let overflow = abs(dx) - maxRubberBand
+            clamped = (dx > 0 ? 1 : -1) * (maxRubberBand + overflow * 0.22)
+        }
 
-                guard dragAxis == .horizontal else { return }
+        // Disable implicit animation during finger tracking so row follows thumb at 120Hz with 0ms lag
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            offset = clamped
+        }
 
-                // Apply soft rubber-band resistance beyond maxRubberBand
-                let raw = dx
-                let clamped: CGFloat
-                if abs(raw) <= maxRubberBand {
-                    clamped = raw
-                } else {
-                    let overflow = abs(raw) - maxRubberBand
-                    clamped = (raw > 0 ? 1 : -1) * (maxRubberBand + overflow * 0.25)
-                }
-                offset = clamped
+        let nextArmed: Int
+        if clamped >= triggerThreshold && leadingAction != nil {
+            nextArmed = 1
+        } else if clamped <= -triggerThreshold && trailingAction != nil {
+            nextArmed = -1
+        } else {
+            nextArmed = 0
+        }
 
-                let nextArmed = clamped >= triggerThreshold ? 1 : (clamped <= -triggerThreshold ? -1 : 0)
-                if nextArmed != armedDirection {
-                    armedDirection = nextArmed
-                    if nextArmed != 0 {
-                        triggerMediumHaptic()
-                    } else {
-                        triggerLightHaptic()
-                    }
-                }
+        if nextArmed != armedDirection {
+            armedDirection = nextArmed
+            if nextArmed != 0 {
+                triggerMediumHaptic()
+            } else {
+                triggerLightHaptic()
             }
-            .onEnded { _ in
-                defer {
-                    dragAxis = .undecided
-                    armedDirection = 0
-                }
-                guard dragAxis == .horizontal else { return }
+        }
+    }
 
-                if offset >= triggerThreshold {
-                    withAnimation(RemoteMotion.rowAction) {
-                        offset = 0
-                    }
-                    onToggleRead()
-                } else if offset <= -triggerThreshold {
-                    withAnimation(RemoteMotion.rowAction) {
-                        offset = -420
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                        onDelete()
-                    }
-                } else {
-                    withAnimation(RemoteMotion.rowAction) {
-                        offset = 0
-                    }
+    private func handlePanEnded(dx: CGFloat, vx: CGFloat) {
+        defer { armedDirection = 0 }
+
+        // Velocity-assisted flick or displacement threshold
+        let projectedRight = (offset >= triggerThreshold || (offset > 44 && vx > 620)) && leadingAction != nil
+        let projectedLeft = (offset <= -triggerThreshold || (offset < -44 && vx < -620)) && trailingAction != nil
+
+        if projectedRight, let action = leadingAction {
+            if action.removesRow {
+                withAnimation(RemoteMotion.rowAction) {
+                    offset = 400
                 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    offset = 0
+                    action.handler()
+                }
+            } else {
+                withAnimation(RemoteMotion.rowAction) {
+                    offset = 0
+                }
+                action.handler()
             }
+        } else if projectedLeft, let action = trailingAction {
+            if action.removesRow {
+                withAnimation(RemoteMotion.rowAction) {
+                    offset = -400
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    offset = 0
+                    action.handler()
+                }
+            } else {
+                withAnimation(RemoteMotion.rowAction) {
+                    offset = 0
+                }
+                action.handler()
+            }
+        } else {
+            // Cancelled swipe -> pure snap back to 0, ZERO navigation!
+            withAnimation(RemoteMotion.rowAction) {
+                offset = 0
+            }
+        }
     }
 
     private var canvasBackground: Color {
@@ -1098,6 +1417,14 @@ private struct LinearSwipeableInboxRow<Destination: View>: View {
         Color(uiColor: .systemBackground)
         #else
         LoopPalette.canvas
+        #endif
+    }
+
+    private var pressedRowFill: Color {
+        #if os(iOS)
+        Color(uiColor: .secondarySystemBackground)
+        #else
+        LoopPalette.selection
         #endif
     }
 
@@ -1113,6 +1440,155 @@ private struct LinearSwipeableInboxRow<Destination: View>: View {
         #endif
     }
 }
+
+#if os(iOS)
+/// Lightweight UIKit gesture & context-menu bridge that coexists seamlessly with SwiftUI `ScrollView`:
+/// - `UIPanGestureRecognizer` fails on frame 0 for vertical scrolls (`abs(vx) <= abs(vy) * 1.15`),
+///   giving `UIScrollView` native 120Hz scrolling without delay.
+/// - `UITapGestureRecognizer` requires `panGesture` to fail, making accidental tap-on-swipe-cancel impossible.
+/// - `UIContextMenuInteraction` provides native haptic long-press action menus on every row.
+private struct UIKitRowGestureOverlay: UIViewRepresentable {
+    let allowLeading: Bool
+    let allowTrailing: Bool
+    let contextActions: [RowContextAction]
+    let onPressChanged: (Bool) -> Void
+    let onTap: () -> Void
+    let onPanChanged: (CGFloat) -> Void
+    let onPanEnded: (CGFloat, CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> TouchPassthroughGestureView {
+        let view = TouchPassthroughGestureView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.coordinator = context.coordinator
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.delegate = context.coordinator
+        pan.cancelsTouchesInView = true
+        view.addGestureRecognizer(pan)
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.delegate = context.coordinator
+        tap.require(toFail: pan)
+        view.addGestureRecognizer(tap)
+
+        let menuInteraction = UIContextMenuInteraction(delegate: context.coordinator)
+        view.addInteraction(menuInteraction)
+
+        context.coordinator.panGesture = pan
+        context.coordinator.tapGesture = tap
+        return view
+    }
+
+    func updateUIView(_ uiView: TouchPassthroughGestureView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    final class TouchPassthroughGestureView: UIView {
+        weak var coordinator: Coordinator?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesBegan(touches, with: event)
+            coordinator?.parent.onPressChanged(true)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesEnded(touches, with: event)
+            coordinator?.parent.onPressChanged(false)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesCancelled(touches, with: event)
+            coordinator?.parent.onPressChanged(false)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
+        var parent: UIKitRowGestureOverlay
+        weak var panGesture: UIPanGestureRecognizer?
+        weak var tapGesture: UITapGestureRecognizer?
+        private var isPanningHorizontally = false
+
+        init(parent: UIKitRowGestureOverlay) {
+            self.parent = parent
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === panGesture, let pan = panGesture {
+                let v = pan.velocity(in: pan.view)
+                return abs(v.x) > abs(v.y) * 1.15
+            }
+            if gestureRecognizer === tapGesture {
+                return !isPanningHorizontally
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Once our horizontal pan begins, prevent UIScrollView from scrolling vertically simultaneously
+            if gestureRecognizer === panGesture {
+                return false
+            }
+            return false
+        }
+
+        @objc func handlePan(_ pan: UIPanGestureRecognizer) {
+            let dx = pan.translation(in: pan.view).x
+            let vx = pan.velocity(in: pan.view).x
+
+            switch pan.state {
+            case .began:
+                isPanningHorizontally = true
+                parent.onPressChanged(false)
+                parent.onPanChanged(dx)
+            case .changed:
+                parent.onPanChanged(dx)
+            case .ended, .cancelled, .failed:
+                parent.onPanEnded(dx, vx)
+                DispatchQueue.main.async { [weak self] in
+                    self?.isPanningHorizontally = false
+                }
+            default:
+                break
+            }
+        }
+
+        @objc func handleTap(_ tap: UITapGestureRecognizer) {
+            guard tap.state == .ended, !isPanningHorizontally else { return }
+            parent.onPressChanged(false)
+            parent.onTap()
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configurationForMenuAtLocation location: CGPoint
+        ) -> UIContextMenuConfiguration? {
+            guard !isPanningHorizontally, !parent.contextActions.isEmpty else { return nil }
+            parent.onPressChanged(false)
+            let actions = parent.contextActions
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                let uiActions = actions.map { item in
+                    UIAction(
+                        title: item.title,
+                        image: UIImage(systemName: item.systemImage),
+                        attributes: item.destructive ? [.destructive] : []
+                    ) { _ in
+                        item.handler()
+                    }
+                }
+                return UIMenu(title: "", children: uiActions)
+            }
+        }
+    }
+}
+#endif
 
 /// Linear Inbox row — circular node emblem with overlaid status badge + concise status & time subtitle.
 private struct LinearInboxRow: View {
@@ -1172,7 +1648,7 @@ private struct LinearInboxRow: View {
                     .transition(.scale.combined(with: .opacity))
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 10)
         .padding(.vertical, 12)
         .contentShape(Rectangle())
     }

@@ -523,3 +523,597 @@ public struct RemotePaneSnapshot: Codable, Sendable, Equatable {
         try c.encodeIfPresent(node, forKey: .node)
     }
 }
+
+// MARK: - Live Execution Activity Stream (`GET /v1/tasks/{ref}/activity` & `/activity/stream`)
+
+public struct RemoteActivityMessage: Codable, Identifiable, Sendable, Equatable {
+    public let id: String
+    public let ordinal: Int64
+    public let revision: Int64
+    public let timestampMs: Int64?
+    public let kind: String
+    public let text: String
+    public let truncated: Bool
+    public let role: String?
+    public let itemType: String?
+    public let eventKind: String?
+    public let toolName: String?
+    public let toolUseId: String?
+    public let isError: Bool?
+    public let ephemeral: Bool?
+
+    public init(
+        id: String,
+        ordinal: Int64,
+        revision: Int64 = 1,
+        timestampMs: Int64? = nil,
+        kind: String,
+        text: String,
+        truncated: Bool = false,
+        role: String? = nil,
+        itemType: String? = nil,
+        eventKind: String? = nil,
+        toolName: String? = nil,
+        toolUseId: String? = nil,
+        isError: Bool? = nil,
+        ephemeral: Bool? = nil
+    ) {
+        self.id = id
+        self.ordinal = ordinal
+        self.revision = revision
+        self.timestampMs = timestampMs
+        self.kind = kind
+        self.text = text
+        self.truncated = truncated
+        self.role = role
+        self.itemType = itemType
+        self.eventKind = eventKind
+        self.toolName = toolName
+        self.toolUseId = toolUseId
+        self.isError = isError
+        self.ephemeral = ephemeral
+    }
+
+    public var date: Date? {
+        timestampMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+    }
+}
+
+public struct RemoteActivityPage: Codable, Sendable, Equatable {
+    public let schemaVersion: String
+    public let taskRef: String
+    public let executionRef: String
+    public let observedAt: String?
+    public let source: String?
+    public let availability: String
+    public let reason: String?
+    public let items: [RemoteActivityMessage]
+    public let nextCursor: String?
+    public let olderCursor: String?
+    public let hasMore: Bool
+
+    public init(
+        schemaVersion: String = "1",
+        taskRef: String,
+        executionRef: String,
+        observedAt: String? = nil,
+        source: String? = "CODEX_NATIVE_HISTORY",
+        availability: String = "AVAILABLE",
+        reason: String? = nil,
+        items: [RemoteActivityMessage],
+        nextCursor: String? = nil,
+        olderCursor: String? = nil,
+        hasMore: Bool = false
+    ) {
+        self.schemaVersion = schemaVersion
+        self.taskRef = taskRef
+        self.executionRef = executionRef
+        self.observedAt = observedAt
+        self.source = source
+        self.availability = availability
+        self.reason = reason
+        self.items = items
+        self.nextCursor = nextCursor
+        self.olderCursor = olderCursor
+        self.hasMore = hasMore
+    }
+}
+
+// MARK: - Clean Coalesced Mobile Transcript Builder (eliminates raw `Tool result` noise)
+
+public enum RemotePlanStepState: String, Sendable, Equatable {
+    case completed
+    case inProgress
+    case pending
+}
+
+public struct RemotePlanStep: Identifiable, Sendable, Equatable {
+    public let id: Int
+    public let title: String
+    public let state: RemotePlanStepState
+
+    public init(id: Int, title: String, state: RemotePlanStepState) {
+        self.id = id
+        self.title = title
+        self.state = state
+    }
+}
+
+public enum RemoteExecutionActionKind: String, Sendable, Equatable {
+    case thinking
+    case explore
+    case search
+    case command
+    case edit
+    case tool
+    case error
+
+    public var symbolName: String {
+        switch self {
+        case .thinking: return "sparkles"
+        case .explore: return "doc.text"
+        case .search: return "magnifyingglass"
+        case .command: return "terminal"
+        case .edit: return "pencil"
+        case .tool: return "wrench.and.screwdriver"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+public struct RemoteExecutionFeedItem: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let kind: RemoteExecutionActionKind
+    public let label: String
+    public let detail: String?
+
+    public init(id: String, kind: RemoteExecutionActionKind, label: String, detail: String? = nil) {
+        self.id = id
+        self.kind = kind
+        self.label = label
+        self.detail = detail
+    }
+}
+
+public struct RemoteAssistantEntry: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let markdown: String
+    public let isFinal: Bool
+
+    public init(id: String, markdown: String, isFinal: Bool) {
+        self.id = id
+        self.markdown = markdown
+        self.isFinal = isFinal
+    }
+}
+
+public struct RemoteTranscriptSnapshot: Sendable, Equatable {
+    public let userPrompts: [String]
+    public let planSteps: [RemotePlanStep]
+    public let executionFeed: [RemoteExecutionFeedItem]
+    public let assistantEntries: [RemoteAssistantEntry]
+    public let liveHeadline: String?
+
+    public init(
+        userPrompts: [String] = [],
+        planSteps: [RemotePlanStep] = [],
+        executionFeed: [RemoteExecutionFeedItem] = [],
+        assistantEntries: [RemoteAssistantEntry] = [],
+        liveHeadline: String? = nil
+    ) {
+        self.userPrompts = userPrompts
+        self.planSteps = planSteps
+        self.executionFeed = executionFeed
+        self.assistantEntries = assistantEntries
+        self.liveHeadline = liveHeadline
+    }
+
+    public var isEmpty: Bool {
+        userPrompts.isEmpty && planSteps.isEmpty && executionFeed.isEmpty && assistantEntries.isEmpty
+    }
+}
+
+public enum RemoteTranscriptBuilder {
+    private enum RawStep {
+        case noise
+        case user(String)
+        case plan([RemotePlanStep])
+        case action(id: String, kind: RemoteExecutionActionKind, detail: String?)
+        case assistant(id: String, text: String, isFinal: Bool)
+    }
+
+    public static func build(
+        from messages: [RemoteActivityMessage],
+        isTerminal: Bool = false
+    ) -> RemoteTranscriptSnapshot {
+        let ordered = messages.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+        var prompts: [String] = []
+        var latestPlan: [RemotePlanStep] = []
+        var rawActions: [(id: String, kind: RemoteExecutionActionKind, detail: String?)] = []
+        var assistants: [RemoteAssistantEntry] = []
+        var liveHeadline: String? = nil
+
+        for msg in ordered {
+            switch classify(msg) {
+            case .noise:
+                continue
+            case .user(let prompt):
+                let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                if !prompts.contains(where: { normalize($0) == normalize(clean) }) {
+                    prompts.append(clean)
+                }
+                liveHeadline = "Waiting for response…"
+            case .plan(let steps):
+                latestPlan = steps
+                if let active = steps.first(where: { $0.state == .inProgress }) ?? steps.first(where: { $0.state == .pending }) {
+                    liveHeadline = active.title
+                }
+            case .action(let id, let kind, let detail):
+                rawActions.append((id, kind, detail))
+                switch kind {
+                case .thinking: liveHeadline = detail ?? "Thinking…"
+                case .explore: liveHeadline = detail.map { "Reading \($0)" } ?? "Reading files…"
+                case .search: liveHeadline = detail.map { "Searching \($0)" } ?? "Searching codebase…"
+                case .command: liveHeadline = detail.map { "Running \($0)" } ?? "Running command…"
+                case .edit: liveHeadline = detail.map { "Editing \($0)" } ?? "Editing files…"
+                case .tool: liveHeadline = detail.map { "Using \($0)" } ?? "Running tool…"
+                case .error: liveHeadline = detail ?? "Handling error…"
+                }
+            case .assistant(let id, let rawText, let isFinal):
+                let clean = stripResultBanner(rawText)
+                guard !clean.isEmpty else { continue }
+                liveHeadline = isFinal ? nil : "Generating response…"
+                let normNext = normalize(clean)
+                if let last = assistants.last {
+                    let normPrev = normalize(last.markdown)
+                    if normNext == normPrev || normPrev.contains(normNext) {
+                        if isFinal && !last.isFinal {
+                            assistants[assistants.count - 1] = RemoteAssistantEntry(id: last.id, markdown: last.markdown, isFinal: true)
+                        }
+                        continue
+                    } else if normNext.contains(normPrev) {
+                        assistants[assistants.count - 1] = RemoteAssistantEntry(id: id, markdown: clean, isFinal: isFinal || last.isFinal)
+                        continue
+                    }
+                }
+                assistants.append(RemoteAssistantEntry(id: id, markdown: clean, isFinal: isFinal))
+            }
+        }
+
+        if isTerminal, !latestPlan.contains(where: { $0.state == .pending }) {
+            latestPlan = latestPlan.map {
+                $0.state == .inProgress ? RemotePlanStep(id: $0.id, title: $0.title, state: .completed) : $0
+            }
+        }
+
+        let coalesced = coalesceActions(rawActions)
+        return RemoteTranscriptSnapshot(
+            userPrompts: prompts,
+            planSteps: latestPlan,
+            executionFeed: coalesced,
+            assistantEntries: assistants,
+            liveHeadline: isTerminal ? nil : liveHeadline
+        )
+    }
+
+    private static func coalesceActions(
+        _ actions: [(id: String, kind: RemoteExecutionActionKind, detail: String?)]
+    ) -> [RemoteExecutionFeedItem] {
+        var items: [RemoteExecutionFeedItem] = []
+        var runKind: RemoteExecutionActionKind?
+        var runID: String = ""
+        var runCount: Int = 0
+        var runDetails: [String] = []
+
+        func flush() {
+            guard let kind = runKind, runCount > 0 else { return }
+            defer {
+                runKind = nil
+                runID = ""
+                runCount = 0
+                runDetails = []
+            }
+            var seen = Set<String>()
+            let unique = runDetails.filter { !$0.isEmpty && seen.insert($0).inserted }
+            let joined = unique.isEmpty ? nil : unique.prefix(3).map { clip($0, limit: 48) }.joined(separator: " · ")
+
+            let label: String
+            switch kind {
+            case .thinking:
+                label = "Thinking"
+            case .explore:
+                label = runCount == 1 ? "Explored 1 file" : "Explored \(runCount) files"
+            case .search:
+                label = runCount == 1 ? "Searched codebase" : "Ran \(runCount) searches"
+            case .command:
+                label = runCount == 1 ? "Ran command" : "Ran \(runCount) commands"
+            case .edit:
+                label = runCount == 1 ? "Edited 1 file" : "Edited \(runCount) files"
+            case .tool:
+                label = runCount == 1 ? (unique.first.map { "Used \($0)" } ?? "Used 1 tool") : "Used \(runCount) tools"
+            case .error:
+                label = runCount == 1 ? "Tool error" : "\(runCount) tool errors"
+            }
+            let detail = (kind == .tool && runCount == 1) ? nil : (kind == .thinking ? unique.last.map { clip($0, limit: 88) } : joined)
+            items.append(RemoteExecutionFeedItem(id: runID, kind: kind, label: label, detail: detail))
+        }
+
+        for step in actions {
+            if runKind == step.kind {
+                runCount += 1
+                if let d = step.detail, !d.isEmpty { runDetails.append(d) }
+            } else {
+                flush()
+                runKind = step.kind
+                runID = step.id
+                runCount = 1
+                runDetails = step.detail.map { [$0] } ?? []
+            }
+        }
+        flush()
+        return items
+    }
+
+    private static func classify(_ msg: RemoteActivityMessage) -> RawStep {
+        let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .noise }
+
+        let xmlNoise = [
+            "<command-name>", "<command-message>", "<local-command-stdout>",
+            "<system-reminder>", "<task-notification>"
+        ]
+        if xmlNoise.contains(where: { trimmed.contains($0) }) { return .noise }
+
+        let firstPlain = firstNonEmptyLine(trimmed)
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "*", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerFirst = firstPlain.lowercased()
+
+        if let itemType = msg.itemType {
+            switch itemType {
+            case "status":
+                return msg.isError == true ? .action(id: msg.id, kind: .error, detail: firstPlain) : .noise
+            case "error":
+                return .action(id: msg.id, kind: .error, detail: firstPlain)
+            case "reasoning":
+                return .action(id: msg.id, kind: .thinking, detail: cleanThinkingDetail(trimmed))
+            case "tool_result":
+                if msg.isError == true {
+                    return .action(id: msg.id, kind: .error, detail: msg.toolName ?? firstPlain)
+                }
+                return .noise
+            case "tool_call":
+                if let plan = parsePlan(trimmed) { return .plan(plan) }
+                let label = msg.toolName ?? cleanToolName(firstPlain)
+                return .action(id: msg.id, kind: inferToolKind(label + " " + firstPlain), detail: cleanTarget(from: firstPlain, fallback: label))
+            case "message":
+                if msg.role == "user" {
+                    return .user(cleanUserPrompt(trimmed))
+                }
+                return .assistant(id: msg.id, text: trimmed, isFinal: false)
+            case "result":
+                return .assistant(id: msg.id, text: trimmed, isFinal: true)
+            default:
+                break
+            }
+        }
+
+        let lifecyclePrefixes = [
+            "prompt injected", "task started", "execution started", "tmux session started",
+            "provider launched", "provider session resumed", "follow-up in the live pane",
+            "workspace trust accepted", "session ready", "session started", "session stopped",
+            "session resumed", "cancel sent", "cancel requested", "tmux pane exited",
+            "result received", "prompt accepted"
+        ]
+        if lifecyclePrefixes.contains(where: { lowerFirst.hasPrefix($0) }) {
+            return .noise
+        }
+
+        if lowerFirst.hasPrefix("tool result") || lowerFirst.hasPrefix("tool output") {
+            return .noise
+        }
+        if lowerFirst.hasPrefix("tool error") {
+            return .action(id: msg.id, kind: .error, detail: firstPlain)
+        }
+        if lowerFirst.hasPrefix("thinking") {
+            return .action(id: msg.id, kind: .thinking, detail: cleanThinkingDetail(trimmed))
+        }
+
+        let lowerKind = msg.kind.lowercased()
+        if lowerKind != "result", let plan = parsePlan(trimmed) {
+            return .plan(plan)
+        }
+        if lowerKind == "user" || lowerKind == "prompt" {
+            return .user(cleanUserPrompt(trimmed))
+        }
+        if lowerKind != "result",
+           trimmed.hasPrefix("<USER_REQUEST>")
+           || trimmed.hasPrefix("<pasted_content")
+           || trimmed.hasPrefix("[Loop Shared Memory")
+           || trimmed.hasPrefix("[Active Memory Capsule:")
+           || trimmed.hasPrefix("[Live Repo Facts")
+           || trimmed.hasPrefix("[Loop Runtime Capabilities]")
+           || trimmed.hasPrefix("[Upstream Task Context") {
+            return .user(cleanUserPrompt(trimmed))
+        }
+
+        if lowerFirst.hasPrefix("tool ·") || lowerFirst.hasPrefix("tool:") {
+            let name = cleanToolName(firstPlain)
+            return .action(id: msg.id, kind: inferToolKind(firstPlain), detail: name)
+        }
+        if trimmed.hasPrefix(">") && lowerKind != "result" {
+            return .noise
+        }
+
+        let lineCount = trimmed.components(separatedBy: .newlines).count
+        if lineCount <= 6 && lowerKind != "result" {
+            for (prefixes, kind) in [
+                (["ran ", "bash ", "command "], RemoteExecutionActionKind.command),
+                (["searched ", "grep ", "glob "], RemoteExecutionActionKind.search),
+                (["read "], RemoteExecutionActionKind.explore),
+                (["edited ", "wrote ", "edit ", "write "], RemoteExecutionActionKind.edit),
+            ] {
+                if let match = prefixes.first(where: { lowerFirst.hasPrefix($0) }) {
+                    let target = String(firstPlain.dropFirst(match.count)).trimmingCharacters(in: .whitespaces)
+                    return .action(id: msg.id, kind: kind, detail: shortPath(target))
+                }
+            }
+        }
+
+        return .assistant(id: msg.id, text: trimmed, isFinal: lowerKind == "result")
+    }
+
+    private static func parsePlan(_ text: String) -> [RemotePlanStep]? {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        guard let idx = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
+            return nil
+        }
+        let header = lines[idx].replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
+        guard header == "Plan" || header.hasPrefix("Plan ·") || header.hasPrefix("Plan:") else {
+            return nil
+        }
+        var steps: [RemotePlanStep] = []
+        for raw in lines[(idx + 1)...] {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix(">") {
+                line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            guard line.hasPrefix("- [") || line.hasPrefix("* [") else { continue }
+            let rest = String(line.dropFirst(3))
+            guard let close = rest.firstIndex(of: "]") else { continue }
+            let mark = String(rest[..<close]).trimmingCharacters(in: .whitespaces).lowercased()
+            let title = String(rest[rest.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+            guard !title.isEmpty else { continue }
+            let state: RemotePlanStepState
+            switch mark {
+            case "x", "✓", "done": state = .completed
+            case "/", "~", ">", "•", "●": state = .inProgress
+            default: state = .pending
+            }
+            steps.append(RemotePlanStep(id: steps.count, title: title, state: state))
+        }
+        return steps.isEmpty ? nil : steps
+    }
+
+    private static func cleanUserPrompt(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("<pasted_content"), let end = text.firstIndex(of: ">") {
+            text = String(text[text.index(after: end)...])
+            if let close = text.range(of: "</pasted_content", options: .backwards) {
+                text = String(text[..<close.lowerBound])
+            }
+        }
+        if let open = text.range(of: "<USER_REQUEST>") {
+            text = String(text[open.upperBound...])
+        }
+        if let close = text.range(of: "</USER_REQUEST>") {
+            text = String(text[..<close.lowerBound])
+        }
+        for stop in ["<ADDITIONAL_METADATA>", "<USER_SETTINGS_CHANGE>"] {
+            if let r = text.range(of: stop) { text = String(text[..<r.lowerBound]) }
+        }
+        let lines = text.components(separatedBy: "\n")
+        if let userTaskIdx = lines.lastIndex(where: {
+            let s = $0.trimmingCharacters(in: .whitespaces)
+            return s == "[User Task]" || s == "[Your Task]"
+        }) {
+            text = lines[(userTaskIdx + 1)...].joined(separator: "\n")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanThinkingDetail(_ raw: String) -> String? {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        if lines[0].lowercased().hasPrefix("thinking") {
+            let tail = String(lines[0].dropFirst("thinking".count)).trimmingCharacters(in: CharacterSet(charactersIn: " :·-"))
+            if !tail.isEmpty { return clip(tail, limit: 88) }
+            let rest = lines.dropFirst().joined(separator: " ")
+            return rest.isEmpty ? nil : clip(rest, limit: 88)
+        }
+        return clip(lines.joined(separator: " "), limit: 88)
+    }
+
+    private static func stripResultBanner(_ raw: String) -> String {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        guard let idx = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
+            return ""
+        }
+        let first = lines[idx].replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces).lowercased()
+        if first.hasPrefix("result · completed") || first.hasPrefix("result · pass")
+            || first == "result · failed" || first == "result · cancelled" {
+            return lines[(idx + 1)...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanToolName(_ header: String) -> String {
+        var s = header.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
+        for prefix in ["Tool ·", "Tool:", "tool ·", "tool:"] {
+            if let r = s.range(of: prefix) {
+                s = String(s[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        return (s.components(separatedBy: "__").last ?? s).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func cleanTarget(from firstLine: String, fallback: String) -> String {
+        let cleaned = cleanToolName(firstLine)
+        return shortPath(cleaned.isEmpty ? fallback : cleaned)
+    }
+
+    private static func shortPath(_ raw: String) -> String {
+        let head = raw.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces) ?? raw
+        let parts = head.split(separator: "/").map(String.init)
+        if parts.count >= 2, let last = parts.last, last.count <= 32 {
+            return last
+        }
+        return head
+    }
+
+    private static func inferToolKind(_ text: String) -> RemoteExecutionActionKind {
+        let lower = text.lowercased()
+        if lower.contains("grep") || lower.contains("glob") || lower.contains("search") || lower.contains("find_by_name") {
+            return .search
+        }
+        if lower.contains("read") || lower.contains("view_file") || lower.contains("list_dir") {
+            return .explore
+        }
+        if lower.contains("write") || lower.contains("edit") || lower.contains("replace_file") || lower.contains("patch") {
+            return .edit
+        }
+        if lower.contains("bash") || lower.contains("command") || lower.contains("shell") || lower.contains("exec") || lower.contains("ran ") {
+            return .command
+        }
+        return .tool
+    }
+
+    private static func firstNonEmptyLine(_ text: String) -> String {
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty { return line }
+        }
+        return text
+    }
+
+    private static func normalize(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func clip(_ text: String, limit: Int) -> String {
+        let single = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard single.count > limit else { return single }
+        return String(single.prefix(max(1, limit - 1))) + "…"
+    }
+}

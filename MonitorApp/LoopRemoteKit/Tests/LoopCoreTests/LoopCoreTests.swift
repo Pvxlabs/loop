@@ -175,4 +175,116 @@ final class LoopCoreTests: XCTestCase {
         XCTAssertEqual(MonitorPollingPolicy.interval(hasActiveTasks: true, lowPowerMode: true), 15)
         XCTAssertEqual(MonitorPollingPolicy.freshnessLimit(hasActiveTasks: true, lowPowerMode: false), 10)
     }
+
+    func testTranscriptBuilderStripsToolResultNoiseAndCoalescesSteps() {
+        let messages: [RemoteActivityMessage] = [
+            RemoteActivityMessage(
+                id: "1",
+                ordinal: 1,
+                kind: "feedback",
+                text: "[Loop Shared Memory]\n...\n[User Task]\n修复三处标度与单边撤单缺陷",
+                role: "user",
+                itemType: "message"
+            ),
+            RemoteActivityMessage(
+                id: "2",
+                ordinal: 2,
+                kind: "feedback",
+                text: "**Plan** · 1/2 steps\n- [x] 检查撤单状态机\n- [/] 运行回归测试",
+                itemType: "tool_call"
+            ),
+            RemoteActivityMessage(
+                id: "3",
+                ordinal: 3,
+                kind: "feedback",
+                text: "Read kernel/src/quote.rs",
+                itemType: "tool_call",
+                toolName: "view_file"
+            ),
+            RemoteActivityMessage(
+                id: "4",
+                ordinal: 4,
+                kind: "feedback",
+                text: "**Tool result**\n\n> 200 lines of raw file dump",
+                itemType: "tool_result"
+            ),
+            RemoteActivityMessage(
+                id: "5",
+                ordinal: 5,
+                kind: "feedback",
+                text: "Read kernel/src/cancel.rs",
+                itemType: "tool_call",
+                toolName: "view_file"
+            ),
+            RemoteActivityMessage(
+                id: "6",
+                ordinal: 6,
+                kind: "feedback",
+                text: "**Tool result**\n\n> more raw dump"
+            ),
+            RemoteActivityMessage(
+                id: "7",
+                ordinal: 7,
+                kind: "result",
+                text: "**Result · COMPLETED**\n\n已完成三处标度归一化与撤单修复。",
+                itemType: "result"
+            ),
+        ]
+
+        let snap = RemoteTranscriptBuilder.build(from: messages, isTerminal: true)
+        XCTAssertEqual(snap.userPrompts, ["修复三处标度与单边撤单缺陷"])
+        XCTAssertEqual(snap.planSteps.count, 2)
+        XCTAssertEqual(snap.planSteps.map(\.state), [.completed, .completed])
+        XCTAssertEqual(snap.executionFeed.count, 1)
+        XCTAssertEqual(snap.executionFeed[0].label, "Explored 2 files")
+        XCTAssertFalse(snap.executionFeed.contains(where: { $0.label.lowercased().contains("tool result") }))
+        XCTAssertEqual(snap.assistantEntries.count, 1)
+        XCTAssertEqual(snap.assistantEntries[0].markdown, "已完成三处标度归一化与撤单修复。")
+    }
+
+    func testRemoteHubClientArchivesAndActivityRoutes() async throws {
+        let hubURL = makeURL(scheme: "https", host: "hub.local.ts.net", port: 18789)
+        let session = makeMockSession()
+        let client = try RemoteHubClient(baseURL: hubURL, bearerToken: fixtureValue, session: session)
+
+        MockRemoteURLProtocol.handler = { req in
+            let url = req.url!
+            func ok(_ body: String) -> (HTTPURLResponse, Data) {
+                (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(body.utf8)
+                )
+            }
+            switch (req.httpMethod ?? "GET", url.path) {
+            case ("GET", "/v1/archives"):
+                return ok(#"{"schema_version":"1","items":[{"task_ref":"tsk_a","execution_ref":"exe_a","title":"Archived A","archived_at":"2026-12-13T00:00:00Z"}]}"#)
+            case ("POST", "/v1/archives"):
+                return ok(#"{"schema_version":"1","items":[{"task_ref":"tsk_a","execution_ref":"exe_a","title":"Archived A","archived_at":"2026-12-13T00:00:00Z"},{"task_ref":"tsk_b","execution_ref":null,"title":"Archived B","archived_at":"2026-12-13T01:00:00Z"}]}"#)
+            case ("DELETE", "/v1/archives/tsk_b"):
+                return ok(#"{"schema_version":"1","items":[{"task_ref":"tsk_a","execution_ref":"exe_a","title":"Archived A","archived_at":"2026-12-13T00:00:00Z"}]}"#)
+            case ("GET", "/v1/tasks/tsk_live/activity"):
+                return ok(#"{"schema_version":"1","task_ref":"tsk_live","execution_ref":"exe_1","availability":"AVAILABLE","items":[{"id":"m1","ordinal":1,"revision":1,"kind":"feedback","text":"Ran cargo test","truncated":false}],"next_cursor":"cur_1","has_more":false}"#)
+            default:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(#"{"error":"NOT_FOUND"}"#.utf8)
+                )
+            }
+        }
+
+        let listed = try await client.archives()
+        XCTAssertEqual(listed.items.map(\.taskRef), ["tsk_a"])
+
+        let added = try await client.archiveTasks([
+            RemoteArchiveEntry(taskRef: "tsk_b", executionRef: nil, title: "Archived B", archivedAt: "2026-12-13T01:00:00Z")
+        ])
+        XCTAssertEqual(added.items.count, 2)
+
+        let restored = try await client.unarchiveTask("tsk_b")
+        XCTAssertEqual(restored.items.map(\.taskRef), ["tsk_a"])
+
+        let act = try await client.activity("tsk_live", executionRef: "exe_1")
+        XCTAssertEqual(act.items.count, 1)
+        XCTAssertEqual(act.nextCursor, "cur_1")
+    }
 }

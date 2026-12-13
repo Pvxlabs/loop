@@ -72,9 +72,10 @@ struct RemoteGeminiInputBar: View {
         .background(
             RemoteLiquidGlassSurface(
                 shape: RoundedRectangle(cornerRadius: 28, style: .continuous),
-                tintOpacity: 0.30,
-                shadowRadius: 20,
-                shadowY: 8
+                tintOpacity: 0.05,
+                materialOpacity: 0.62,
+                shadowRadius: 18,
+                shadowY: 7
             )
         )
         .animation(RemoteMotion.press, value: canSend)
