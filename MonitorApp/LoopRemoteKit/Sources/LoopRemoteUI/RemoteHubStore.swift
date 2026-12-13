@@ -54,6 +54,7 @@ public final class RemoteHubStore {
     public var cruiseLastRuns: [String: CruiseRunStatus] = [:]
     public var isCruiseRunning: Bool = false
     public var cruiseError: String?
+    private var cruiseMutationInFlight: Bool = false
 
     private var optimisticPromptByRef: [String: String] = [:]
     private var resolvedTempRefMap: [String: String] = [:]
@@ -481,8 +482,8 @@ public final class RemoteHubStore {
 
     // MARK: - Proactive Cruise Control (`/v1/cruise`)
 
-    public func applyCruiseSnapshot(_ snap: CruiseStateSnapshot) {
-        if cruiseConfig != snap.config {
+    public func applyCruiseSnapshot(_ snap: CruiseStateSnapshot, allowConfigOverride: Bool = true) {
+        if allowConfigOverride && cruiseConfig != snap.config {
             cruiseConfig = snap.config
         }
         if cruiseProposals != snap.proposals {
@@ -493,23 +494,25 @@ public final class RemoteHubStore {
         }
     }
 
-    public func toggleAutoCruise(capsuleId: String = "auto") {
-        if isCruiseActive {
+    public func toggleAutoCruise(capsuleId: String = "auto", runImmediately: Bool = false) {
+        var updated = cruiseConfig
+        let turningOn = !isCruiseActive
+        if !turningOn {
             isCruiseRunning = false
-            var updated = cruiseConfig
             updated.autoIdleEnabled = false
-            Task { [weak self] in
-                await self?.updateCruiseConfig(updated)
-            }
         } else {
-            var updated = cruiseConfig
             updated.autoIdleEnabled = true
             if updated.frequency.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "manual" {
                 updated.frequency = "hourly"
             }
-            Task { [weak self] in
-                guard let self else { return }
-                await self.updateCruiseConfig(updated)
+        }
+        // Flip optimistically at 0ms so the Cruise orb responds instantaneously.
+        cruiseConfig = updated
+        cruiseError = nil
+        Task { [weak self] in
+            guard let self else { return }
+            await self.updateCruiseConfig(updated)
+            if turningOn && runImmediately {
                 await self.runCruise(capsuleId: capsuleId)
             }
         }
@@ -521,6 +524,8 @@ public final class RemoteHubStore {
         cruiseError = nil
         if isDemoMode { return }
         guard let client else { return }
+        cruiseMutationInFlight = true
+        defer { cruiseMutationInFlight = false }
         do {
             let snap = try await client.updateCruiseConfig(config)
             applyCruiseSnapshot(snap)
@@ -742,7 +747,7 @@ public final class RemoteHubStore {
                 }
             }
             if let cruiseSnap {
-                self.applyCruiseSnapshot(cruiseSnap)
+                self.applyCruiseSnapshot(cruiseSnap, allowConfigOverride: !self.cruiseMutationInFlight)
             }
             if let fetchedCapsules, !fetchedCapsules.isEmpty {
                 self.capsules = fetchedCapsules

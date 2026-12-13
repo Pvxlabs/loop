@@ -23,6 +23,13 @@ enum RemoteHaptics {
     }
 
     @MainActor
+    static func mediumImpact() {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        #endif
+    }
+
+    @MainActor
     static func success() {
         #if os(iOS)
         UINotificationFeedbackGenerator().notificationOccurred(.success)

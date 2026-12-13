@@ -66,9 +66,9 @@ fn write(store: &Store, surface: Option<&Surface>, args: &Value) -> Value {
         ("store", "list_archives") => list_archives(store).map_err(static_err),
         ("store", "archive_tasks") => archive_tasks(store, arguments).map_err(static_err),
         ("store", "unarchive_task") => unarchive_task(store, arguments).map_err(static_err),
-        ("store", "cruise_config") => update_cruise_config(store, arguments).map_err(static_err),
-        ("store", "cruise_run") => run_cruise(store, arguments).map_err(static_err),
-        ("store", "cruise_decide") => decide_cruise(store, arguments).map_err(static_err),
+        ("store", "cruise_config") => update_cruise_config_federated(store, surface, arguments),
+        ("store", "cruise_run") => run_cruise_federated(store, surface, arguments),
+        ("store", "cruise_decide") => decide_cruise_federated(store, surface, arguments),
         ("store", "dataprep_run") => run_dataprep(store, arguments).map_err(static_err),
         ("store", "dataprep_schedule") => {
             update_dataprep_schedule(store, arguments).map_err(static_err)
@@ -139,12 +139,13 @@ fn resolve_task_node_argument(store: &Store, arguments: &Value) -> Value {
 fn map_surface_error(err: &str) -> ApiErr {
     let code = err.trim();
     let status = match code {
-        "TASK_NOT_FOUND" => 404,
+        "TASK_NOT_FOUND" | "PROPOSAL_NOT_FOUND" => 404,
         "TASK_NOT_WAITING"
         | "TASK_ALREADY_TERMINAL"
         | "TASK_NOT_CANCELLABLE"
         | "TMUX_SESSION_DEAD"
-        | "TASK_NO_TMUX_SESSION" => 409,
+        | "TASK_NO_TMUX_SESSION"
+        | "PROPOSAL_ALREADY_DECIDED" => 409,
         "REMOTE_UNAVAILABLE"
         | "NODE_UNREACHABLE"
         | "NODE_OFFLINE"
@@ -230,6 +231,15 @@ fn delete_capsule(
     list_capsules(store)
 }
 
+fn with_node_all(arguments: &Value) -> Value {
+    let mut patched = arguments.clone();
+    if let Some(obj) = patched.as_object_mut() {
+        obj.insert("node".into(), json!("all"));
+        return patched;
+    }
+    json!({"node": "all"})
+}
+
 fn cruise_state(
     store: &Store,
     arguments: &Value,
@@ -239,6 +249,20 @@ fn cruise_state(
     let snap =
         cruise::get_cruise_state(&dir, capsule_id).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?;
     serde_json::to_value(snap).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
+}
+
+fn cruise_state_federated(
+    store: &Store,
+    surface: Option<&Surface>,
+    arguments: &Value,
+) -> std::result::Result<Value, ApiErr> {
+    if let Some(surf) = surface
+        && surf.has_federation_peers()
+        && let Ok(agg) = invoke_surface(Some(surf), "loop_cruise_list", &with_node_all(arguments))
+    {
+        return Ok(agg);
+    }
+    cruise_state(store, arguments).map_err(static_err)
 }
 
 fn update_cruise_config(
@@ -257,6 +281,64 @@ fn update_cruise_config(
     })?;
     let snap = cruise::get_cruise_state(&dir, None).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?;
     serde_json::to_value(snap).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
+}
+
+fn update_cruise_config_federated(
+    store: &Store,
+    surface: Option<&Surface>,
+    arguments: &Value,
+) -> std::result::Result<Value, ApiErr> {
+    let local_snap = update_cruise_config(store, arguments).map_err(static_err)?;
+    if let Some(surf) = surface
+        && surf.has_federation_peers()
+        && let Ok(agg) = invoke_surface(Some(surf), "loop_cruise_config", &with_node_all(arguments))
+    {
+        return Ok(agg);
+    }
+    Ok(local_snap)
+}
+
+fn run_cruise_federated(
+    store: &Store,
+    surface: Option<&Surface>,
+    arguments: &Value,
+) -> std::result::Result<Value, ApiErr> {
+    let local_snap = run_cruise(store, arguments).map_err(static_err)?;
+    if let Some(surf) = surface
+        && surf.has_federation_peers()
+        && let Ok(agg) = invoke_surface(Some(surf), "loop_cruise_list", &json!({"node": "all"}))
+    {
+        return Ok(agg);
+    }
+    Ok(local_snap)
+}
+
+fn decide_cruise_federated(
+    store: &Store,
+    surface: Option<&Surface>,
+    arguments: &Value,
+) -> std::result::Result<Value, ApiErr> {
+    match decide_cruise(store, arguments) {
+        Ok(local_snap) => {
+            if let Some(surf) = surface
+                && surf.has_federation_peers()
+                && let Ok(agg) =
+                    invoke_surface(Some(surf), "loop_cruise_list", &json!({"node": "all"}))
+            {
+                return Ok(agg);
+            }
+            Ok(local_snap)
+        }
+        Err((404, "NOT_FOUND")) => {
+            if let Some(surf) = surface
+                && surf.has_federation_peers()
+            {
+                return invoke_surface(Some(surf), "loop_cruise_decide", &with_node_all(arguments));
+            }
+            Err((404, Cow::Borrowed("NOT_FOUND")))
+        }
+        Err(err) => Err(static_err(err)),
+    }
 }
 
 fn run_cruise(store: &Store, arguments: &Value) -> std::result::Result<Value, (u16, &'static str)> {
@@ -507,7 +589,7 @@ fn read(
         ("store", "task_activity") => activity(store, arguments, &now).map_err(static_err),
         ("store", "list_archives") => list_archives(store).map_err(static_err),
         ("store", "list_capsules") => list_capsules(store).map_err(static_err),
-        ("store", "cruise_state") => cruise_state(store, arguments).map_err(static_err),
+        ("store", "cruise_state") => cruise_state_federated(store, surface, arguments),
         ("store", "dataprep_state") => dataprep_state(store).map_err(static_err),
         ("surface", "engine_status") => invoke_surface(surface, "loop_engine_status", arguments),
         ("surface", "peek_pane") => {

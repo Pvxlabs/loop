@@ -230,6 +230,10 @@ impl Surface {
         self.store.get_task(task_ref).ok().flatten().is_some()
     }
 
+    pub fn has_federation_peers(&self) -> bool {
+        self.federation.as_ref().is_some_and(|r| r.has_peers())
+    }
+
     pub fn invoke(&self, name: &str, arguments: &Value) -> Result<Value> {
         if !arguments.is_object() {
             return Err("INVALID_ARGUMENTS".into());
@@ -288,6 +292,8 @@ impl Surface {
             "loop_memory_learn" => self.memory_learn(arguments),
             "loop_cruise_list" => self.cruise_list(arguments),
             "loop_cruise_run" => self.cruise_run(arguments),
+            "loop_cruise_config" => self.cruise_config(arguments),
+            "loop_cruise_decide" => self.cruise_decide(arguments),
             _ => Err("TOOL_NOT_FOUND".into()),
         }
     }
@@ -1395,6 +1401,31 @@ impl Surface {
         )?;
         serde_json::to_value(outcome).map_err(|e| format!("CRUISE_ENCODE:{e}"))
     }
+
+    fn cruise_config(&self, arguments: &Value) -> Result<Value> {
+        let cfg: cruise::CruiseConfig =
+            serde_json::from_value(arguments.clone()).map_err(|_| "CRUISE_CONFIG_INVALID")?;
+        let cruise_root = cruise::cruise_dir_for_db(self.store.path());
+        cruise::save_config(&cruise_root, &cfg)?;
+        let snap = cruise::get_cruise_state(&cruise_root, None)?;
+        serde_json::to_value(snap).map_err(|e| format!("CRUISE_ENCODE:{e}"))
+    }
+
+    fn cruise_decide(&self, arguments: &Value) -> Result<Value> {
+        let id = required_str(arguments, "id")?;
+        let decision = required_str(arguments, "decision")?;
+        let reason = optional_str(arguments, "reason")?;
+        let cruise_root = cruise::cruise_dir_for_db(self.store.path());
+        let capsules_root = capsules::capsules_root_for_db(self.store.path());
+        let snap = cruise::decide_proposal(
+            &cruise_root,
+            &capsules_root,
+            id,
+            decision,
+            reason.as_deref(),
+        )?;
+        serde_json::to_value(snap).map_err(|e| format!("CRUISE_ENCODE:{e}"))
+    }
 }
 
 fn default_home_dir() -> String {
@@ -1435,6 +1466,8 @@ fn is_known_tool(name: &str) -> bool {
             | "loop_memory_learn"
             | "loop_cruise_list"
             | "loop_cruise_run"
+            | "loop_cruise_config"
+            | "loop_cruise_decide"
     )
 }
 

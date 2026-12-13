@@ -290,6 +290,8 @@ fn dispatch_with_memory_root(
         "loop_memory_sync" => memory_sync(mem_root, arguments),
         "loop_cruise_list" => cruise_list(mem_root, arguments),
         "loop_cruise_run" => cruise_run(mem_root, arguments),
+        "loop_cruise_config" => cruise_config(mem_root, arguments),
+        "loop_cruise_decide" => cruise_decide(mem_root, arguments),
         _ => Err("TOOL_NOT_FOUND".into()),
     }
 }
@@ -551,6 +553,39 @@ fn cruise_run(mem_root: &Path, arguments: &Value) -> Result<Value> {
         &[],
     )?;
     serde_json::to_value(outcome).map_err(|e| format!("CRUISE_ENCODE:{e}"))
+}
+
+fn cruise_config(mem_root: &Path, arguments: &Value) -> Result<Value> {
+    let cfg: cruise::CruiseConfig =
+        serde_json::from_value(arguments.clone()).map_err(|_| "CRUISE_CONFIG_INVALID")?;
+    let cruise_root = mem_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(cruise::cruise_dir);
+    cruise::save_config(&cruise_root, &cfg)?;
+    let snap = cruise::get_cruise_state(&cruise_root, None)?;
+    serde_json::to_value(snap).map_err(|e| format!("CRUISE_ENCODE:{e}"))
+}
+
+fn cruise_decide(mem_root: &Path, arguments: &Value) -> Result<Value> {
+    let id = required_str(arguments, "id")?;
+    let decision = required_str(arguments, "decision")?;
+    let reason = optional_str(arguments, "reason")?;
+    let cruise_root = mem_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(cruise::cruise_dir);
+    let capsules_root = capsules::capsules_root_for_memory_root(mem_root);
+    let snap = cruise::decide_proposal(
+        &cruise_root,
+        &capsules_root,
+        id,
+        decision,
+        reason.as_deref(),
+    )?;
+    serde_json::to_value(snap).map_err(|e| format!("CRUISE_ENCODE:{e}"))
 }
 
 fn default_home_dir() -> String {

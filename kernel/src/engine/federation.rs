@@ -674,6 +674,9 @@ impl Router {
             TargetMode::All => match name {
                 "loop_engine_status" => self.aggregate_engine_status(surface),
                 "loop_list_tasks" => self.aggregate_list_tasks(surface, &clean_args),
+                "loop_cruise_list" => self.aggregate_cruise_list(surface, &clean_args),
+                "loop_cruise_config" => self.broadcast_cruise_config(surface, &clean_args),
+                "loop_cruise_decide" => self.federated_cruise_decide(surface, &clean_args),
                 _ => Err("NODE_ALL_UNSUPPORTED_FOR_TOOL".into()),
             },
             TargetMode::Node(target_id) => {
@@ -1179,6 +1182,162 @@ impl Router {
             "next_offset": has_more.then_some(offset + limit),
             "nodes": Value::Object(nodes_status),
         }))
+    }
+
+    fn aggregate_cruise_list(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {
+        let local_res = surface.invoke_local("loop_cruise_list", clean_args);
+        let peer_results: Vec<(String, Result<Value>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .peers
+                .iter()
+                .map(|(id, pool)| {
+                    let id = id.clone();
+                    let pool = pool.clone();
+                    let args = clean_args.clone();
+                    scope.spawn(move || (id, pool.call("loop_cruise_list", &args)))
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        let mut snapshots = Vec::new();
+        let mut first_err: Option<String> = None;
+        match local_res {
+            Ok(val) => snapshots.push(val),
+            Err(err) => first_err = Some(err),
+        }
+        for (_, outcome) in peer_results {
+            match outcome {
+                Ok(val) => snapshots.push(val),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if snapshots.is_empty() {
+            return Err(first_err.unwrap_or_else(|| "PROJECTION_UNAVAILABLE".into()));
+        }
+
+        // Prefer any node with auto_idle_enabled=true so active cruise on iMac/Air
+        // surfaces accurately through the P620 Hub; otherwise keep local config.
+        let mut merged_config = snapshots[0]["config"].clone();
+        if merged_config["auto_idle_enabled"].as_bool() != Some(true) {
+            if let Some(active_cfg) = snapshots
+                .iter()
+                .find(|s| s["config"]["auto_idle_enabled"].as_bool() == Some(true))
+                .map(|s| s["config"].clone())
+            {
+                merged_config = active_cfg;
+            }
+        }
+
+        let mut proposals_by_id: BTreeMap<String, Value> = BTreeMap::new();
+        let mut last_runs = serde_json::Map::new();
+        for snap in &snapshots {
+            if let Some(items) = snap["proposals"].as_array() {
+                for item in items {
+                    let Some(id) = item["id"].as_str() else {
+                        continue;
+                    };
+                    let item_ts = item["decided_at"]
+                        .as_str()
+                        .or_else(|| item["created_at"].as_str())
+                        .unwrap_or("");
+                    if let Some(existing) = proposals_by_id.get(id) {
+                        let existing_ts = existing["decided_at"]
+                            .as_str()
+                            .or_else(|| existing["created_at"].as_str())
+                            .unwrap_or("");
+                        if item_ts > existing_ts {
+                            proposals_by_id.insert(id.to_owned(), item.clone());
+                        }
+                    } else {
+                        proposals_by_id.insert(id.to_owned(), item.clone());
+                    }
+                }
+            }
+            if let Some(runs) = snap["last_runs"].as_object() {
+                for (capsule_id, run) in runs {
+                    let run_ts = run["ran_at"].as_str().unwrap_or("");
+                    let replace = last_runs
+                        .get(capsule_id)
+                        .and_then(|e| e["ran_at"].as_str())
+                        .is_none_or(|existing_ts| run_ts > existing_ts);
+                    if replace {
+                        last_runs.insert(capsule_id.clone(), run.clone());
+                    }
+                }
+            }
+        }
+
+        let mut proposals: Vec<Value> = proposals_by_id.into_values().collect();
+        proposals.sort_by(|a, b| {
+            let a_ts = a["created_at"].as_str().unwrap_or("");
+            let b_ts = b["created_at"].as_str().unwrap_or("");
+            b_ts.cmp(a_ts)
+        });
+
+        Ok(json!({
+            "schema_version": "1",
+            "config": merged_config,
+            "proposals": proposals,
+            "last_runs": Value::Object(last_runs),
+        }))
+    }
+
+    fn broadcast_cruise_config(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {
+        let local_snap = surface.invoke_local("loop_cruise_config", clean_args)?;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .peers
+                .iter()
+                .map(|(_, pool)| {
+                    let pool = pool.clone();
+                    let args = clean_args.clone();
+                    scope.spawn(move || {
+                        let _ = pool.call("loop_cruise_config", &args);
+                    })
+                })
+                .collect();
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        let mut merged = self
+            .aggregate_cruise_list(surface, &json!({}))
+            .unwrap_or(local_snap.clone());
+        if let Some(obj) = merged.as_object_mut() {
+            obj.insert("config".into(), local_snap["config"].clone());
+        }
+        Ok(merged)
+    }
+
+    fn federated_cruise_decide(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {
+        let mut last_err: Option<String> = None;
+        match surface.invoke_local("loop_cruise_decide", clean_args) {
+            Ok(_) => {
+                return self.aggregate_cruise_list(surface, &json!({}));
+            }
+            Err(err) if err == "PROPOSAL_NOT_FOUND" => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+        for (_, pool) in &self.peers {
+            match pool.call("loop_cruise_decide", clean_args) {
+                Ok(_) => {
+                    return self.aggregate_cruise_list(surface, &json!({}));
+                }
+                Err(err) if err == "PROPOSAL_NOT_FOUND" => {
+                    last_err = Some(err);
+                }
+                Err(err) if err == "PROPOSAL_ALREADY_DECIDED" => return Err(err),
+                Err(_) => {}
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "PROPOSAL_NOT_FOUND".into()))
     }
 
     fn get_task_affinity(&self, task_ref: &str) -> Option<String> {
