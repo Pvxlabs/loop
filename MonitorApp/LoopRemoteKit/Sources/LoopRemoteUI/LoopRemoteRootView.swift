@@ -5,8 +5,9 @@ import UIKit
 #endif
 
 /// Root navigation shell for `LoopRemote` (iOS), modeled after Linear iOS:
-/// pure edge-to-edge canvas, crisp 1-line task rows, unified 24pt frosted-glass popovers,
-/// floating liquid-glass bottom dock, and detached circular `+` launching the full-screen composer.
+/// pure edge-to-edge canvas, crisp 1-line task rows, Linear-style bidirectional
+/// swipeable Inbox rows (Unread/Read & Delete/Archive), translucent Liquid Glass
+/// chrome with specular rim highlights, and lively spring physics.
 public struct LoopRemoteRootView: View {
     private enum RemoteTab: String, CaseIterable {
         case inbox
@@ -35,7 +36,7 @@ public struct LoopRemoteRootView: View {
 
                 if !store.isPaired {
                     unpairedView
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 } else {
                     VStack(spacing: 0) {
                         topHeaderBar
@@ -43,18 +44,18 @@ public struct LoopRemoteRootView: View {
                             degradedConnectionPill
                                 .padding(.horizontal, 20)
                                 .padding(.bottom, 8)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
+                                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)).combined(with: .move(edge: .top)))
                         }
                         tabContent
                     }
                     .transition(.opacity)
 
-                    // Unified tap-outside backdrop for any open frosted-glass popover
+                    // Unified tap-outside backdrop for any open Liquid Glass popover
                     if showHubMenu || showTopMenu {
-                        Color.black.opacity(0.06)
+                        Color.black.opacity(0.04)
                             .ignoresSafeArea()
                             .onTapGesture {
-                                withAnimation(.snappy(duration: 0.22)) {
+                                withAnimation(RemoteMotion.popover) {
                                     showHubMenu = false
                                     showTopMenu = false
                                 }
@@ -62,7 +63,7 @@ public struct LoopRemoteRootView: View {
                             .transition(.opacity)
                     }
 
-                    // Top-right unified frosted-glass popover (replaces native iOS Menu)
+                    // Top-right unified Liquid Glass popover (replaces native iOS Menu)
                     if showTopMenu {
                         VStack {
                             HStack {
@@ -73,7 +74,7 @@ public struct LoopRemoteRootView: View {
                             }
                             Spacer()
                         }
-                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+                        .transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .topTrailing)))
                     }
 
                     // Bottom dock + Hub switcher popover
@@ -81,13 +82,13 @@ public struct LoopRemoteRootView: View {
                         if showHubMenu {
                             floatingHubMenu
                                 .padding(.horizontal, 18)
-                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomLeading)))
+                                .transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .bottomLeading)))
                         }
                         floatingBottomDock
                     }
                 }
             }
-            .animation(.snappy(duration: 0.24), value: store.isPaired)
+            .animation(RemoteMotion.popover, value: store.isPaired)
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
             .fullScreenCover(isPresented: $showComposer) {
@@ -109,7 +110,7 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Top Header (Linear iOS Style — Unified Glass Popover)
+    // MARK: - Top Header (Linear iOS Style — Liquid Glass Popover)
 
     private var topHeaderBar: some View {
         HStack(alignment: .center) {
@@ -117,12 +118,13 @@ public struct LoopRemoteRootView: View {
                 .font(.system(size: 28, weight: .bold))
                 .tracking(-0.4)
                 .foregroundStyle(.primary)
+                .contentTransition(.numericText())
 
             Spacer()
 
             Button {
                 triggerLightHaptic()
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(RemoteMotion.popover) {
                     showHubMenu = false
                     showTopMenu.toggle()
                 }
@@ -133,7 +135,7 @@ public struct LoopRemoteRootView: View {
                     .frame(width: 40, height: 40)
                     .background(LinearGlassCircle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RemoteBouncyButtonStyle())
         }
         .padding(.horizontal, 20)
         .padding(.top, 10)
@@ -164,7 +166,7 @@ public struct LoopRemoteRootView: View {
                     .padding(.vertical, 4)
                     .background(Capsule().fill(LoopPalette.warning.opacity(0.14)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RemoteBouncyButtonStyle())
 
             Button {
                 triggerLightHaptic()
@@ -176,31 +178,77 @@ public struct LoopRemoteRootView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RemoteBouncyButtonStyle())
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(LoopPalette.warning.opacity(0.08))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(LoopPalette.warning.opacity(0.08))
+                )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(LoopPalette.warning.opacity(0.22), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(LoopPalette.warning.opacity(0.24), lineWidth: 0.75)
         )
     }
 
     private var topActionsPopover: some View {
         RemoteGlassPopoverContainer(maxWidth: 256) {
+            if activeTab == .inbox {
+                RemotePopoverSectionHeader(title: "Inbox")
+
+                RemotePopoverRow(
+                    title: "Show read",
+                    icon: "eye",
+                    checked: store.showReadInInbox
+                ) {
+                    withAnimation(RemoteMotion.rowAction) {
+                        store.showReadInInbox.toggle()
+                    }
+                }
+
+                if store.inboxUnreadCount > 0 {
+                    RemotePopoverRow(
+                        title: "Mark all as read",
+                        icon: "checkmark.circle",
+                        trailingText: "\(store.inboxUnreadCount)"
+                    ) {
+                        withAnimation(RemoteMotion.rowAction) {
+                            store.markAllInboxRead()
+                            showTopMenu = false
+                        }
+                    }
+                }
+
+                if !store.inboxDismissedRefs.isEmpty {
+                    RemotePopoverRow(
+                        title: "Restore hidden",
+                        icon: "arrow.uturn.backward",
+                        trailingText: "\(store.inboxDismissedRefs.count)"
+                    ) {
+                        withAnimation(RemoteMotion.rowAction) {
+                            store.restoreDismissedInbox()
+                            showTopMenu = false
+                        }
+                    }
+                }
+
+                RemotePopoverDivider()
+            }
+
             RemotePopoverSectionHeader(title: connectionSummaryText)
 
             RemotePopoverRow(title: "Refresh", icon: "arrow.clockwise") {
-                withAnimation(.snappy(duration: 0.2)) { showTopMenu = false }
+                withAnimation(RemoteMotion.popover) { showTopMenu = false }
                 Task { await store.refreshNow() }
             }
 
             RemotePopoverRow(title: "Hub Pairing", icon: "link") {
-                withAnimation(.snappy(duration: 0.2)) {
+                withAnimation(RemoteMotion.popover) {
                     showTopMenu = false
                     showPairing = true
                 }
@@ -215,7 +263,7 @@ public struct LoopRemoteRootView: View {
                 active: store.selectedNode == "all",
                 checked: store.selectedNode == "all"
             ) {
-                withAnimation(.snappy(duration: 0.2)) {
+                withAnimation(RemoteMotion.switchTab) {
                     store.selectedNode = "all"
                     showTopMenu = false
                 }
@@ -229,7 +277,7 @@ public struct LoopRemoteRootView: View {
                     checked: store.selectedNode == node.displayName,
                     trailingText: node.activeCount > 0 ? "\(node.activeCount)" : nil
                 ) {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    withAnimation(RemoteMotion.switchTab) {
                         store.selectedNode = node.displayName
                         showTopMenu = false
                     }
@@ -243,7 +291,7 @@ public struct LoopRemoteRootView: View {
                     icon: "rectangle.portrait.and.arrow.right",
                     destructive: true
                 ) {
-                    withAnimation(.snappy(duration: 0.22)) {
+                    withAnimation(RemoteMotion.popover) {
                         showTopMenu = false
                         store.unpair()
                     }
@@ -292,26 +340,45 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Inbox Tab
+    // MARK: - Inbox Tab (Linear iOS Bidirectional Swipeable Rows)
 
     private var inboxView: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                let items = store.attentionTasks + store.liveTasks + store.completedTasks.prefix(10)
+                let items = store.inboxTasks
                 if items.isEmpty {
-                    emptyState("All clear")
+                    emptyState(store.showReadInInbox ? "All clear" : "No unread items")
                 } else {
                     ForEach(items) { task in
-                        NavigationLink {
-                            RemoteTaskDetailView(store: store, initialTask: task)
-                        } label: {
-                            LinearInboxRow(task: task)
-                        }
-                        .buttonStyle(.plain)
+                        LinearSwipeableInboxRow(
+                            task: task,
+                            isUnread: store.isInboxUnread(task),
+                            onToggleRead: {
+                                withAnimation(RemoteMotion.rowAction) {
+                                    store.toggleInboxRead(task)
+                                }
+                            },
+                            onDelete: {
+                                withAnimation(RemoteMotion.rowAction) {
+                                    store.dismissFromInbox(task)
+                                }
+                            },
+                            destination: {
+                                RemoteTaskDetailView(store: store, initialTask: task)
+                                    .onAppear {
+                                        store.markInboxRead(task)
+                                    }
+                            }
+                        )
+                        .transition(.asymmetric(
+                            insertion: .opacity.combined(with: .move(edge: .top)),
+                            removal: .opacity.combined(with: .scale(scale: 0.94))
+                        ))
                     }
                 }
                 Spacer().frame(height: 110)
             }
+            .animation(RemoteMotion.rowAction, value: store.inboxTasks.map(\.taskRef))
         }
         .refreshable {
             await store.refreshNow()
@@ -388,7 +455,7 @@ public struct LoopRemoteRootView: View {
                     filterTab(id: node.displayName, label: node.displayName)
                 }
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, 4)
         }
     }
 
@@ -396,7 +463,7 @@ public struct LoopRemoteRootView: View {
         let selected = store.selectedNode == id
         return Button {
             triggerLightHaptic()
-            withAnimation(.snappy(duration: 0.22)) {
+            withAnimation(RemoteMotion.switchTab) {
                 store.selectedNode = id
             }
         } label: {
@@ -418,15 +485,17 @@ public struct LoopRemoteRootView: View {
             .padding(.vertical, 8)
             .background {
                 if selected {
-                    Capsule()
-                        .fill(linearPillFill)
-                        .shadow(color: .black.opacity(0.04), radius: 4, y: 1)
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75))
-                        .matchedGeometryEffect(id: "activeFilterPill", in: filterNamespace)
+                    RemoteLiquidGlassSurface(
+                        shape: Capsule(),
+                        tintOpacity: 0.34,
+                        shadowRadius: 8,
+                        shadowY: 3
+                    )
+                    .matchedGeometryEffect(id: "activeFilterPill", in: filterNamespace)
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.95))
     }
 
     private func linearSectionHeader(_ title: String, defaultNode: String) -> some View {
@@ -445,7 +514,7 @@ public struct LoopRemoteRootView: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RemoteBouncyButtonStyle())
         }
         .padding(.horizontal, 20)
         .padding(.top, 10)
@@ -468,7 +537,7 @@ public struct LoopRemoteRootView: View {
                 ForEach(store.nodesSnapshot?.nodes ?? []) { node in
                     Button {
                         triggerLightHaptic()
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(RemoteMotion.switchTab) {
                             store.selectedNode = node.displayName
                             activeTab = .tasks
                         }
@@ -514,7 +583,7 @@ public struct LoopRemoteRootView: View {
                         .padding(.vertical, 13)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.98))
 
                     Rectangle()
                         .fill(Color.primary.opacity(0.05))
@@ -539,18 +608,18 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Floating Bottom Glass Dock + Direct `+` Full-Screen Composer Button
+    // MARK: - Floating Bottom Liquid Glass Dock + Direct `+` Full-Screen Composer Button
 
     private var floatingBottomDock: some View {
         HStack(spacing: 12) {
             HStack(spacing: 2) {
-                dockTabButton(tab: .inbox, systemImage: "tray", badge: store.attentionTasks.count)
+                dockTabButton(tab: .inbox, systemImage: "tray", badge: store.inboxUnreadCount)
                 dockTabButton(tab: .nodes, systemImage: "point.3.connected.trianglepath.dotted", badge: 0)
                 dockTabButton(tab: .tasks, systemImage: "viewfinder", badge: 0)
 
                 Button {
                     triggerLightHaptic()
-                    withAnimation(.snappy(duration: 0.24)) {
+                    withAnimation(RemoteMotion.popover) {
                         showTopMenu = false
                         showHubMenu.toggle()
                     }
@@ -562,26 +631,26 @@ public struct LoopRemoteRootView: View {
                         .frame(height: 46)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.90))
             }
             .padding(.horizontal, 6)
             .frame(height: 58)
             .background(
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule().fill(linearPillFill.opacity(0.62)))
-                    .shadow(color: .black.opacity(0.08), radius: 16, y: 6)
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+                RemoteLiquidGlassSurface(
+                    shape: Capsule(),
+                    tintOpacity: 0.24,
+                    shadowRadius: 22,
+                    shadowY: 9
+                )
             )
 
             // Direct `+` button — immediately switches into Gemini iOS-style composer
             Button {
                 triggerLightHaptic()
-                showHubMenu = false
-                showTopMenu = false
+                withAnimation(RemoteMotion.popover) {
+                    showHubMenu = false
+                    showTopMenu = false
+                }
                 composerDefaultNode = activeDefaultNode
                 showComposer = true
             } label: {
@@ -591,7 +660,7 @@ public struct LoopRemoteRootView: View {
                     .frame(width: 58, height: 58)
                     .background(LinearGlassCircle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.90))
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 10)
@@ -601,7 +670,7 @@ public struct LoopRemoteRootView: View {
         let selected = activeTab == tab
         return Button {
             triggerLightHaptic()
-            withAnimation(.snappy(duration: 0.22)) {
+            withAnimation(RemoteMotion.switchTab) {
                 activeTab = tab
                 showHubMenu = false
                 showTopMenu = false
@@ -617,6 +686,10 @@ public struct LoopRemoteRootView: View {
                         if selected {
                             Capsule()
                                 .fill(Color.primary.opacity(0.08))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.6)
+                                )
                                 .matchedGeometryEffect(id: "dockActiveTab", in: tabNamespace)
                         }
                     }
@@ -626,14 +699,15 @@ public struct LoopRemoteRootView: View {
                         .fill(LoopPalette.warning)
                         .frame(width: 7, height: 7)
                         .offset(x: -16, y: 10)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.91))
     }
 
-    // MARK: - Floating Hub Switcher Popover (Unified Glass Card)
+    // MARK: - Floating Hub Switcher Popover (Unified Liquid Glass Card)
 
     private var floatingHubMenu: some View {
         RemoteGlassPopoverContainer(maxWidth: 270) {
@@ -653,19 +727,19 @@ public struct LoopRemoteRootView: View {
             RemotePopoverDivider()
 
             RemotePopoverRow(title: "Inbox", icon: "tray", active: activeTab == .inbox) {
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(RemoteMotion.switchTab) {
                     activeTab = .inbox
                     showHubMenu = false
                 }
             }
             RemotePopoverRow(title: "Tasks", icon: "viewfinder", active: activeTab == .tasks) {
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(RemoteMotion.switchTab) {
                     activeTab = .tasks
                     showHubMenu = false
                 }
             }
             RemotePopoverRow(title: "Nodes", icon: "point.3.connected.trianglepath.dotted", active: activeTab == .nodes) {
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(RemoteMotion.switchTab) {
                     activeTab = .nodes
                     showHubMenu = false
                 }
@@ -674,13 +748,13 @@ public struct LoopRemoteRootView: View {
             RemotePopoverDivider()
 
             RemotePopoverRow(title: "Hub Pairing", icon: "link") {
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(RemoteMotion.popover) {
                     showHubMenu = false
                     showPairing = true
                 }
             }
             RemotePopoverRow(title: "Refresh All Nodes", icon: "arrow.clockwise") {
-                withAnimation(.snappy(duration: 0.22)) { showHubMenu = false }
+                withAnimation(RemoteMotion.popover) { showHubMenu = false }
                 Task { await store.refreshNow() }
             }
             if store.isDemoMode {
@@ -689,7 +763,7 @@ public struct LoopRemoteRootView: View {
                     icon: "rectangle.portrait.and.arrow.right",
                     destructive: true
                 ) {
-                    withAnimation(.snappy(duration: 0.22)) {
+                    withAnimation(RemoteMotion.popover) {
                         showHubMenu = false
                         store.unpair()
                     }
@@ -711,6 +785,7 @@ public struct LoopRemoteRootView: View {
 
             VStack(spacing: 10) {
                 Button {
+                    triggerLightHaptic()
                     showPairing = true
                 } label: {
                     Text("Pair P620 Hub")
@@ -720,11 +795,11 @@ public struct LoopRemoteRootView: View {
                         .padding(.vertical, 12)
                         .background(Capsule().fill(Color(red: 0.08, green: 0.08, blue: 0.09)))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RemoteBouncyButtonStyle())
 
                 Button {
                     triggerLightHaptic()
-                    withAnimation(.snappy(duration: 0.24)) {
+                    withAnimation(RemoteMotion.popover) {
                         store.enterDemoMode()
                     }
                 } label: {
@@ -734,7 +809,7 @@ public struct LoopRemoteRootView: View {
                         .frame(width: 220)
                         .padding(.vertical, 10)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RemoteBouncyButtonStyle())
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -756,14 +831,6 @@ public struct LoopRemoteRootView: View {
         #endif
     }
 
-    private var linearPillFill: Color {
-        #if os(iOS)
-        Color(uiColor: .systemBackground)
-        #else
-        LoopPalette.surface
-        #endif
-    }
-
     private func triggerLightHaptic() {
         #if os(iOS)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -773,22 +840,15 @@ public struct LoopRemoteRootView: View {
 
 // MARK: - Reusable Linear iOS Visual Primitives
 
-/// Floating liquid-glass circular button background matching Linear iOS (`<`, `...`, `+`).
+/// Floating translucent Liquid Glass circular button background (`<`, `...`, `+`).
 struct LinearGlassCircle: View {
     var body: some View {
-        Circle()
-            .fill(.ultraThinMaterial)
-            .overlay(Circle().fill(circleSurface.opacity(0.62)))
-            .shadow(color: .black.opacity(0.08), radius: 12, y: 5)
-            .overlay(Circle().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75))
-    }
-
-    private var circleSurface: Color {
-        #if os(iOS)
-        Color(uiColor: .systemBackground)
-        #else
-        LoopPalette.surface
-        #endif
+        RemoteLiquidGlassSurface(
+            shape: Circle(),
+            tintOpacity: 0.24,
+            shadowRadius: 16,
+            shadowY: 6
+        )
     }
 }
 
@@ -866,9 +926,198 @@ private struct LinearTaskRow: View {
     }
 }
 
+// MARK: - Linear iOS Bidirectional Swipeable Inbox Row
+
+/// Linear iOS-style swipeable Inbox row:
+/// - Swipe right: soft gray pill -> haptic snap to indigo `#4B63E7` (`Unread` / `Read`)
+/// - Swipe left: soft gray pill -> haptic snap to coral red `#E54D4D` (`Delete` / archive)
+/// - Dynamic rounded card cutout (`26pt`) while dragging, directional lock so vertical scrolling stays smooth.
+private struct LinearSwipeableInboxRow<Destination: View>: View {
+    private enum DragAxis {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
+    let task: ObservedTask
+    let isUnread: Bool
+    let onToggleRead: () -> Void
+    let onDelete: () -> Void
+    @ViewBuilder let destination: () -> Destination
+
+    @State private var offset: CGFloat = 0
+    @State private var dragAxis: DragAxis = .undecided
+    @State private var armedDirection: Int = 0 // -1 = delete, 0 = none, 1 = toggle read
+
+    private let triggerThreshold: CGFloat = 84
+    private let maxRubberBand: CGFloat = 132
+
+    private var rightArmed: Bool { offset >= triggerThreshold }
+    private var leftArmed: Bool { offset <= -triggerThreshold }
+
+    private var indigoFill: Color { Color(red: 0.30, green: 0.40, blue: 0.92) }
+    private var coralRedFill: Color { Color(red: 0.90, green: 0.31, blue: 0.31) }
+
+    var body: some View {
+        ZStack {
+            // Pill backdrop revealed behind the sliding row
+            if abs(offset) > 1 {
+                swipeBackdrop
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 2)
+            }
+
+            // Foreground row card with smooth rounded edge cutout during drag
+            NavigationLink {
+                destination()
+            } label: {
+                LinearInboxRow(task: task, isUnread: isUnread)
+                    .background(
+                        RoundedRectangle(cornerRadius: abs(offset) > 2 ? 26 : 0, style: .continuous)
+                            .fill(canvasBackground)
+                    )
+            }
+            .buttonStyle(.plain)
+            .offset(x: offset)
+            .simultaneousGesture(swipeGesture)
+        }
+        .clipped()
+    }
+
+    @ViewBuilder
+    private var swipeBackdrop: some View {
+        let isRight = offset > 0
+        let armed = isRight ? rightArmed : leftArmed
+        let activeColor = isRight ? indigoFill : coralRedFill
+        let fillColor = armed ? activeColor : Color.primary.opacity(0.075)
+        let fgColor: Color = armed ? .white : .secondary
+        let revealProgress = min(1.0, abs(offset) / triggerThreshold)
+
+        RoundedRectangle(cornerRadius: 24, style: .continuous)
+            .fill(fillColor)
+            .overlay {
+                HStack {
+                    if isRight {
+                        HStack(spacing: 8) {
+                            Image(systemName: isUnread ? "tray.and.arrow.down" : "tray.and.arrow.down.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                            Text(isUnread ? "Read" : "Unread")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                        .foregroundStyle(fgColor)
+                        .padding(.leading, 22)
+                        .scaleEffect(armed ? 1.03 : (0.94 + 0.06 * revealProgress))
+                        .opacity(Double(min(1.0, revealProgress * 1.4)))
+
+                        Spacer()
+                    } else {
+                        Spacer()
+
+                        HStack(spacing: 8) {
+                            Text("Delete")
+                                .font(.system(size: 15, weight: .medium))
+                            Image(systemName: "xmark.bin.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .foregroundStyle(fgColor)
+                        .padding(.trailing, 22)
+                        .scaleEffect(armed ? 1.03 : (0.94 + 0.06 * revealProgress))
+                        .opacity(Double(min(1.0, revealProgress * 1.4)))
+                    }
+                }
+            }
+            .animation(RemoteMotion.rowAction, value: armed)
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+            .onChanged { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+
+                if dragAxis == .undecided {
+                    if abs(dx) > abs(dy) * 1.2 {
+                        dragAxis = .horizontal
+                    } else if abs(dy) > 8 {
+                        dragAxis = .vertical
+                    }
+                }
+
+                guard dragAxis == .horizontal else { return }
+
+                // Apply soft rubber-band resistance beyond maxRubberBand
+                let raw = dx
+                let clamped: CGFloat
+                if abs(raw) <= maxRubberBand {
+                    clamped = raw
+                } else {
+                    let overflow = abs(raw) - maxRubberBand
+                    clamped = (raw > 0 ? 1 : -1) * (maxRubberBand + overflow * 0.25)
+                }
+                offset = clamped
+
+                let nextArmed = clamped >= triggerThreshold ? 1 : (clamped <= -triggerThreshold ? -1 : 0)
+                if nextArmed != armedDirection {
+                    armedDirection = nextArmed
+                    if nextArmed != 0 {
+                        triggerMediumHaptic()
+                    } else {
+                        triggerLightHaptic()
+                    }
+                }
+            }
+            .onEnded { _ in
+                defer {
+                    dragAxis = .undecided
+                    armedDirection = 0
+                }
+                guard dragAxis == .horizontal else { return }
+
+                if offset >= triggerThreshold {
+                    withAnimation(RemoteMotion.rowAction) {
+                        offset = 0
+                    }
+                    onToggleRead()
+                } else if offset <= -triggerThreshold {
+                    withAnimation(RemoteMotion.rowAction) {
+                        offset = -420
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                        onDelete()
+                    }
+                } else {
+                    withAnimation(RemoteMotion.rowAction) {
+                        offset = 0
+                    }
+                }
+            }
+    }
+
+    private var canvasBackground: Color {
+        #if os(iOS)
+        Color(uiColor: .systemBackground)
+        #else
+        LoopPalette.canvas
+        #endif
+    }
+
+    private func triggerLightHaptic() {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+    }
+
+    private func triggerMediumHaptic() {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        #endif
+    }
+}
+
 /// Linear Inbox row — circular node emblem with overlaid status badge + concise status & time subtitle.
 private struct LinearInboxRow: View {
     let task: ObservedTask
+    let isUnread: Bool
 
     var body: some View {
         let status = task.remoteStatus
@@ -882,12 +1131,12 @@ private struct LinearInboxRow: View {
         HStack(alignment: .center, spacing: 14) {
             ZStack(alignment: .bottomTrailing) {
                 Circle()
-                    .fill(status.needsAttention ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.primary.opacity(0.08))
+                    .fill(isUnread ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.primary.opacity(0.08))
                     .frame(width: 38, height: 38)
                     .overlay(
                         Text(nodeMonogram(task.normalizedNodeID))
                             .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(status.needsAttention ? Color.white : Color.primary.opacity(0.75))
+                            .foregroundStyle(isUnread ? Color.white : Color.primary.opacity(0.72))
                     )
 
                 Circle()
@@ -899,8 +1148,8 @@ private struct LinearInboxRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(task.remoteDisplayTitle)
-                    .font(.system(size: 15.5, weight: status.needsAttention ? .medium : .regular))
-                    .foregroundStyle(status.needsAttention ? Color.primary : Color.primary.opacity(0.72))
+                    .font(.system(size: 15.5, weight: isUnread ? .medium : .regular))
+                    .foregroundStyle(isUnread ? Color.primary : Color.primary.opacity(0.62))
                     .lineLimit(1)
 
                 HStack(spacing: 4) {
@@ -915,6 +1164,13 @@ private struct LinearInboxRow: View {
             }
 
             Spacer(minLength: 0)
+
+            if isUnread {
+                Circle()
+                    .fill(Color(red: 0.30, green: 0.40, blue: 0.92))
+                    .frame(width: 7, height: 7)
+                    .transition(.scale.combined(with: .opacity))
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)

@@ -133,6 +133,28 @@ public actor RemoteHubClient {
         return try await send("POST", "v1/tasks/\(ref)/cancel", body: body)
     }
 
+    public func archiveTask(
+        taskRef: String,
+        executionRef: String? = nil,
+        title: String
+    ) async throws {
+        struct ArchivePayload: Encodable {
+            let taskRef: String
+            let executionRef: String?
+            let title: String
+        }
+        struct ArchiveAck: Decodable {}
+        let ref = try checkedIdentifier(taskRef)
+        let cleanTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
+        let payload = ArchivePayload(
+            taskRef: ref,
+            executionRef: executionRef,
+            title: cleanTitle.isEmpty ? ref : cleanTitle
+        )
+        let body = try encodeJSON(payload)
+        let _: ArchiveAck = try await send("POST", "v1/archives", body: body)
+    }
+
     // MARK: - Transport Internals
 
     private func checkedIdentifier(_ raw: String) throws -> String {

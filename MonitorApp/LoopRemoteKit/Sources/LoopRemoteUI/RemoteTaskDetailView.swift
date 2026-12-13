@@ -206,10 +206,10 @@ public struct RemoteTaskDetailView: View {
 
             // Tap-outside backdrop for open RUNTIME drawer or `...` glass popover
             if showRuntimeDrawer || showActionPopover {
-                Color.black.opacity(0.06)
+                Color.black.opacity(0.04)
                     .ignoresSafeArea()
                     .onTapGesture {
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(RemoteMotion.popover) {
                             showRuntimeDrawer = false
                             showActionPopover = false
                         }
@@ -230,7 +230,7 @@ public struct RemoteTaskDetailView: View {
                             .frame(width: 36, height: 36)
                             .background(LinearGlassCircle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RemoteBouncyButtonStyle())
 
                     RemoteRuntimeBarView(task: task, isExpanded: $showRuntimeDrawer)
                         .onChange(of: showRuntimeDrawer) { _, expanded in
@@ -239,8 +239,10 @@ public struct RemoteTaskDetailView: View {
 
                     Button {
                         triggerLightHaptic()
-                        showRuntimeDrawer = false
-                        showActionPopover = false
+                        withAnimation(RemoteMotion.popover) {
+                            showRuntimeDrawer = false
+                            showActionPopover = false
+                        }
                         showPaneSheet = true
                         Task { await loadPane() }
                     } label: {
@@ -250,11 +252,11 @@ public struct RemoteTaskDetailView: View {
                             .frame(width: 36, height: 36)
                             .background(LinearGlassCircle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RemoteBouncyButtonStyle())
 
                     Button {
                         triggerLightHaptic()
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(RemoteMotion.popover) {
                             showRuntimeDrawer = false
                             showActionPopover.toggle()
                         }
@@ -265,7 +267,7 @@ public struct RemoteTaskDetailView: View {
                             .frame(width: 36, height: 36)
                             .background(LinearGlassCircle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RemoteBouncyButtonStyle())
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
@@ -273,7 +275,7 @@ public struct RemoteTaskDetailView: View {
                 if showRuntimeDrawer {
                     RemoteRuntimeDrawerView(task: task)
                         .padding(.horizontal, 14)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .transition(.opacity.combined(with: .scale(scale: 0.93, anchor: .top)).combined(with: .move(edge: .top)))
                 }
 
                 if showActionPopover {
@@ -282,7 +284,7 @@ public struct RemoteTaskDetailView: View {
                         detailActionPopover
                             .padding(.trailing, 14)
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+                    .transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .topTrailing)))
                 }
 
                 Spacer()
@@ -298,7 +300,7 @@ public struct RemoteTaskDetailView: View {
                     leadingIcon: "plus",
                     leadingActive: showActionPopover,
                     onLeadingTap: {
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(RemoteMotion.popover) {
                             showRuntimeDrawer = false
                             showActionPopover.toggle()
                         }
@@ -314,10 +316,10 @@ public struct RemoteTaskDetailView: View {
                 )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.move(edge: .bottom).combined(with: .scale(scale: 0.94, anchor: .bottom)).combined(with: .opacity))
             }
         }
-        .animation(.snappy(duration: 0.24), value: shouldShowComposer)
+        .animation(RemoteMotion.popover, value: shouldShowComposer)
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         #endif

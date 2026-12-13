@@ -76,7 +76,7 @@ struct RemoteRuntimeBarView: View {
             #if os(iOS)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             #endif
-            withAnimation(.snappy(duration: 0.24)) {
+            withAnimation(RemoteMotion.popover) {
                 isExpanded.toggle()
             }
         } label: {
@@ -112,17 +112,15 @@ struct RemoteRuntimeBarView: View {
             .padding(.horizontal, 12)
             .frame(height: 36)
             .background(
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule().fill(pillSurface.opacity(0.68)))
-                    .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+                RemoteLiquidGlassSurface(
+                    shape: Capsule(),
+                    tintOpacity: 0.26,
+                    shadowRadius: 15,
+                    shadowY: 6
+                )
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.96))
     }
 
     private var pillSurface: Color {
@@ -230,17 +228,12 @@ struct RemoteRuntimeDrawerView: View {
         }
         .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(surfaceFill.opacity(0.75))
-                )
-                .shadow(color: .black.opacity(0.09), radius: 16, y: 6)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+            RemoteLiquidGlassSurface(
+                shape: RoundedRectangle(cornerRadius: 20, style: .continuous),
+                tintOpacity: 0.34,
+                shadowRadius: 22,
+                shadowY: 9
+            )
         )
     }
 

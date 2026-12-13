@@ -64,25 +64,20 @@ struct RemoteGeminiInputBar: View {
                         .fill(canSend ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.primary.opacity(0.07))
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RemoteBouncyButtonStyle(pressedScale: 0.90))
             .disabled(!canSend)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .fill(surfaceFill.opacity(0.74))
-                )
-                .shadow(color: .black.opacity(0.09), radius: 18, y: 6)
+            RemoteLiquidGlassSurface(
+                shape: RoundedRectangle(cornerRadius: 28, style: .continuous),
+                tintOpacity: 0.30,
+                shadowRadius: 20,
+                shadowY: 8
+            )
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
-        )
-        .animation(.snappy(duration: 0.18), value: canSend)
+        .animation(RemoteMotion.press, value: canSend)
     }
 
     private var surfaceFill: Color {

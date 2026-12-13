@@ -16,6 +16,10 @@ public final class RemoteHubStore {
     }
 
     private static let endpointDefaultsKey = "loop.remote.hubEndpoint.v1"
+    private static let inboxReadDefaultsKey = "loop.remote.inboxReadRefs.v1"
+    private static let inboxUnreadDefaultsKey = "loop.remote.inboxUnreadRefs.v1"
+    private static let inboxDismissedDefaultsKey = "loop.remote.inboxDismissedRefs.v1"
+    private static let inboxShowReadDefaultsKey = "loop.remote.inboxShowRead.v1"
 
     public var hubEndpoint: String
     public var connectionState: ConnectionState = .unpaired
@@ -27,12 +31,31 @@ public final class RemoteHubStore {
     public var lastActionError: String?
     public var isRefreshing: Bool = false
 
+    // Linear-style Inbox read / unread / dismissed state (persisted locally)
+    public var inboxReadRefs: Set<String>
+    public var inboxUnreadRefs: Set<String>
+    public var inboxDismissedRefs: Set<String>
+    public var showReadInInbox: Bool {
+        didSet {
+            UserDefaults.standard.set(showReadInInbox, forKey: Self.inboxShowReadDefaultsKey)
+        }
+    }
+
     private var client: RemoteHubClient?
     private var pollTask: Task<Void, Never>?
 
     public init(defaultEndpoint: String? = nil) {
-        let saved = UserDefaults.standard.string(forKey: Self.endpointDefaultsKey)
+        let defaults = UserDefaults.standard
+        let saved = defaults.string(forKey: Self.endpointDefaultsKey)
         self.hubEndpoint = defaultEndpoint ?? saved ?? ""
+        self.inboxReadRefs = Set(defaults.stringArray(forKey: Self.inboxReadDefaultsKey) ?? [])
+        self.inboxUnreadRefs = Set(defaults.stringArray(forKey: Self.inboxUnreadDefaultsKey) ?? [])
+        self.inboxDismissedRefs = Set(defaults.stringArray(forKey: Self.inboxDismissedDefaultsKey) ?? [])
+        if defaults.object(forKey: Self.inboxShowReadDefaultsKey) != nil {
+            self.showReadInInbox = defaults.bool(forKey: Self.inboxShowReadDefaultsKey)
+        } else {
+            self.showReadInInbox = true
+        }
         if !self.hubEndpoint.isEmpty,
            let url = URL(string: self.hubEndpoint),
            let token = try? RemoteKeychainStore.readToken(),
@@ -76,6 +99,79 @@ public final class RemoteHubStore {
 
     public var completedTasks: [ObservedTask] {
         filteredTasks.filter { !$0.remoteStatus.needsAttention && $0.remoteStatus != .running }
+    }
+
+    // MARK: - Inbox Read / Unread / Dismiss State
+
+    public func isInboxUnread(_ task: ObservedTask) -> Bool {
+        if inboxUnreadRefs.contains(task.taskRef) { return true }
+        if inboxReadRefs.contains(task.taskRef) { return false }
+        return task.remoteStatus.needsAttention || task.remoteStatus == .running
+    }
+
+    public var inboxTasks: [ObservedTask] {
+        let base = attentionTasks + liveTasks + Array(completedTasks.prefix(20))
+        return base.filter { task in
+            guard !inboxDismissedRefs.contains(task.taskRef) else { return false }
+            return showReadInInbox || isInboxUnread(task)
+        }
+    }
+
+    public var inboxUnreadCount: Int {
+        let base = attentionTasks + liveTasks + Array(completedTasks.prefix(20))
+        return base.filter { !inboxDismissedRefs.contains($0.taskRef) && isInboxUnread($0) }.count
+    }
+
+    public func markInboxRead(_ task: ObservedTask) {
+        inboxUnreadRefs.remove(task.taskRef)
+        inboxReadRefs.insert(task.taskRef)
+        persistInboxState()
+    }
+
+    public func toggleInboxRead(_ task: ObservedTask) {
+        if isInboxUnread(task) {
+            inboxUnreadRefs.remove(task.taskRef)
+            inboxReadRefs.insert(task.taskRef)
+        } else {
+            inboxReadRefs.remove(task.taskRef)
+            inboxUnreadRefs.insert(task.taskRef)
+        }
+        persistInboxState()
+    }
+
+    public func markAllInboxRead() {
+        for task in inboxTasks {
+            inboxUnreadRefs.remove(task.taskRef)
+            inboxReadRefs.insert(task.taskRef)
+        }
+        persistInboxState()
+    }
+
+    public func dismissFromInbox(_ task: ObservedTask) {
+        inboxDismissedRefs.insert(task.taskRef)
+        inboxUnreadRefs.remove(task.taskRef)
+        persistInboxState()
+
+        if !isDemoMode, !task.remoteStatus.isLive, let client {
+            let taskRef = task.taskRef
+            let executionRef = task.executionRef
+            let title = task.remoteDisplayTitle
+            Task {
+                try? await client.archiveTask(taskRef: taskRef, executionRef: executionRef, title: title)
+            }
+        }
+    }
+
+    public func restoreDismissedInbox() {
+        inboxDismissedRefs.removeAll()
+        persistInboxState()
+    }
+
+    private func persistInboxState() {
+        let defaults = UserDefaults.standard
+        defaults.set(Array(inboxReadRefs.prefix(400)), forKey: Self.inboxReadDefaultsKey)
+        defaults.set(Array(inboxUnreadRefs.prefix(400)), forKey: Self.inboxUnreadDefaultsKey)
+        defaults.set(Array(inboxDismissedRefs.prefix(400)), forKey: Self.inboxDismissedDefaultsKey)
     }
 
     // MARK: - Pairing & Demo Preview
