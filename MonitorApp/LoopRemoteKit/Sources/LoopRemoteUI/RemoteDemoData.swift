@@ -349,6 +349,53 @@ enum RemoteDemoData {
         )
     }
 
+    static func sampleCruiseSnapshot() -> CruiseStateSnapshot {
+        let iso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-900))
+        return CruiseStateSnapshot(
+            schemaVersion: "1",
+            config: CruiseConfig(
+                autoIdleEnabled: true,
+                frequency: "hourly",
+                idleThresholdMinutes: 30,
+                maxProposalsPerRun: 2
+            ),
+            proposals: [
+                CruiseProposal(
+                    id: "prop_demo_1",
+                    capsuleId: "strategy-dev",
+                    capsuleName: "策略研发",
+                    title: "复测 LeadMM v114 2.5ms 盘口逆向选择 OOS 窗口",
+                    proposalType: "策略验证",
+                    impact: "当前 B2_ToxShield 在 2.5ms 下 net_bp 达 +1.42 bp，建议自动补跑 14 天 OOS 盲测以锁定 Q4 门禁。",
+                    whyNow: "Stage-2 消融刚通过全部 5 项门禁，P620 当前空闲算力充足。",
+                    actionPrompt: "在 P620 上对 LeadMM v114 B2_ToxShield 执行 14 天全币种 OOS 盲测并输出 Q4 门禁报告。",
+                    status: "pending",
+                    createdAt: iso
+                ),
+                CruiseProposal(
+                    id: "prop_demo_2",
+                    capsuleId: "infra-ops",
+                    capsuleName: "数据与运维",
+                    title: "清理 /hot 过期 Parquet 缓存并校验三节点同步水位",
+                    proposalType: "运维巡检",
+                    impact: "预计可回收 42 GB NVMe 空间，确保夜间录波与多核回测零 I/O 抖动。",
+                    whyNow: "/hot 分区过去 48 小时写入量上升，接近警戒水位。",
+                    actionPrompt: "扫描 P620 /hot 分区冷数据并安全归档至 /cold，随后核查三节点引擎心跳与内存水位。",
+                    status: "pending",
+                    createdAt: iso
+                ),
+            ],
+            lastRuns: [
+                "auto": CruiseRunStatus(
+                    ranAt: iso,
+                    status: "ok",
+                    summary: "扫描 3 个记忆体，生成 2 条高优先级提案",
+                    proposalCount: 2
+                ),
+            ]
+        )
+    }
+
     private static func laneObj(
         id: String,
         label: String,

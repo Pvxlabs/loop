@@ -300,6 +300,43 @@ public actor RemoteHubClient {
         _ = try await archiveTasks([entry])
     }
 
+    // MARK: - Memory Capsules & Proactive Cruise (`/v1/capsules`, `/v1/cruise`)
+
+    public func capsules() async throws -> [MemoryCapsule] {
+        let page: CapsuleListPage = try await send("GET", "v1/capsules")
+        return page.items
+    }
+
+    public func cruiseState(capsuleId: String? = nil) async throws -> CruiseStateSnapshot {
+        var query: [URLQueryItem] = []
+        if let capsuleId, !capsuleId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            query.append(URLQueryItem(name: "capsule_id", value: try checkedIdentifier(capsuleId)))
+        }
+        return try await send("GET", "v1/cruise", query: query)
+    }
+
+    public func updateCruiseConfig(_ config: CruiseConfig) async throws -> CruiseStateSnapshot {
+        let body = try encodeJSON(config)
+        return try await send("POST", "v1/cruise/config", body: body)
+    }
+
+    public func runCruise(capsuleId: String = "auto") async throws -> CruiseStateSnapshot {
+        let trimmed = capsuleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = trimmed.isEmpty ? "auto" : try checkedIdentifier(trimmed)
+        let body = try encodeJSON(CruiseRunRequest(capsuleId: target))
+        return try await send("POST", "v1/cruise/run", body: body)
+    }
+
+    public func decideCruiseProposal(
+        id: String,
+        decision: String,
+        reason: String? = nil
+    ) async throws -> CruiseStateSnapshot {
+        let cleanId = try checkedIdentifier(id)
+        let body = try encodeJSON(CruiseDecideRequest(decision: decision, reason: reason))
+        return try await send("POST", "v1/cruise/proposals/\(cleanId)/decide", body: body)
+    }
+
     // MARK: - Transport Internals
 
     private func checkedIdentifier(_ raw: String) throws -> String {

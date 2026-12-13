@@ -30,7 +30,7 @@ public final class RemoteHubStore {
     private static let inboxReadDefaultsKey = "loop.remote.inboxReadRefs.v1"
     private static let inboxUnreadDefaultsKey = "loop.remote.inboxUnreadRefs.v1"
     private static let inboxDismissedDefaultsKey = "loop.remote.inboxDismissedRefs.v1"
-    private static let inboxShowReadDefaultsKey = "loop.remote.inboxShowRead.v1"
+    private static let inboxShowReadDefaultsKey = "loop.remote.inboxShowHandled.v2"
     private static let localArchivesDefaultsKey = "loop.remote.localArchiveRefs.v1"
 
     public var hubEndpoint: String
@@ -46,6 +46,14 @@ public final class RemoteHubStore {
     public var lastSyncedAt: Date?
     public var lastActionError: String?
     public var isRefreshing: Bool = false
+
+    // Proactive Cruise & Memory Capsules
+    public var capsules: [MemoryCapsule] = MemoryCapsule.builtinDefaults
+    public var cruiseConfig: CruiseConfig = .defaultConfig
+    public var cruiseProposals: [CruiseProposal] = []
+    public var cruiseLastRuns: [String: CruiseRunStatus] = [:]
+    public var isCruiseRunning: Bool = false
+    public var cruiseError: String?
 
     private var optimisticPromptByRef: [String: String] = [:]
     private var resolvedTempRefMap: [String: String] = [:]
@@ -74,7 +82,7 @@ public final class RemoteHubStore {
         if defaults.object(forKey: Self.inboxShowReadDefaultsKey) != nil {
             self.showReadInInbox = defaults.bool(forKey: Self.inboxShowReadDefaultsKey)
         } else {
-            self.showReadInInbox = true
+            self.showReadInInbox = false
         }
         if !self.hubEndpoint.isEmpty,
            let url = URL(string: self.hubEndpoint),
@@ -88,6 +96,14 @@ public final class RemoteHubStore {
     public var isDemoMode: Bool { connectionState == .demo }
 
     public var isPaired: Bool { client != nil || isDemoMode }
+
+    public var pendingCruiseProposals: [CruiseProposal] {
+        cruiseProposals.filter { $0.status.lowercased() == "pending" }
+    }
+
+    public var isCruiseActive: Bool {
+        cruiseConfig.autoIdleEnabled || isCruiseRunning
+    }
 
     // MARK: - Archive Predicates & Multi-Turn Thread Collapsing (matches macOS MonitorStore)
 
@@ -357,12 +373,19 @@ public final class RemoteHubStore {
         UserDefaults.standard.set(Array(localArchivedRefs.prefix(500)), forKey: Self.localArchivesDefaultsKey)
     }
 
-    // MARK: - Inbox Read / Unread / Dismiss State
+    // MARK: - Inbox Read / Unread / Dismiss State (Unhandled Tasks, Alerts & Cruise Proposals)
 
     public func isInboxUnread(_ task: ObservedTask) -> Bool {
         if inboxUnreadRefs.contains(task.taskRef) { return true }
         if inboxReadRefs.contains(task.taskRef) { return false }
-        return task.remoteStatus.needsAttention || task.remoteStatus == .running
+        // Any unarchived task requiring attention, or completed/failed and not yet handled across devices,
+        // starts as unread/unhandled in Inbox.
+        switch task.remoteStatus {
+        case .waitingInput, .blocked, .completed, .failed:
+            return true
+        case .running, .cancelled, .unknown:
+            return false
+        }
     }
 
     private var unarchivedThreadsForNode: [ObservedTask] {
@@ -370,33 +393,43 @@ public final class RemoteHubStore {
             .map(\.latestTurn)
             .filter { selectedNode == "all" || $0.normalizedNodeID == selectedNode }
             .sorted { lhs, rhs in
-                let lWait = lhs.remoteStatus == .waitingInput
-                let rWait = rhs.remoteStatus == .waitingInput
+                let lWait = lhs.remoteStatus.needsAttention
+                let rWait = rhs.remoteStatus.needsAttention
                 if lWait != rWait { return lWait }
-                let lLive = lhs.remoteStatus.isLive
-                let rLive = rhs.remoteStatus.isLive
-                if lLive != rLive { return lLive }
+                let lFail = lhs.remoteStatus == .failed
+                let rFail = rhs.remoteStatus == .failed
+                if lFail != rFail { return lFail }
                 return (lhs.remoteUpdatedDate ?? .distantPast) > (rhs.remoteUpdatedDate ?? .distantPast)
             }
     }
 
+    /// Inbox surfaces unhandled tasks & alerts (waiting/blocked, or completed/failed tasks not yet
+    /// archived or handled on any device). Quietly running tasks stay in `Tasks -> Runtime`.
     public var inboxTasks: [ObservedTask] {
         let pool = unarchivedThreadsForNode
-        let attentionAndLive = pool.filter { $0.remoteStatus.needsAttention || $0.remoteStatus == .running }
-        let completed = pool.filter { !$0.remoteStatus.needsAttention && $0.remoteStatus != .running }.prefix(20)
-        let base = attentionAndLive + Array(completed)
+        let attention = pool.filter { $0.remoteStatus.needsAttention }
+        let terminalUnhandled = pool
+            .filter { !$0.remoteStatus.needsAttention && !$0.remoteStatus.isLive }
+            .prefix(30)
+        let base = attention + Array(terminalUnhandled)
         return base.filter { task in
             guard !inboxDismissedRefs.contains(task.taskRef) else { return false }
             return showReadInInbox || isInboxUnread(task)
         }
     }
 
-    public var inboxUnreadCount: Int {
+    public var inboxUnreadTaskCount: Int {
         let pool = unarchivedThreadsForNode
-        let attentionAndLive = pool.filter { $0.remoteStatus.needsAttention || $0.remoteStatus == .running }
-        let completed = pool.filter { !$0.remoteStatus.needsAttention && $0.remoteStatus != .running }.prefix(20)
-        let base = attentionAndLive + Array(completed)
+        let attention = pool.filter { $0.remoteStatus.needsAttention }
+        let terminalUnhandled = pool
+            .filter { !$0.remoteStatus.needsAttention && !$0.remoteStatus.isLive }
+            .prefix(30)
+        let base = attention + Array(terminalUnhandled)
         return base.filter { !inboxDismissedRefs.contains($0.taskRef) && isInboxUnread($0) }.count
+    }
+
+    public var inboxUnreadCount: Int {
+        inboxUnreadTaskCount + pendingCruiseProposals.count
     }
 
     public func markInboxRead(_ task: ObservedTask) {
@@ -446,6 +479,130 @@ public final class RemoteHubStore {
         defaults.set(Array(inboxDismissedRefs.prefix(400)), forKey: Self.inboxDismissedDefaultsKey)
     }
 
+    // MARK: - Proactive Cruise Control (`/v1/cruise`)
+
+    public func applyCruiseSnapshot(_ snap: CruiseStateSnapshot) {
+        if cruiseConfig != snap.config {
+            cruiseConfig = snap.config
+        }
+        if cruiseProposals != snap.proposals {
+            cruiseProposals = snap.proposals
+        }
+        if cruiseLastRuns != snap.lastRuns {
+            cruiseLastRuns = snap.lastRuns
+        }
+    }
+
+    public func toggleAutoCruise(capsuleId: String = "auto") {
+        if isCruiseActive {
+            isCruiseRunning = false
+            var updated = cruiseConfig
+            updated.autoIdleEnabled = false
+            Task { [weak self] in
+                await self?.updateCruiseConfig(updated)
+            }
+        } else {
+            var updated = cruiseConfig
+            updated.autoIdleEnabled = true
+            if updated.frequency.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "manual" {
+                updated.frequency = "hourly"
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                await self.updateCruiseConfig(updated)
+                await self.runCruise(capsuleId: capsuleId)
+            }
+        }
+    }
+
+    public func updateCruiseConfig(_ config: CruiseConfig) async {
+        let previous = cruiseConfig
+        cruiseConfig = config
+        cruiseError = nil
+        if isDemoMode { return }
+        guard let client else { return }
+        do {
+            let snap = try await client.updateCruiseConfig(config)
+            applyCruiseSnapshot(snap)
+        } catch {
+            cruiseConfig = previous
+            cruiseError = "巡航配置更新失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func runCruise(capsuleId: String = "auto") async {
+        guard !isCruiseRunning else { return }
+        isCruiseRunning = true
+        cruiseError = nil
+        defer { isCruiseRunning = false }
+
+        if isDemoMode {
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            let snap = RemoteDemoData.sampleCruiseSnapshot()
+            applyCruiseSnapshot(snap)
+            return
+        }
+        guard let client else { return }
+        do {
+            let snap = try await client.runCruise(capsuleId: capsuleId)
+            applyCruiseSnapshot(snap)
+        } catch {
+            cruiseError = "巡航执行失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func decideCruiseProposal(id: String, decision: String, reason: String? = nil) async {
+        cruiseError = nil
+        // Optimistically remove from pending list immediately
+        if let idx = cruiseProposals.firstIndex(where: { $0.id == id }) {
+            let old = cruiseProposals[idx]
+            let iso = ISO8601DateFormatter().string(from: Date())
+            cruiseProposals[idx] = CruiseProposal(
+                id: old.id,
+                capsuleId: old.capsuleId,
+                capsuleName: old.capsuleName,
+                title: old.title,
+                proposalType: old.proposalType,
+                impact: old.impact,
+                whyNow: old.whyNow,
+                actionPrompt: old.actionPrompt,
+                demoHint: old.demoHint,
+                sourceUrl: old.sourceUrl,
+                sourceLabel: old.sourceLabel,
+                status: decision == "adopt" ? "adopted" : "dismissed",
+                createdAt: old.createdAt,
+                decidedAt: iso,
+                dismissReason: reason
+            )
+        }
+        if isDemoMode { return }
+        guard let client else { return }
+        do {
+            let snap = try await client.decideCruiseProposal(id: id, decision: decision, reason: reason)
+            applyCruiseSnapshot(snap)
+        } catch {
+            cruiseError = "提案操作失败：\(error.localizedDescription)"
+            await refreshNow()
+        }
+    }
+
+    public func adoptCruiseProposal(_ proposal: CruiseProposal) {
+        let trimmedPrompt = proposal.actionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = trimmedPrompt.isEmpty ? proposal.title : trimmedPrompt
+        let capsuleId = proposal.capsuleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let req = RemoteSubmitTaskRequest(
+            title: proposal.title,
+            prompt: prompt,
+            node: selectedNode == "all" ? nil : selectedNode,
+            capsuleId: capsuleId.isEmpty ? nil : capsuleId,
+            readOnly: nil
+        )
+        _ = dispatchTaskOptimistically(req)
+        Task { [weak self] in
+            await self?.decideCruiseProposal(id: proposal.id, decision: "adopt")
+        }
+    }
+
     // MARK: - Pairing & Demo Preview
 
     public func pair(endpoint: String, token: String) async throws {
@@ -487,6 +644,8 @@ public final class RemoteHubStore {
         activeTasks = sample.active
         recentTasks = sample.recent
         remoteArchives = []
+        capsules = MemoryCapsule.builtinDefaults
+        applyCruiseSnapshot(RemoteDemoData.sampleCruiseSnapshot())
         nodesSnapshot = RemoteDemoData.nodesSnapshot(activeCount: sample.active.count)
         connectionState = .demo
         lastSyncedAt = Date()
@@ -505,6 +664,10 @@ public final class RemoteHubStore {
         activeTasks = []
         recentTasks = []
         remoteArchives = []
+        cruiseConfig = .defaultConfig
+        cruiseProposals = []
+        cruiseLastRuns = [:]
+        cruiseError = nil
         connectionState = .unpaired
         lastActionError = nil
     }
@@ -551,8 +714,17 @@ public final class RemoteHubStore {
             async let activeReq = client.tasks(active: true, offset: 0)
             async let recentReq = client.tasks(active: false, offset: 0)
             async let archivesReq: ArchiveListPage? = try? await client.archives()
+            async let cruiseReq: CruiseStateSnapshot? = try? await client.cruiseState()
+            async let capsulesReq: [MemoryCapsule]? = try? await client.capsules()
 
-            let (nodes, active, recent, archivesPage) = try await (nodesReq, activeReq, recentReq, archivesReq)
+            let (nodes, active, recent, archivesPage, cruiseSnap, fetchedCapsules) = try await (
+                nodesReq,
+                activeReq,
+                recentReq,
+                archivesReq,
+                cruiseReq,
+                capsulesReq
+            )
             self.nodesSnapshot = nodes
             self.activeTasks = active.items
             self.recentTasks = recent.items
@@ -568,6 +740,12 @@ public final class RemoteHubStore {
                     self.localArchivedRefs = nextLocal
                     self.persistLocalArchives()
                 }
+            }
+            if let cruiseSnap {
+                self.applyCruiseSnapshot(cruiseSnap)
+            }
+            if let fetchedCapsules, !fetchedCapsules.isEmpty {
+                self.capsules = fetchedCapsules
             }
             self.connectionState = .connected
             self.lastSyncedAt = Date()

@@ -2118,6 +2118,9 @@
   "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteComposerSheet.swift": {
    "role": "ui"
   },
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteCruiseSheet.swift": {
+   "role": "ui"
+  },
   "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteDemoData.swift": {
    "role": "ui"
   },

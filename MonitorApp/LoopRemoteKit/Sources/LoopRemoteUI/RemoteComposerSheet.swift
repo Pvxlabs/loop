@@ -145,7 +145,8 @@ extension RemoteNativeGlassInputBar where LeadingMenuContent == EmptyView {
 
 /// Native iOS 26 / 27 task composer sheet:
 /// - Presented via standard `.sheet` for receding parent parallax & drag-to-dismiss
-/// - Native `NavigationStack` toolbar (`Button(role: .close)` + Read-Only toggle)
+/// - Native `NavigationStack` toolbar with only `Button(role: .close)`
+/// - Centered hero matching macOS `Loop` / `Round and round.`
 /// - Unified Gemini-style Liquid Glass single-capsule bottom input bar.
 public struct RemoteComposerSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -155,7 +156,6 @@ public struct RemoteComposerSheet: View {
 
     @State private var title: String = ""
     @State private var prompt: String = ""
-    @State private var readOnly: Bool = false
     @State private var showTitleField: Bool = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -195,24 +195,18 @@ public struct RemoteComposerSheet: View {
                 .ignoresSafeArea()
 
                 ScrollView {
-                    VStack(spacing: 16) {
-                        Spacer(minLength: 56)
+                    VStack(spacing: 14) {
+                        Spacer(minLength: 96)
 
-                        LoopRemoteMark(size: 48, flat: false)
+                        VStack(spacing: 6) {
+                            Text("Loop")
+                                .font(.system(size: 26, weight: .semibold))
+                                .tracking(-0.3)
+                                .foregroundStyle(.primary)
 
-                        Text("接下来推进什么任务？")
-                            .font(.system(size: 24, weight: .semibold))
-                            .tracking(-0.3)
-                            .foregroundStyle(.primary)
-
-                        if readOnly {
-                            Label("Read-Only Audit Mode", systemImage: "lock.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(LoopPalette.warning)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(LoopPalette.warning.opacity(0.12)))
-                                .transition(.scale.combined(with: .opacity))
+                            Text("Round and round.")
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundStyle(.secondary)
                         }
 
                         if let errorMessage {
@@ -221,6 +215,7 @@ public struct RemoteComposerSheet: View {
                                 .foregroundStyle(LoopPalette.error)
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 24)
+                                .padding(.top, 8)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -228,7 +223,6 @@ public struct RemoteComposerSheet: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
-            .navigationTitle("Loop")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -237,21 +231,6 @@ public struct RemoteComposerSheet: View {
                     Button(role: .close) {
                         dismiss()
                     }
-                }
-
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        RemoteHaptics.lightImpact()
-                        withAnimation(RemoteMotion.snappy) {
-                            readOnly.toggle()
-                        }
-                    } label: {
-                        Label(
-                            readOnly ? "Read-Only On" : "Read-Only Off",
-                            systemImage: readOnly ? "lock.fill" : "lock.open"
-                        )
-                    }
-                    .tint(readOnly ? LoopPalette.warning : nil)
                 }
             }
             .safeAreaBar(edge: .bottom) {
@@ -305,7 +284,7 @@ public struct RemoteComposerSheet: View {
             title: cleanTitle.isEmpty ? nil : cleanTitle,
             prompt: cleanPrompt,
             node: targetNode,
-            readOnly: readOnly ? true : nil
+            readOnly: nil
         )
         _ = store.dispatchTaskOptimistically(req)
         RemoteHaptics.success()
