@@ -1348,6 +1348,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap()
     }
@@ -1850,6 +1851,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap()
     }
@@ -1917,6 +1919,9 @@ mod tests {
 
     #[test]
     fn immediate_adoption_bypasses_the_minimum_age() {
+        if !proc_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let store = store(&dir);
         let task = queued_task(&store, &dir);

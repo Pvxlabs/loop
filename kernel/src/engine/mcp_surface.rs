@@ -387,6 +387,7 @@ impl Surface {
         } else {
             prompt.to_owned()
         };
+        let callback_chat = optional_str(arguments, "callback_chat")?;
         let task = self.store.submit(SubmitRequest {
             provider,
             workspace: resolution.workspace.clone(),
@@ -399,6 +400,7 @@ impl Surface {
             tmux_tag,
             continue_session,
             capsule_id,
+            callback_chat,
         })?;
         workspace_memory::record_task_usage(&self.store, &task.workspace, &task.prompt);
         let (clean_model, clean_effort) = model::split_model_effort(task.model.as_deref());
@@ -538,6 +540,7 @@ impl Surface {
             "execution_mode": task.execution_mode,
             "capsule_id": task.capsule_id,
             "capsule_name": task.capsule_name,
+            "callback_chat": task.callback_chat,
             "read_only": task_read_only,
             "continue_session": task.continue_session,
             "session_reused": session_reused,
@@ -737,6 +740,7 @@ impl Surface {
             "execution_mode": task.execution_mode,
             "capsule_id": task.capsule_id,
             "capsule_name": task.capsule_name,
+            "callback_chat": task.callback_chat,
             "read_only": tmux_runner::is_read_only_task(Some(&self.store), &task),
             "continue_session": task.continue_session,
             "tmux_session": task.tmux_session,
@@ -1784,6 +1788,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&task.task_ref, "exec_ask_test_1").unwrap());
@@ -1897,6 +1902,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         let surface = Surface::new(store.clone());
@@ -2225,5 +2231,49 @@ esac
             .invoke("loop_get_task", &json!({ "task_ref": ro_ref }))
             .unwrap();
         assert_eq!(fetched["read_only"], true);
+    }
+
+    #[test]
+    fn loop_submit_task_persists_and_inherits_callback_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("engine.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let surface = Surface::new(Arc::clone(&store));
+
+        let parent = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "claude",
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "parent task",
+                    "execution_mode": "stdio",
+                    "capsule_id": "none",
+                    "callback_chat": "Loop-Dev 双向回调联调"
+                }),
+            )
+            .unwrap();
+        assert_eq!(parent["callback_chat"], "Loop-Dev 双向回调联调");
+        let parent_ref = parent["task_ref"].as_str().unwrap();
+
+        let fetched = surface
+            .invoke("loop_get_task", &json!({ "task_ref": parent_ref }))
+            .unwrap();
+        assert_eq!(fetched["callback_chat"], "Loop-Dev 双向回调联调");
+
+        let child = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "claude",
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "child follow-up",
+                    "parent_task_id": parent_ref,
+                    "execution_mode": "stdio",
+                    "capsule_id": "none"
+                }),
+            )
+            .unwrap();
+        assert_eq!(child["callback_chat"], "Loop-Dev 双向回调联调");
     }
 }

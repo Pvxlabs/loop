@@ -473,6 +473,7 @@ pub fn start_campaign(store: &Store, req: CampaignCreate) -> Result<(CampaignRow
         tmux_tag: None,
         continue_session: false,
         capsule_id: None,
+        callback_chat: None,
     })?;
     store.record_campaign_round(&CampaignRoundCreate {
         campaign_ref: campaign.campaign_ref.clone(),
@@ -934,6 +935,7 @@ fn enqueue_next_research_round(
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+        callback_chat: None,
             })?;
             if first_task_ref.is_none() {
                 first_task_ref = Some(task.task_ref.clone());
@@ -1010,6 +1012,7 @@ fn enqueue_next_research_round(
         tmux_tag: None,
         continue_session: false,
         capsule_id: None,
+        callback_chat: None,
     })?;
     store.record_campaign_round(&CampaignRoundCreate {
         campaign_ref: campaign.campaign_ref.clone(),
@@ -1087,6 +1090,7 @@ fn spawn_critic_audit(
         tmux_tag: None,
         continue_session: false,
         capsule_id: None,
+        callback_chat: None,
     })?;
 
     store.record_campaign_round(&CampaignRoundCreate {
@@ -1302,6 +1306,7 @@ pub fn reject_campaign(
         tmux_tag: None,
         continue_session: false,
         capsule_id: None,
+        callback_chat: None,
     })?;
     store.record_campaign_round(&CampaignRoundCreate {
         campaign_ref: campaign.campaign_ref.clone(),

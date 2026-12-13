@@ -523,6 +523,7 @@ struct WorkspacePaneView: View {
 
     @State private var infoOpen = false
     @State private var handoffFlash = false
+    @State private var selectedExperimentRefByThread: [String: String] = [:]
 
     init(store: MonitorStore,
          workspace: WorkspaceStore,
@@ -630,6 +631,19 @@ struct WorkspacePaneView: View {
         }
     }
 
+    private func autoCallbackToggleButton(threadID: String) -> some View {
+        let enabled = turnMetaStore.isAutoCallbackEnabled(for: threadID)
+        return PaneFloatingIconButton(
+            systemName: enabled ? "arrow.uturn.backward.circle.fill" : "arrow.uturn.backward.circle",
+            iconSize: 12,
+            active: enabled,
+            help: enabled ? "已开启：完成后自动回调 Gemini" : "完成后自动回调 Gemini"
+        ) {
+            focusWithoutAnimation()
+            turnMetaStore.toggleAutoCallback(for: threadID)
+        }
+    }
+
     private func topControlCluster(latest: ObservedTask) -> some View {
         let turns = store.conversationTurns(for: latest)
         let root = turns.first ?? latest
@@ -637,13 +651,14 @@ struct WorkspacePaneView: View {
 
         return GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                if let originTitle = turnMetaStore.geminiOrigin(for: threadID) {
+                if let originTitle = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns) {
                     geminiButton(latest: latest, root: root, threadID: threadID,
-                                 turnCount: turns.count, originTitle: originTitle,
+                                 turns: turns, originTitle: originTitle,
                                  embedded: false)
                 }
 
                 frostedControlPill {
+                    autoCallbackToggleButton(threadID: threadID)
                     summaryControlButton(latest: latest)
                     splitControlButtons
                 }
@@ -658,11 +673,12 @@ struct WorkspacePaneView: View {
         let root = turns.first ?? latest
         let threadID = store.threadIdentity(for: latest)
 
-        if let originTitle = turnMetaStore.geminiOrigin(for: threadID) {
+        if let originTitle = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns) {
             geminiButton(latest: latest, root: root, threadID: threadID,
-                         turnCount: turns.count, originTitle: originTitle,
+                         turns: turns, originTitle: originTitle,
                          embedded: true)
         }
+        autoCallbackToggleButton(threadID: threadID)
         summaryControlButton(latest: latest)
         splitControlButtons
     }
@@ -690,14 +706,15 @@ struct WorkspacePaneView: View {
     private func geminiButton(latest: ObservedTask,
                               root: ObservedTask,
                               threadID: String,
-                              turnCount: Int,
+                              turns: [ObservedTask],
                               originTitle: String,
                               embedded: Bool) -> some View {
         Button {
             GeminiDesktopBridge.handoff(rootTitle: root.titleText,
                                         latestTurn: latest,
                                         threadIdentity: threadID,
-                                        turnCount: turnCount)
+                                        turnCount: turns.count,
+                                        turns: turns)
             handoffFlash = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
                 handoffFlash = false
@@ -706,7 +723,7 @@ struct WorkspacePaneView: View {
             let baseLabel = HStack(spacing: 4) {
                 Image(systemName: handoffFlash ? "checkmark" : "sparkles")
                     .font(.system(size: 10, weight: .regular))
-                Text(handoffFlash ? "已复制" : "回 Gemini")
+                Text(handoffFlash ? "已发回" : "回 Gemini")
                     .font(DS.Font.micro)
             }
             .foregroundStyle(handoffFlash ? DS.Palette.success : (geminiHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary))
@@ -795,6 +812,28 @@ struct WorkspacePaneView: View {
         let visiblePanelJobs = threadJobs.filter(\.shouldDisplayInPanel)
         let hasRuntimeBar = !visiblePanelJobs.isEmpty
         let hasStandaloneBlocker = latest.blocker != nil && !hasRuntimeBar
+        let selectedExperimentRefBinding = Binding<String?>(
+            get: { selectedExperimentRefByThread[threadID] },
+            set: { newValue in
+                if let newValue {
+                    selectedExperimentRefByThread[threadID] = newValue
+                } else {
+                    selectedExperimentRefByThread.removeValue(forKey: threadID)
+                }
+            }
+        )
+        let cancelJobAction: @MainActor (ManagedJob) async -> String? = { job in
+            let target = dispatch.targetForTask(latest)
+            let message = await ManagedJobCancellation.cancel(job, on: target)
+            await store.refresh()
+            return message
+        }
+        let annotateVerdictAction: @MainActor (ManagedJob, String) async -> String? = { job, verdict in
+            let target = dispatch.targetForTask(latest)
+            let message = await ManagedJobVerdictAnnotation.annotate(job, verdict: verdict, on: target)
+            await store.refresh()
+            return message
+        }
 
         return ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
@@ -855,7 +894,11 @@ struct WorkspacePaneView: View {
                                     workspace.openCreatedTask(ref, side: side, store: store)
                                 }
                             }
-                        }
+                        },
+                        jobs: threadJobs,
+                        selectedExperimentRef: selectedExperimentRefBinding,
+                        onCancelJob: cancelJobAction,
+                        onAnnotateVerdict: annotateVerdictAction
                     )
                     .equatable()
                     .id(store.activitySource + "::" + threadID)
@@ -873,23 +916,20 @@ struct WorkspacePaneView: View {
             }
 
             if hasRuntimeBar {
+                let turnPrompts = turns.compactMap { turnMetaStore.prompt(for: $0.taskRef) }
+                let runtimeTaskTitle = ManagedJobsPanelView<EmptyView>.compactRuntimeTitle(
+                    prompts: turnPrompts,
+                    fallbackTitle: turns.first?.title ?? latest.title
+                )
                 GlassEffectContainer(spacing: 8) {
                     ManagedJobsPanelView(
                         jobs: threadJobs,
                         turns: turns,
+                        taskTitle: runtimeTaskTitle,
                         maxExpandedHeight: ManagedJobsPanelView<EmptyView>.clampedExpandedHeight(forPaneHeight: paneHeight),
-                        onCancel: { job in
-                            let target = dispatch.targetForTask(latest)
-                            let message = await ManagedJobCancellation.cancel(job, on: target)
-                            await store.refresh()
-                            return message
-                        },
-                        onAnnotateVerdict: { job, verdict in
-                            let target = dispatch.targetForTask(latest)
-                            let message = await ManagedJobVerdictAnnotation.annotate(job, verdict: verdict, on: target)
-                            await store.refresh()
-                            return message
-                        }
+                        onCancel: cancelJobAction,
+                        onAnnotateVerdict: annotateVerdictAction,
+                        compactTelemetryOnly: true
                     ) {
                         integratedTrailingControls(latest: latest)
                     }

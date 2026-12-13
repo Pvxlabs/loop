@@ -221,6 +221,7 @@ final class MonitorStore: ObservableObject {
     private var forceFullNextRefresh = true
     private var lastFullRefreshAt: Date?
     private var lastActivePollIdentities: Set<String> = []
+    private var seenLiveManagedTaskRefs: Set<String> = []
     private var titleExtractionTask: Task<Void, Never>?
     private var titleExtractionInFlight: Set<String> = []
     private var titleExtractionAttempts: [String: Date] = [:]
@@ -1706,17 +1707,34 @@ final class MonitorStore: ObservableObject {
 
     private func buildLiveService() -> (any ObserverServing)? {
         var clients: [ObserverClient] = []
+        var seenEndpoints: Set<String> = []
         let trimmedPrimary = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedPrimary.isEmpty, let url = URL(string: trimmedPrimary),
            let primary = try? ObserverClient(baseURL: url, credentialAccount: credentialAccount) {
             clients.append(primary)
+            seenEndpoints.insert(trimmedPrimary.lowercased())
         }
         if linkedDeviceID == nil {
             for node in additionalNodes {
-                if let url = URL(string: node.endpoint),
+                let ep = node.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ep.isEmpty, !seenEndpoints.contains(ep.lowercased()),
+                   let url = URL(string: ep),
                    let client = try? ObserverClient(baseURL: url, credentialAccount: node.credentialAccount) {
                     clients.append(client)
+                    seenEndpoints.insert(ep.lowercased())
                 }
+            }
+            // Auto-attach the local Mac's loop-engine (127.0.0.1:18788) so tasks
+            // dispatched to "此计算机" appear with zero latency even before Hub sync.
+            let localEngineEndpoint = "http://127.0.0.1:18788"
+            let localTokenPath = (NSHomeDirectory() as NSString)
+                .appendingPathComponent(".config/loop/engine-token")
+            if syntheticScenario == nil,
+               !seenEndpoints.contains(localEngineEndpoint),
+               FileManager.default.fileExists(atPath: localTokenPath),
+               let localClient = try? ObserverClient.localLoopback(port: 18788, tokenPath: localTokenPath) {
+                clients.append(localClient)
+                seenEndpoints.insert(localEngineEndpoint)
             }
         }
         if clients.count > 1 {
@@ -1886,6 +1904,7 @@ final class MonitorStore: ObservableObject {
         forceFullNextRefresh = true
         lastFullRefreshAt = nil
         lastActivePollIdentities.removeAll()
+        seenLiveManagedTaskRefs.removeAll()
         isRefreshing = false
         navigationHistory = []
         navigationIndex = nil
@@ -2096,6 +2115,10 @@ final class MonitorStore: ObservableObject {
                     recentNextOffset = nextRecentOffset
                 }
             }
+            processAutoCallbacks(
+                activeTasks: nextActive,
+                recentTasks: fullRefreshDue ? recent : []
+            )
             if wasActiveEmpty && !active.isEmpty {
                 pollSleepTask?.cancel()
                 pollSleepTask = nil
@@ -2149,6 +2172,38 @@ final class MonitorStore: ObservableObject {
                 objectWillChange.send()
             }
             reprojectObservations()
+        }
+    }
+
+    private func processAutoCallbacks(activeTasks: [ObservedTask], recentTasks: [ObservedTask]) {
+        for task in activeTasks where !task.isExternalSession && (task.state == "QUEUED" || task.state == "RUNNING") {
+            seenLiveManagedTaskRefs.insert(task.taskRef)
+        }
+        guard !recentTasks.isEmpty else { return }
+
+        let turnStore = ConversationTurnStore.shared
+        for task in recentTasks {
+            guard !task.isExternalSession,
+                  task.state == "COMPLETED" || task.state == "FAILED",
+                  seenLiveManagedTaskRefs.remove(task.taskRef) != nil else {
+                continue
+            }
+            let threadID = threadIdentity(for: task)
+            guard turnStore.isAutoCallbackEnabled(for: threadID),
+                  !turnStore.hasFiredAutoCallback(for: task.taskRef) else {
+                continue
+            }
+            turnStore.markAutoCallbackFired(for: task.taskRef)
+            let turns = conversationTurns(for: task)
+            GeminiDesktopBridge.handoff(
+                rootTitle: turns.first?.titleText ?? task.titleText,
+                latestTurn: task,
+                threadIdentity: threadID,
+                turnCount: max(turns.count, 1),
+                replyText: task.exactResult?.summary,
+                turns: turns,
+                autoSendOverride: true
+            )
         }
     }
 
@@ -2450,7 +2505,8 @@ extension ObservedTask {
                      executionMode: executionMode, tmuxSession: tmuxSession,
                      attachCommand: attachCommand, attachNewCommand: attachNewCommand,
                      parentTaskId: parentTaskId, pendingQuestion: pendingQuestion,
-                     jobs: jobs)
+                     jobs: jobs, capsuleId: capsuleId, capsuleName: capsuleName,
+                     callbackChat: callbackChat, readOnly: readOnly)
     }
 
     /// Replaces only the managed jobs snapshot; every other field stays as observed.
@@ -2472,7 +2528,8 @@ extension ObservedTask {
                      executionMode: executionMode, tmuxSession: tmuxSession,
                      attachCommand: attachCommand, attachNewCommand: attachNewCommand,
                      parentTaskId: parentTaskId, pendingQuestion: pendingQuestion,
-                     jobs: newJobs)
+                     jobs: newJobs, capsuleId: capsuleId, capsuleName: capsuleName,
+                     callbackChat: callbackChat, readOnly: readOnly)
     }
 
     /// Semantic equality ignoring server wall-clock `observedAt` and unused `elapsedSeconds`
@@ -2519,7 +2576,11 @@ extension ObservedTask {
             tmuxSession == other.tmuxSession &&
             parentTaskId == other.parentTaskId &&
             pendingQuestion == other.pendingQuestion &&
-            jobs == other.jobs
+            jobs == other.jobs &&
+            capsuleId == other.capsuleId &&
+            capsuleName == other.capsuleName &&
+            callbackChat == other.callbackChat &&
+            readOnly == other.readOnly
     }
 }
 

@@ -310,8 +310,14 @@ impl EngineConfig {
     /// providers never leak each other's credentials into a pane.
     pub fn tmux_env_for(&self, provider: &str) -> Vec<(String, String)> {
         let home = std::env::var("HOME").unwrap_or_default();
+        let path = if provider == "pi" {
+            let live_pi = self.resolve_pi_bin_live();
+            self.child_path_with_extra_bin(Some(&live_pi))
+        } else {
+            self.child_path()
+        };
         let mut env = vec![
-            ("PATH".into(), self.child_path()),
+            ("PATH".into(), path),
             ("HOME".into(), home),
             ("LANG".into(), "en_US.UTF-8".into()),
         ];
@@ -322,6 +328,19 @@ impl EngineConfig {
         };
         env.extend(extra.iter().cloned());
         env
+    }
+
+    /// Re-resolve `pi` dynamically when the engine started before `pi` was
+    /// installed (leaving `self.pi_bin` as bare `"pi"`). Explicit absolute or
+    /// custom paths are preserved verbatim so tests stay deterministic.
+    pub fn resolve_pi_bin_live(&self) -> String {
+        if self.pi_bin != "pi" {
+            return self.pi_bin.clone();
+        }
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return self.pi_bin.clone();
+        };
+        resolve_provider("pi", None, &home)
     }
 
     /// Flags the native `claude` CLI needs but a wrapper (e.g. `claude-go`)
@@ -340,27 +359,41 @@ impl EngineConfig {
     }
 
     /// PATH handed to provider child processes. The native `claude`, `pi` and
-    /// the optional `claude-go` wrapper need ~/.local/bin and the nvm global
-    /// bin (which also carries the `node` runtime `pi` runs on).
+    /// the optional `claude-go` wrapper need ~/.local/bin and Node/JS manager
+    /// global bins (nvm, pnpm, volta, bun, yarn, fnm, mise, asdf, npm-global).
     pub fn child_path(&self) -> String {
+        self.child_path_with_extra_bin(None)
+    }
+
+    fn child_path_with_extra_bin(&self, extra_bin: Option<&str>) -> String {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
-        self.child_path_for(&home)
+        self.child_path_for_with_extra(&home, extra_bin)
     }
 
     fn child_path_for(&self, home: &std::path::Path) -> String {
+        self.child_path_for_with_extra(home, None)
+    }
+
+    fn child_path_for_with_extra(&self, home: &std::path::Path, extra_bin: Option<&str>) -> String {
         let mut dirs: Vec<PathBuf> = Vec::new();
-        for bin in [&self.claude_bin, &self.agy_bin, &self.pi_bin] {
+        for bin in [
+            Some(self.claude_bin.as_str()),
+            Some(self.agy_bin.as_str()),
+            Some(self.pi_bin.as_str()),
+            extra_bin,
+        ]
+        .into_iter()
+        .flatten()
+        {
             if let Some(parent) = std::path::Path::new(bin).parent() {
                 if !parent.as_os_str().is_empty() {
                     dirs.push(parent.to_path_buf());
                 }
             }
         }
-        dirs.push(home.join(".local/bin"));
-        dirs.push(home.join(".cargo/bin"));
-        dirs.extend(nvm_bin_dirs(home));
+        dirs.extend(extra_user_bin_dirs(home));
         if let Some(path) = std::env::var_os("PATH") {
             dirs.extend(std::env::split_paths(&path));
         }
@@ -631,6 +664,28 @@ fn which(name: &str, home: &std::path::Path) -> Option<PathBuf> {
     which_in(name, home, std::env::var_os("PATH"))
 }
 
+/// Common user-space binary directories (Node/JS managers, Cargo, Antigravity)
+/// searched even under minimal `launchd` / `systemd` PATH environments.
+fn extra_user_bin_dirs(home: &std::path::Path) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        home.join(".local/bin"),
+        home.join(".cargo/bin"),
+        home.join(".npm-global/bin"),
+        home.join("Library/pnpm"),
+        home.join(".local/share/pnpm"),
+        home.join(".volta/bin"),
+        home.join(".bun/bin"),
+        home.join(".yarn/bin"),
+        home.join(".asdf/shims"),
+        home.join(".local/share/mise/shims"),
+        home.join(".fnm/current/bin"),
+        home.join("Library/Application Support/fnm/aliases/default/bin"),
+        home.join(".antigravity/bin"),
+    ];
+    dirs.extend(nvm_bin_dirs(home));
+    dirs
+}
+
 fn which_in(
     name: &str,
     home: &std::path::Path,
@@ -644,8 +699,7 @@ fn which_in(
     if let Some(path) = path {
         dirs.extend(std::env::split_paths(&path));
     }
-    dirs.push(home.join(".local/bin"));
-    dirs.extend(nvm_bin_dirs(home));
+    dirs.extend(extra_user_bin_dirs(home));
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/opt/homebrew/sbin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
@@ -656,13 +710,58 @@ fn which_in(
         .find(|path| executable(path))
 }
 
+/// Last-resort login-shell `command -v` lookup for providers installed via
+/// custom shell profiles (e.g. non-standard Node/npm prefix in `~/.zshrc`).
+fn login_shell_which(name: &str) -> Option<PathBuf> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') 
+    {
+        return None;
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/bin/zsh".to_owned());
+    let output = Command::new(&shell)
+        .args(["-lc", &format!("command -v {name} 2>/dev/null")])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let resolved = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with('/'))?
+        .to_owned();
+    let path = PathBuf::from(resolved);
+    executable(&path).then_some(path)
+}
+
 /// Absolute provider binary. `LOOP_ENGINE_CLAUDE_BIN` / `_AGY_BIN` / `_PI_BIN`
-/// win; a non-absolute value is searched through PATH, ~/.local/bin and nvm.
+/// win; a non-absolute value is searched through PATH, user bin dirs, nvm,
+/// and finally the user's login shell.
 ///
 /// The native `claude` CLI is the default. `claude-go` is only a fallback for
 /// hosts where `claude` is not installed.
 fn resolve_provider(kind: &str, configured: Option<String>, home: &std::path::Path) -> String {
-    resolve_provider_with_path(kind, configured, home, std::env::var_os("PATH"))
+    let resolved = resolve_provider_with_path(kind, configured.clone(), home, std::env::var_os("PATH"));
+    if std::path::Path::new(&resolved).is_absolute() {
+        return resolved;
+    }
+    let fallback_names: Vec<&str> = match configured.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => vec![explicit],
+        None => provider_candidates(kind).to_vec(),
+    };
+    for name in fallback_names {
+        if let Some(found) = login_shell_which(name) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+    resolved
 }
 
 /// `resolve_provider` with an injectable PATH so the nvm fallback is testable

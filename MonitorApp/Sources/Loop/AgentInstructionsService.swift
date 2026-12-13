@@ -37,8 +37,8 @@ enum AgentInstructionsService {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
     }
 
-    /// Discovers global (`~/.claude/CLAUDE.md`, `~/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`)
-    /// and project-level (`AGENTS.md`, `CLAUDE.md`) instruction documents on the chosen machine.
+    /// Discovers global (`~/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`)
+    /// and project-level (`AGENTS.md`) instruction documents on the chosen machine.
     static func discover(
         target: ExecutionTarget,
         workspaceRoot: String,
@@ -73,13 +73,9 @@ enum AgentInstructionsService {
                 "mtime": mtime,
             })
 
-        # Global instruction files
-        add_doc("CLAUDE.md", "Claude Code 全局指令", os.path.join(home, ".claude", "CLAUDE.md"), "global", "")
-        add_doc("AGENTS.md", "Codex / Agy 全局指令", os.path.join(home, ".codex", "AGENTS.md"), "global", "")
-        if os.path.isfile(os.path.join(home, "AGENTS.md")):
-            add_doc("AGENTS.md", "主目录指令", os.path.join(home, "AGENTS.md"), "global", "")
-        if os.path.isfile(os.path.join(home, "CLAUDE.md")):
-            add_doc("CLAUDE.md", "主目录指令", os.path.join(home, "CLAUDE.md"), "global", "")
+        # Global instruction files (Claude Code / Codex / Agy / Pi all read AGENTS.md)
+        add_doc("AGENTS.md", "主目录指令", os.path.join(home, "AGENTS.md"), "global", "")
+        add_doc("AGENTS.md", "全局指令", os.path.join(home, ".codex", "AGENTS.md"), "global", "")
         if os.path.isfile(os.path.join(home, ".gemini", "GEMINI.md")):
             add_doc("GEMINI.md", "Gemini CLI 全局指令", os.path.join(home, ".gemini", "GEMINI.md"), "global", "")
 
@@ -118,10 +114,10 @@ enum AgentInstructionsService {
                 if os.path.isdir(full):
                     add_dir(full)
 
-        # Scan project dirs for AGENTS.md / CLAUDE.md
+        # Scan project dirs for AGENTS.md
         for d in proj_dirs[:50]:
             proj_name = os.path.basename(d.rstrip("/")) or d
-            for fname in ("AGENTS.md", "CLAUDE.md"):
+            for fname in ("AGENTS.md",):
                 fpath = os.path.join(d, fname)
                 if os.path.isfile(fpath):
                     add_doc(fname, proj_name, fpath, "project", proj_name)

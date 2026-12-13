@@ -365,4 +365,196 @@ final class CruiseTests: XCTestCase {
         XCTAssertEqual(legacy.displayImpact, "当前回测缺少跨标的滑点对比基线")
         XCTAssertNotEqual(legacy.displayImpact, legacy.actionPrompt)
     }
+
+    func testGeminiReviewHandoffPromptFormattingAndShortcutResolution() {
+        let withSource = CruiseProposal(
+            id: "crp_rev_1",
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            title: "收敛巡航提案审查流",
+            proposalType: "体验打磨",
+            impact: "一键复制上下文并切到 Gemini 复核",
+            whyNow: "避免误采纳未经核实的提案",
+            actionPrompt: "只读核查 ComposerView.swift 中的提案按钮布局",
+            sourceUrl: "https://modelcontextprotocol.io/specification",
+            sourceLabel: "MCP Spec"
+        )
+        let prompt = GeminiReviewHandoff.formatReviewPrompt(for: withSource)
+        XCTAssertTrue(prompt.contains("收敛巡航提案审查流"))
+        XCTAssertTrue(prompt.contains("`loop-dev`"))
+        XCTAssertTrue(prompt.contains("`crp_rev_1`"))
+        XCTAssertTrue(prompt.contains("体验打磨"))
+        XCTAssertTrue(prompt.contains("一键复制上下文并切到 Gemini 复核"))
+        XCTAssertTrue(prompt.contains("[MCP Spec](https://modelcontextprotocol.io/specification)"))
+        XCTAssertTrue(prompt.contains("只读核查 ComposerView.swift 中的提案按钮布局"))
+
+        let withoutSource = CruiseProposal(
+            id: "crp_rev_2",
+            capsuleId: "strategy-dev",
+            capsuleName: "策略研发",
+            title: "验证滑点基线",
+            whyNow: "补充实证基线",
+            actionPrompt: "只读检查回测日志"
+        )
+        let promptNoSource = GeminiReviewHandoff.formatReviewPrompt(for: withoutSource)
+        XCTAssertFalse(promptNoSource.contains("外部来源"))
+
+        XCTAssertNil(GeminiReviewHandoff.resolveShortcutName(nil))
+        XCTAssertNil(GeminiReviewHandoff.resolveShortcutName("   \n  "))
+        XCTAssertEqual(
+            GeminiReviewHandoff.resolveShortcutName("  打开 Gemini 审查对话  "),
+            "打开 Gemini 审查对话"
+        )
+    }
+
+    func testGeminiReviewHandoffShortcutPayloadEncoding() throws {
+        let proposal = CruiseProposal(
+            id: "crp_json_1",
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            title: "结构化 JSON 路由",
+            proposalType: "架构演进",
+            impact: "按 capsule_id 分流到专属 Gemini 审查对话",
+            whyNow: "避免每次审查都新建孤立对话",
+            actionPrompt: "核查 GeminiReviewHandoff.swift 中的 JSON 传参逻辑",
+            sourceUrl: "https://modelcontextprotocol.io/specification",
+            sourceLabel: "MCP Spec"
+        )
+
+        let payload = GeminiReviewHandoff.makeShortcutPayload(for: proposal, autoSend: false)
+        let data = try GeminiReviewHandoff.encodeShortcutPayload(payload)
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        XCTAssertEqual(dict["schema_version"] as? Int, 1)
+        XCTAssertEqual(dict["kind"] as? String, "cruise_proposal")
+        XCTAssertEqual(dict["id"] as? String, "crp_json_1")
+        XCTAssertEqual(dict["capsule_id"] as? String, "loop-dev")
+        XCTAssertEqual(dict["capsule_name"] as? String, "Loop 开发")
+        XCTAssertEqual(dict["proposal_type"] as? String, "架构演进")
+        XCTAssertEqual(dict["title"] as? String, "结构化 JSON 路由")
+        XCTAssertEqual(dict["source_url"] as? String, "https://modelcontextprotocol.io/specification")
+        XCTAssertEqual(dict["source_label"] as? String, "MCP Spec")
+        XCTAssertEqual(dict["target_mode"] as? String, "task")
+        XCTAssertEqual(dict["target_chat"] as? String, "")
+        XCTAssertEqual(dict["auto_send"] as? Bool, false)
+        XCTAssertTrue((dict["prompt"] as? String)?.contains("结构化 JSON 路由") == true)
+    }
+
+    func testTaskCallbackPayloadIncludesTargetChatAndAutoSend() throws {
+        let payload = GeminiReviewHandoff.makeTaskCallbackPayload(
+            taskRef: "tsk_cb_123",
+            title: "修复回调路由",
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            targetChat: "Loop-Dev 双向回调联调",
+            prompt: "任务已完成",
+            autoSend: true
+        )
+        let data = try GeminiReviewHandoff.encodeShortcutPayload(payload)
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        XCTAssertEqual(dict["kind"] as? String, "task_callback")
+        XCTAssertEqual(dict["id"] as? String, "tsk_cb_123")
+        // capsule_id is intentionally blank on task_callback so unbound tasks
+        // fall through to AskGeminiIntent (current chat) instead of Cruise review chats.
+        XCTAssertEqual(dict["capsule_id"] as? String, "")
+        XCTAssertEqual(dict["capsule_name"] as? String, "Loop 开发")
+        XCTAssertEqual(dict["target_chat"] as? String, "Loop-Dev 双向回调联调")
+        XCTAssertEqual(dict["auto_send"] as? Bool, true)
+    }
+
+    @MainActor
+    func testAutoCallbackStorePersistenceAndOneShotDeduplication() {
+        let suiteName = "loop.tests.autocallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = ConversationTurnStore(defaults: defaults)
+        XCTAssertFalse(store.isAutoCallbackEnabled(for: "thread_a"))
+        XCTAssertTrue(store.toggleAutoCallback(for: "thread_a"))
+        XCTAssertTrue(store.isAutoCallbackEnabled(for: "thread_a"))
+
+        XCTAssertFalse(store.hasFiredAutoCallback(for: "tsk_1"))
+        store.markAutoCallbackFired(for: "tsk_1")
+        XCTAssertTrue(store.hasFiredAutoCallback(for: "tsk_1"))
+
+        let reloaded = ConversationTurnStore(defaults: defaults)
+        XCTAssertTrue(reloaded.isAutoCallbackEnabled(for: "thread_a"))
+        XCTAssertTrue(reloaded.hasFiredAutoCallback(for: "tsk_1"))
+    }
+
+    func testConfiguredShortcutNameDefaultsToStandardAndSupportsOptOut() {
+        let suiteName = "loop.tests.shortcut.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(
+            GeminiReviewHandoff.configuredShortcutName(defaults: defaults),
+            "打开 Gemini 审查对话"
+        )
+
+        defaults.set("自定义 Gemini 路由", forKey: GeminiReviewHandoff.shortcutNameKey)
+        XCTAssertEqual(
+            GeminiReviewHandoff.configuredShortcutName(defaults: defaults),
+            "自定义 Gemini 路由"
+        )
+
+        defaults.set("none", forKey: GeminiReviewHandoff.shortcutNameKey)
+        XCTAssertNil(GeminiReviewHandoff.configuredShortcutName(defaults: defaults))
+
+        defaults.set("   ", forKey: GeminiReviewHandoff.shortcutNameKey)
+        XCTAssertNil(GeminiReviewHandoff.configuredShortcutName(defaults: defaults))
+    }
+
+    @MainActor
+    func testObservedTaskWithEventsAndWithJobsPreserveCapsuleAndCallbackMetadata() throws {
+        let base = try XCTUnwrap(SyntheticTasks.all().first)
+        let sample = ObservedTask(
+            schemaVersion: base.schemaVersion,
+            taskRef: base.taskRef,
+            executionRef: base.executionRef,
+            project: base.project,
+            title: base.title,
+            host: base.host,
+            state: base.state,
+            stage: base.stage,
+            executionState: base.executionState,
+            executionStage: base.executionStage,
+            model: base.model,
+            reasoning: base.reasoning,
+            currentActivity: base.currentActivity,
+            blocker: base.blocker,
+            timestamps: base.timestamps,
+            elapsedSeconds: base.elapsedSeconds,
+            codexRunning: base.codexRunning,
+            retryRequired: base.retryRequired,
+            mutationBoundary: base.mutationBoundary,
+            routing: base.routing,
+            phases: base.phases,
+            progressPercent: base.progressPercent,
+            progressBasis: base.progressBasis,
+            recentEvents: base.recentEvents,
+            hostOperations: base.hostOperations,
+            hostOperationsHasMore: base.hostOperationsHasMore,
+            finalResult: base.finalResult,
+            artifacts: base.artifacts,
+            artifactsStatus: base.artifactsStatus,
+            menuState: base.menuState,
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            callbackChat: "Loop-Dev 双向回调联调",
+            readOnly: true
+        )
+        let afterEvents = sample.withEvents([], coverage: "FULL", hasMore: false)
+        XCTAssertEqual(afterEvents.capsuleId, "loop-dev")
+        XCTAssertEqual(afterEvents.capsuleName, "Loop 开发")
+        XCTAssertEqual(afterEvents.callbackChat, "Loop-Dev 双向回调联调")
+        XCTAssertEqual(afterEvents.readOnly, true)
+
+        let afterJobs = afterEvents.withJobs([])
+        XCTAssertEqual(afterJobs.capsuleId, "loop-dev")
+        XCTAssertEqual(afterJobs.capsuleName, "Loop 开发")
+        XCTAssertEqual(afterJobs.callbackChat, "Loop-Dev 双向回调联调")
+        XCTAssertEqual(afterJobs.readOnly, true)
+    }
 }

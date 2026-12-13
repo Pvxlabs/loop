@@ -1,31 +1,101 @@
 import SwiftUI
 
-struct DevicesSettingsView: View {
+/// Collapsible LAN & paired-devices section embedded inside `SSHSettingsView`.
+/// Keeps SSH hosts as the primary workflow while preserving local-node and LAN pairing controls.
+struct PairedDevicesSectionView: View {
     @ObservedObject var monitor: MonitorStore
-    @StateObject private var devices = DeviceConnectionStore()
-    @StateObject private var nodeService = NodeServiceController()
-    @State private var pairing: NearbyDevice?
-    @State private var forgetting: NearbyDevice?
-    @State private var pin = ""
+    @ObservedObject var devices: DeviceConnectionStore
+    @ObservedObject var nodeService: NodeServiceController
+    @Binding var expanded: Bool
+    @Binding var pairing: NearbyDevice?
+    @Binding var forgetting: NearbyDevice?
+    @Binding var pin: String
+
+    private var summaryBadge: String {
+        if let linked = monitor.linkedDeviceName, !linked.isEmpty {
+            return linked
+        }
+        let pairedCount = devices.paired.count
+        let nearbyCount = devices.nearby.count
+        if pairedCount > 0 {
+            return "\(pairedCount) 台已配对"
+        }
+        if nearbyCount > 0 {
+            return "\(nearbyCount) 台可发现"
+        }
+        return nodeService.state.label
+    }
 
     var body: some View {
-        LinearSettingsPage(title: "配对设备") {
-            LinearPillButton(
-                title: devices.scanning ? "扫描中…" : "扫描",
-                systemImage: "arrow.clockwise",
-                disabled: devices.scanning || devices.busyDeviceID != nil
-            ) {
-                Task { await devices.scan() }
+        LinearSettingsSection("局域网与配对设备") {
+            HStack(spacing: 8) {
+                if expanded {
+                    LinearPillButton(
+                        title: devices.scanning ? "扫描中…" : "扫描",
+                        systemImage: "arrow.clockwise",
+                        disabled: devices.scanning || devices.busyDeviceID != nil
+                    ) {
+                        Task { await devices.scan() }
+                    }
+                }
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        expanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(summaryBadge)
+                            .font(DS.Font.mono(10.5))
+                            .foregroundStyle(DS.Palette.textTertiary)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(DS.Palette.textTertiary)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
             }
         } content: {
-            if let error = devices.error, pairing == nil {
-                Text(error)
-                    .font(DS.Font.meta)
-                    .foregroundStyle(DS.Palette.error)
-            }
+            if !expanded {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        expanded = true
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        LinearRowIcon(systemImage: "desktopcomputer")
+                        Text("本机节点与局域网配对")
+                            .interfaceFont(size: 13, weight: .medium)
+                            .foregroundStyle(DS.Palette.textPrimary)
+                        Spacer(minLength: 10)
+                        Text(summaryBadge)
+                            .font(DS.Font.mono(11))
+                            .foregroundStyle(DS.Palette.textTertiary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DS.Palette.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 50)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+            } else {
+                if let error = devices.error, pairing == nil {
+                    Text(error)
+                        .font(DS.Font.meta)
+                        .foregroundStyle(DS.Palette.error)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                }
 
-            LinearSettingsSection("本机节点") {
                 localNodeRow
+
                 if monitor.linkedDeviceID != nil {
                     LinearSettingsDivider(inset: 54)
                     LinearSettingsRow(
@@ -38,140 +108,31 @@ struct DevicesSettingsView: View {
                         }
                     }
                 }
-            }
 
-            LinearSettingsSection("已配对") {
-                if devices.paired.isEmpty {
-                    Text("暂无已配对设备")
-                        .font(DS.Font.meta)
-                        .foregroundStyle(DS.Palette.textTertiary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 15)
-                } else {
-                    ForEach(Array(devices.paired.enumerated()), id: \.element.id) { idx, device in
-                        if idx > 0 { LinearSettingsDivider(inset: 54) }
+                if !devices.paired.isEmpty {
+                    ForEach(devices.paired) { device in
+                        LinearSettingsDivider(inset: 54)
                         deviceRow(device)
                     }
                 }
-            }
 
-            LinearSettingsSection("局域网发现") {
-                if devices.nearby.isEmpty {
-                    Text("未发现局域网设备")
-                        .font(DS.Font.meta)
-                        .foregroundStyle(DS.Palette.textTertiary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 15)
-                } else {
-                    ForEach(Array(devices.nearby.enumerated()), id: \.element.id) { idx, device in
-                        if idx > 0 { LinearSettingsDivider(inset: 54) }
+                if !devices.nearby.isEmpty {
+                    ForEach(devices.nearby) { device in
+                        LinearSettingsDivider(inset: 54)
                         deviceRow(device)
                     }
                 }
-            }
-        }
-        .linearModal(item: $pairing, onDismiss: {
-            pin = ""
-            devices.cancel()
-        }) { device in
-            pairDeviceModal(device)
-        }
-        .linearModal(item: $forgetting) { device in
-            forgetDeviceModal(device)
-        }
-        .onChange(of: devices.connectedDeviceID) { _, id in
-            if let device = pairing, id == device.id {
-                pin = ""
-                pairing = nil
-            }
-        }
-        .task {
-            while !Task.isCancelled {
-                nodeService.refresh()
-                await devices.scan()
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-            }
-        }
-    }
 
-    private func pairDeviceModal(_ device: NearbyDevice) -> some View {
-        let alreadyPaired = devices.paired.contains { $0.id == device.id }
-        let busy = devices.busyDeviceID != nil
-
-        return LinearSettingsModal(
-            title: "\(alreadyPaired ? "连接" : "配对") \(device.displayName)",
-            width: 400,
-            onClose: {
-                pin = ""
-                devices.cancel()
-                pairing = nil
-            }
-        ) {
-            if !alreadyPaired {
-                LinearModalCard {
-                    LinearModalFieldRow(label: "配对码") {
-                        LinearInlineSecureField(placeholder: "4 位数字", text: $pin, width: 140) {
-                            connectDevice(device, alreadyPaired: alreadyPaired)
-                        }
-                        .disabled(busy)
-                        .onChange(of: pin) { _, value in
-                            pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(4))
-                        }
-                    }
-                }
-            }
-
-            if let phase = devices.phase {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).scaleEffect(0.75)
-                    Text(phase)
+                if devices.paired.isEmpty && devices.nearby.isEmpty {
+                    LinearSettingsDivider(inset: 54)
+                    Text("暂无已配对或局域网发现的设备")
                         .font(DS.Font.meta)
-                        .foregroundStyle(DS.Palette.textSecondary)
+                        .foregroundStyle(DS.Palette.textTertiary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
                 }
             }
-
-            if let error = devices.error {
-                Text(error)
-                    .font(DS.Font.meta)
-                    .foregroundStyle(DS.Palette.error)
-            }
-        } footerTrailing: {
-            LinearPillButton(title: "取消") {
-                pin = ""
-                devices.cancel()
-                pairing = nil
-            }
-            LinearPillButton(
-                title: alreadyPaired ? "连接" : "确认配对",
-                style: .primary,
-                disabled: (!alreadyPaired && pin.count != 4) || busy
-            ) {
-                connectDevice(device, alreadyPaired: alreadyPaired)
-            }
         }
-    }
-
-    private func forgetDeviceModal(_ device: NearbyDevice) -> some View {
-        LinearSettingsModal(
-            title: "移除 \(device.displayName)？",
-            width: 380,
-            onClose: { forgetting = nil }
-        ) {
-            EmptyView()
-        } footerTrailing: {
-            LinearPillButton(title: "取消") { forgetting = nil }
-            LinearPillButton(title: "移除配对", style: .destructive) {
-                let target = device
-                forgetting = nil
-                Task { await devices.forget(target, monitor: monitor) }
-            }
-        }
-    }
-
-    private func connectDevice(_ device: NearbyDevice, alreadyPaired: Bool) {
-        guard (alreadyPaired || pin.count == 4), devices.busyDeviceID == nil else { return }
-        devices.connect(device, pin: alreadyPaired ? nil : pin, monitor: monitor)
-        pin = ""
     }
 
     private var isManualModeOnly: Bool {
@@ -271,5 +232,97 @@ struct DevicesSettingsView: View {
         if devices.busyDeviceID == device.id { return devices.phase ?? "连接中…" }
         if monitor.linkedDeviceID == device.id { return monitor.runtimeStatus.connection }
         return device.online ? (device.paired ? "在线" : "可配对") : "离线"
+    }
+}
+
+struct PairDeviceModalView: View {
+    let device: NearbyDevice
+    @ObservedObject var monitor: MonitorStore
+    @ObservedObject var devices: DeviceConnectionStore
+    @Binding var pin: String
+    let onClose: () -> Void
+
+    private var alreadyPaired: Bool {
+        devices.paired.contains { $0.id == device.id }
+    }
+
+    private var busy: Bool {
+        devices.busyDeviceID != nil
+    }
+
+    var body: some View {
+        LinearSettingsModal(
+            title: "\(alreadyPaired ? "连接" : "配对") \(device.displayName)",
+            width: 400,
+            onClose: onClose
+        ) {
+            if !alreadyPaired {
+                LinearModalCard {
+                    LinearModalFieldRow(label: "配对码") {
+                        LinearInlineSecureField(placeholder: "4 位数字", text: $pin, width: 140) {
+                            connectDevice()
+                        }
+                        .disabled(busy)
+                        .onChange(of: pin) { _, value in
+                            pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(4))
+                        }
+                    }
+                }
+            }
+
+            if let phase = devices.phase {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).scaleEffect(0.75)
+                    Text(phase)
+                        .font(DS.Font.meta)
+                        .foregroundStyle(DS.Palette.textSecondary)
+                }
+            }
+
+            if let error = devices.error {
+                Text(error)
+                    .font(DS.Font.meta)
+                    .foregroundStyle(DS.Palette.error)
+            }
+        } footerTrailing: {
+            LinearPillButton(title: "取消", action: onClose)
+            LinearPillButton(
+                title: alreadyPaired ? "连接" : "确认配对",
+                style: .primary,
+                disabled: (!alreadyPaired && pin.count != 4) || busy
+            ) {
+                connectDevice()
+            }
+        }
+    }
+
+    private func connectDevice() {
+        guard (alreadyPaired || pin.count == 4), devices.busyDeviceID == nil else { return }
+        devices.connect(device, pin: alreadyPaired ? nil : pin, monitor: monitor)
+        pin = ""
+    }
+}
+
+struct ForgetDeviceModalView: View {
+    let device: NearbyDevice
+    @ObservedObject var monitor: MonitorStore
+    @ObservedObject var devices: DeviceConnectionStore
+    let onClose: () -> Void
+
+    var body: some View {
+        LinearSettingsModal(
+            title: "移除 \(device.displayName)？",
+            width: 380,
+            onClose: onClose
+        ) {
+            EmptyView()
+        } footerTrailing: {
+            LinearPillButton(title: "取消", action: onClose)
+            LinearPillButton(title: "移除配对", style: .destructive) {
+                let target = device
+                onClose()
+                Task { await devices.forget(target, monitor: monitor) }
+            }
+        }
     }
 }

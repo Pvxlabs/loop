@@ -1838,6 +1838,11 @@ private struct CodexModelEffortPopoverView: View {
             }
         }
         .frame(width: 268)
+        .task {
+            if dispatch.currentCLIOptions.contains(where: { !$0.available }) {
+                await dispatch.probeSelectedTargetIfNeeded()
+            }
+        }
     }
 
     // MARK: Overview Page (Codex Desktop frosted layout)
@@ -3244,6 +3249,8 @@ private struct CruiseProposalDetailCard: View {
     let onClose: () -> Void
 
     @State private var adoptHovered = false
+    @State private var geminiHovered = false
+    @State private var sentToGemini = false
     @State private var learnHovered = false
     @State private var dismissHovered = false
     @State private var closeHovered = false
@@ -3372,6 +3379,41 @@ private struct CruiseProposalDetailCard: View {
                 .focusable(false)
                 .disabled(isLearning)
                 .onHover { learnHovered = $0 }
+
+                Button {
+                    _ = GeminiReviewHandoff.sendToGemini(proposal)
+                    withAnimation(.snappy(duration: 0.18)) {
+                        sentToGemini = true
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            sentToGemini = false
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: sentToGemini ? "checkmark" : "arrow.up.forward.app")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(sentToGemini ? "已复制" : "Gemini 审查")
+                            .interfaceFont(size: 11.5, weight: .medium)
+                    }
+                    .foregroundStyle(sentToGemini ? DS.Palette.success : (geminiHovered ? DS.Palette.textPrimary : DS.Palette.textSecondary))
+                    .padding(.horizontal, 11)
+                    .frame(height: 26)
+                    .background(
+                        Capsule()
+                            .fill(sentToGemini ? DS.Palette.success.opacity(0.12) : Color.primary.opacity(geminiHovered ? 0.08 : 0.04))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(sentToGemini ? DS.Palette.success.opacity(0.32) : DS.Palette.border.opacity(0.9), lineWidth: 0.8)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { geminiHovered = $0 }
+                .help("复制提案上下文并切到 Gemini（⌘V 粘贴审查）")
 
                 Button(action: onAdopt) {
                     Text("采纳")

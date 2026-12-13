@@ -17,6 +17,7 @@
 //!   loop-supervisor memory-consolidate [--project <name|global>] [--host <name>] [--dry-run] [--peer <alias>] [--no-sync]
 //!   loop-supervisor memory-learn [--capsule <id>] [--workspace <dir>] [--url <https://...>] [--file <path>] [--peer <alias>] [--no-sync] ["<text>"]
 //!   loop-supervisor memory-skill-delete --capsule <id> --skill <skill_id> [--peer <alias>] [--no-sync]
+//!   loop-supervisor source <list|add|remove|toggle> --capsule <id> [--kind <arxiv|github_commits|atom_rss>] [--label <name>] [--target <url_or_query>] [--id <source_id>] [--max-items <n>] [--enabled|--disabled] [--peer <alias>] [--no-sync]
 //!   loop-supervisor triage "<waiting_prompt>"
 //!   loop-supervisor run [--cwd <dir>] "<local_task_prompt>"
 //!   loop-supervisor supervise [--cwd <dir>] "<waiting_prompt>"
@@ -40,7 +41,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
         return Err(
-            "USAGE: loop-supervisor <usage|route|escalate|memory-read|memory-write|memory-edit|memory-delete|memory-restore|memory-prompt-preview|memory-sync|memory-merge-stdin|memory-backfill|memory-consolidate|memory-learn|memory-skill-delete|triage|run|supervise> [options] <text>".to_owned(),
+            "USAGE: loop-supervisor <usage|route|escalate|memory-read|memory-write|memory-edit|memory-delete|memory-restore|memory-prompt-preview|memory-sync|memory-merge-stdin|memory-backfill|memory-consolidate|memory-learn|memory-skill-delete|source|triage|run|supervise> [options] <text>".to_owned(),
         );
     };
 
@@ -70,6 +71,11 @@ fn run() -> Result<(), String> {
     let mut url: Option<String> = None;
     let mut file_path: Option<std::path::PathBuf> = None;
     let mut skill_id: Option<String> = None;
+    let mut source_kind: Option<String> = None;
+    let mut source_label: Option<String> = None;
+    let mut source_target: Option<String> = None;
+    let mut source_max_items: Option<usize> = None;
+    let mut source_enabled: Option<bool> = None;
     let mut rest = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -128,6 +134,18 @@ fn run() -> Result<(), String> {
                 )?));
             }
             "--skill" => skill_id = Some(next_val(&mut args, "MISSING_SKILL_VALUE")?),
+            "--kind" => source_kind = Some(next_val(&mut args, "MISSING_KIND_VALUE")?),
+            "--label" => source_label = Some(next_val(&mut args, "MISSING_LABEL_VALUE")?),
+            "--target" => source_target = Some(next_val(&mut args, "MISSING_TARGET_VALUE")?),
+            "--max-items" => {
+                source_max_items = Some(
+                    next_val(&mut args, "MISSING_MAX_ITEMS_VALUE")?
+                        .parse::<usize>()
+                        .map_err(|_| "INVALID_MAX_ITEMS_VALUE".to_owned())?,
+                );
+            }
+            "--enabled" => source_enabled = Some(true),
+            "--disabled" => source_enabled = Some(false),
             "--prompt" | "--text" => rest.push(next_val(&mut args, "MISSING_TEXT_VALUE")?),
             _ => rest.push(arg),
         }
@@ -373,6 +391,110 @@ fn run() -> Result<(), String> {
                 serde_json::to_string_pretty(&json!({"capsule": capsule, "synced": synced}))
                     .map_err(|e| e.to_string())?
             );
+            return Ok(());
+        }
+        "source" => {
+            let action = rest
+                .first()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "list".to_owned());
+            let root = memory::memory_root();
+            let cap_root = capsules::capsules_root_for_memory_root(&root);
+            match action.as_str() {
+                "list" => {
+                    let rows = capsules::list_external_sources(&cap_root, capsule_id.as_deref())?;
+                    let payload: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .map(|(id, name, sources)| {
+                            json!({
+                                "capsule_id": id,
+                                "capsule_name": name,
+                                "external_sources": sources,
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    );
+                }
+                "add" | "upsert" => {
+                    let target_capsule =
+                        capsule_id.ok_or_else(|| "CAPSULE_ID_REQUIRED".to_owned())?;
+                    let kind = source_kind.unwrap_or_else(|| "atom_rss".to_owned());
+                    let target = source_target
+                        .or_else(|| url.clone())
+                        .or_else(|| rest.get(1).cloned())
+                        .ok_or_else(|| "EXTERNAL_SOURCE_TARGET_REQUIRED".to_owned())?;
+                    let label = source_label.unwrap_or_else(|| target.clone());
+                    let spec = capsules::ExternalSourceSpec {
+                        id: entry_id.unwrap_or_default(),
+                        label,
+                        kind,
+                        target,
+                        enabled: source_enabled.unwrap_or(true),
+                        max_items: source_max_items.unwrap_or(3),
+                    };
+                    let capsule = capsules::upsert_external_source(&cap_root, &target_capsule, spec)?;
+                    let synced = maybe_sync_peer(&root, no_sync, peer);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "capsule_id": capsule.id,
+                            "external_sources": capsule.external_sources,
+                            "synced": synced,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                }
+                "remove" | "delete" | "rm" => {
+                    let target_capsule =
+                        capsule_id.ok_or_else(|| "CAPSULE_ID_REQUIRED".to_owned())?;
+                    let source_id = entry_id
+                        .or_else(|| rest.get(1).cloned())
+                        .ok_or_else(|| "EXTERNAL_SOURCE_ID_REQUIRED".to_owned())?;
+                    let capsule =
+                        capsules::remove_external_source(&cap_root, &target_capsule, &source_id)?;
+                    let synced = maybe_sync_peer(&root, no_sync, peer);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "capsule_id": capsule.id,
+                            "external_sources": capsule.external_sources,
+                            "synced": synced,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                }
+                "toggle" => {
+                    let target_capsule =
+                        capsule_id.ok_or_else(|| "CAPSULE_ID_REQUIRED".to_owned())?;
+                    let source_id = entry_id
+                        .or_else(|| rest.get(1).cloned())
+                        .ok_or_else(|| "EXTERNAL_SOURCE_ID_REQUIRED".to_owned())?;
+                    let capsule = capsules::toggle_external_source(
+                        &cap_root,
+                        &target_capsule,
+                        &source_id,
+                        source_enabled,
+                    )?;
+                    let synced = maybe_sync_peer(&root, no_sync, peer);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "capsule_id": capsule.id,
+                            "external_sources": capsule.external_sources,
+                            "synced": synced,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                }
+                other => {
+                    return Err(format!(
+                        "UNKNOWN_SOURCE_ACTION:{other} (expected list|add|remove|toggle)"
+                    ));
+                }
+            }
             return Ok(());
         }
         _ => {}

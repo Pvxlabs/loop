@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   continue_session INTEGER NOT NULL DEFAULT 0,
   parent_session_id TEXT,
   capsule_id      TEXT,
-  capsule_name    TEXT
+  capsule_name    TEXT,
+  callback_chat   TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS executions (
@@ -134,6 +135,9 @@ CREATE TABLE IF NOT EXISTS task_jobs (
   on_complete_prompt TEXT,
   cpu_pct      REAL,
   rss_bytes    INTEGER,
+  io_read_bps  REAL,
+  io_write_bps REAL,
+  disk_io_bps  REAL,
   started_at   TEXT NOT NULL,
   updated_at   TEXT NOT NULL,
   completed_at TEXT
@@ -324,6 +328,23 @@ CREATE INDEX IF NOT EXISTS campaign_rounds_campaign
   ON campaign_rounds(campaign_ref, round_num ASC, id ASC);
 "#;
 
+/// Hub-replicated task snapshots pushed from peer nodes (e.g. Air/iMac -> P620).
+/// Kept strictly separate from `tasks` so local scheduling/recovery authority
+/// never mutates or reaps remote executions.
+const FEDERATED_TASKS_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS federated_tasks (
+  task_ref     TEXT PRIMARY KEY,
+  origin_host  TEXT NOT NULL,
+  state        TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  synced_at    TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS federated_tasks_state_updated
+  ON federated_tasks(state, updated_at DESC);
+"#;
+
 /// Node-local workspace discovery & behavioral memory for zero-friction prompt routing.
 const WORKSPACE_MEMORY_MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS workspace_memory (
@@ -364,7 +385,7 @@ const PROTECTED_MANAGED_EVENT_SQL: &str = "(kind LIKE 'task.%' OR kind LIKE 'exe
 /// Columns added after `engine-1`. `Store::open` replays these with
 /// `ALTER TABLE ... ADD COLUMN` inside an IMMEDIATE transaction so an existing
 /// database upgrades in place without a destructive migration.
-const ADDED_COLUMNS: [(&str, &str, &str); 13] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 17] = [
     ("tasks", "tmux_session", "TEXT"),
     ("tasks", "tmux_tag", "TEXT"),
     ("tasks", "execution_mode", "TEXT NOT NULL DEFAULT 'stdio'"),
@@ -387,6 +408,10 @@ const ADDED_COLUMNS: [(&str, &str, &str); 13] = [
     ("tasks", "pending_answer", "TEXT"),
     ("tasks", "capsule_id", "TEXT"),
     ("tasks", "capsule_name", "TEXT"),
+    ("tasks", "callback_chat", "TEXT"),
+    ("task_jobs", "io_read_bps", "REAL"),
+    ("task_jobs", "io_write_bps", "REAL"),
+    ("task_jobs", "disk_io_bps", "REAL"),
 ];
 
 /// A follow-up task may share the parent's live tmux session, so the session
@@ -455,6 +480,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     db(transaction.execute_batch(EXTERNAL_MIGRATION))?;
     db(transaction.execute_batch(EXPERIMENT_MIGRATION))?;
     db(transaction.execute_batch(CAMPAIGN_MIGRATION))?;
+    db(transaction.execute_batch(FEDERATED_TASKS_MIGRATION))?;
     db(transaction.execute_batch(WORKSPACE_MEMORY_MIGRATION))?;
     db(transaction.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
@@ -561,7 +587,8 @@ CREATE TABLE tasks_provider_pi (
   jobs_resume     INTEGER NOT NULL DEFAULT 0,
   pending_answer  TEXT,
   capsule_id      TEXT,
-  capsule_name    TEXT
+  capsule_name    TEXT,
+  callback_chat   TEXT
 ) STRICT;
 
 INSERT INTO tasks_provider_pi (
@@ -571,7 +598,7 @@ INSERT INTO tasks_provider_pi (
   cancel_requested_at, error_code, error_message, result_status, result_text,
   parent_task_id, tmux_session, tmux_tag, execution_mode, continue_session,
   parent_session_id, pending_question, jobs_resume, pending_answer,
-  capsule_id, capsule_name
+  capsule_id, capsule_name, callback_chat
 )
 SELECT
   task_ref, workspace, project, title, host, provider, model, prompt,
@@ -580,7 +607,7 @@ SELECT
   cancel_requested_at, error_code, error_message, result_status, result_text,
   parent_task_id, tmux_session, tmux_tag, execution_mode, continue_session,
   parent_session_id, pending_question, jobs_resume, pending_answer,
-  capsule_id, capsule_name
+  capsule_id, capsule_name, callback_chat
 FROM tasks;
 
 DROP TABLE tasks;
@@ -680,6 +707,8 @@ pub struct SubmitRequest {
     pub continue_session: bool,
     /// Optional Memory Capsule selector (`"auto"`, `"none"`, or explicit slug).
     pub capsule_id: Option<String>,
+    /// Optional originating Gemini Desktop conversation title for callback routing.
+    pub callback_chat: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -894,7 +923,7 @@ pub struct ExternalSessionRow {
 const EXTERNAL_TASK_SELECT: &str = "task_ref, workspace, project, title, ?2, provider, \
      NULL, '', '', state, stage, NULL, 0, 0, created_at, updated_at, started_at, \
      last_progress_at, completed_at, NULL, error_code, NULL, result_status, result_text, \
-     NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL";
+     NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL, NULL";
 
 /// The recent page files an alive-but-idle session under `COMPLETED` so the
 /// client shows it in Recent. `stage` stays `IDLE` and `result_status` /
@@ -903,7 +932,7 @@ const EXTERNAL_TASK_SELECT: &str = "task_ref, workspace, project, title, ?2, pro
 const EXTERNAL_RECENT_TASK_SELECT: &str = "task_ref, workspace, project, title, ?2, provider, \
      NULL, '', '', CASE WHEN stage = 'IDLE' THEN 'COMPLETED' ELSE state END, stage, NULL, 0, 0, \
      created_at, updated_at, started_at, last_progress_at, completed_at, NULL, error_code, NULL, \
-     result_status, result_text, NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL";
+     result_status, result_text, NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL, NULL";
 
 const EXTERNAL_SESSION_COLUMNS: &str = "task_ref, execution_ref, provider, session_identity, \
      project, workspace, title, tmux_session, tty, pid, pid_start_ticks, boot_id, \
@@ -1160,6 +1189,13 @@ impl Store {
                 None => tmux::session_name(&task_ref, tmux_tag.as_deref()),
             })
             .transpose()?;
+        let resolved_callback_chat = request
+            .callback_chat
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| parent.as_ref().and_then(|p| p.callback_chat.clone()));
         let now = model::now();
 
         let mut connection = self.lock()?;
@@ -1168,7 +1204,7 @@ impl Store {
             &format!(
                 "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1,?2,?3,?4,?16,?5,?6,?7,?8,'QUEUED',\
                  'SUBMITTED',NULL,0,0,?9,?9,NULL,?9,NULL,NULL,NULL,NULL,NULL,NULL,?10,?11,?12,?13,\
-                 ?14,?15,NULL,?17,?18)"
+                 ?14,?15,NULL,?17,?18,?19)"
             ),
             params![
                 task_ref,
@@ -1189,6 +1225,7 @@ impl Store {
                 &self.host,
                 resolved_capsule_id,
                 resolved_capsule_name,
+                resolved_callback_chat,
             ],
         );
         if let Err(error) = inserted {
@@ -1212,6 +1249,7 @@ impl Store {
                 "auto_title": auto_title,
                 "capsule_id": resolved_capsule_id,
                 "capsule_name": resolved_capsule_name,
+                "callback_chat": resolved_callback_chat,
             }),
         )?;
         db(transaction.commit())?;
@@ -5316,6 +5354,122 @@ fn insert_event(
     Ok(connection.last_insert_rowid())
 }
 
+/// Hub-replicated task snapshot pushed from a peer node.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FederatedTaskRecord {
+    pub task_ref: String,
+    pub origin_host: String,
+    pub state: String,
+    pub updated_at: String,
+    pub payload_json: String,
+}
+
+impl Store {
+    const MAX_FEDERATED_TASKS: usize = 500;
+
+    /// Last-write-wins upsert of peer task snapshots into `federated_tasks`.
+    /// Local `tasks` rows always retain authority and are never shadowed.
+    pub fn upsert_federated_tasks(&self, records: &[FederatedTaskRecord]) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let now = model::now();
+        let mut connection = self.lock()?;
+        let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let mut ingested = 0usize;
+        for rec in records {
+            let task_ref = rec.task_ref.trim();
+            if task_ref.is_empty() {
+                continue;
+            }
+            let exists_locally: bool = db(transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)",
+                params![task_ref],
+                |row| row.get::<_, i64>(0),
+            ))? != 0;
+            if exists_locally {
+                continue;
+            }
+            let changed = db(transaction.execute(
+                "INSERT INTO federated_tasks (task_ref, origin_host, state, updated_at, payload_json, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(task_ref) DO UPDATE SET
+                   origin_host = excluded.origin_host,
+                   state = excluded.state,
+                   updated_at = excluded.updated_at,
+                   payload_json = excluded.payload_json,
+                   synced_at = excluded.synced_at
+                 WHERE excluded.updated_at >= federated_tasks.updated_at",
+                params![
+                    task_ref,
+                    rec.origin_host.trim(),
+                    rec.state.trim(),
+                    rec.updated_at.trim(),
+                    &rec.payload_json,
+                    &now,
+                ],
+            ))?;
+            ingested += changed;
+        }
+        let _ = transaction.execute(
+            "DELETE FROM federated_tasks WHERE task_ref IN (
+                SELECT task_ref FROM federated_tasks
+                ORDER BY updated_at DESC
+                LIMIT -1 OFFSET ?1
+            )",
+            params![Self::MAX_FEDERATED_TASKS as i64],
+        );
+        db(transaction.commit())?;
+        Ok(ingested)
+    }
+
+    pub fn list_federated_tasks(&self, state: &str, limit: usize) -> Result<Vec<FederatedTaskRecord>> {
+        let clause = match state {
+            "active" => "state IN ('QUEUED','RUNNING')",
+            "recent" => "state IN ('COMPLETED','FAILED','CANCELLED')",
+            _ => "1 = 1",
+        };
+        let connection = self.lock()?;
+        let mut statement = db(connection.prepare(&format!(
+            "SELECT task_ref, origin_host, state, updated_at, payload_json
+             FROM federated_tasks
+             WHERE {clause}
+             ORDER BY updated_at DESC
+             LIMIT ?1"
+        )))?;
+        let rows = db(statement.query_map(params![limit as i64], |row| {
+            Ok(FederatedTaskRecord {
+                task_ref: row.get(0)?,
+                origin_host: row.get(1)?,
+                state: row.get(2)?,
+                updated_at: row.get(3)?,
+                payload_json: row.get(4)?,
+            })
+        }))?;
+        db(rows.collect::<rusqlite::Result<Vec<_>>>())
+    }
+
+    pub fn get_federated_task(&self, task_ref: &str) -> Result<Option<FederatedTaskRecord>> {
+        let connection = self.lock()?;
+        db(connection
+            .query_row(
+                "SELECT task_ref, origin_host, state, updated_at, payload_json
+                 FROM federated_tasks WHERE task_ref = ?1",
+                params![task_ref],
+                |row| {
+                    Ok(FederatedTaskRecord {
+                        task_ref: row.get(0)?,
+                        origin_host: row.get(1)?,
+                        state: row.get(2)?,
+                        updated_at: row.get(3)?,
+                        payload_json: row.get(4)?,
+                    })
+                },
+            )
+            .optional())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5418,6 +5572,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert_eq!(task.provider, "pi");
@@ -5539,6 +5694,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         let exec_ref = "exe_retention_1";
@@ -5644,6 +5800,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
 
@@ -5769,6 +5926,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&task.task_ref, "exe_gate_1").unwrap());
@@ -5868,6 +6026,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&t_result.task_ref, "exe_rec_result").unwrap());
@@ -5896,6 +6055,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&t_agy.task_ref, "exe_rec_agy").unwrap());
@@ -5940,6 +6100,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&t_interrupted.task_ref, "exe_rec_fail").unwrap());
@@ -5985,6 +6146,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&t1.task_ref, "exe_t1").unwrap());
@@ -6044,6 +6206,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: true,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&t2.task_ref, "exe_t2").unwrap());
@@ -6085,6 +6248,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: true,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&t3.task_ref, "exe_t3").unwrap());
@@ -6216,6 +6380,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.needs_auto_title(&untitled.task_ref).unwrap());
@@ -6244,6 +6409,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert_eq!(explicit.title, "Orion-MicroFM Stage 4");
@@ -6263,6 +6429,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert_eq!(child.title, "Stage 4 热路径推理库");
@@ -6286,6 +6453,7 @@ value = 0.0
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&task.task_ref, "exe_retry_1").unwrap());

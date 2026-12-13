@@ -74,11 +74,12 @@ final class MemoryStoreTests: XCTestCase {
         )
 
         let before = MemoryInstructionMountService.checkMounts(homeDirectory: tempHome)
-        XCTAssertEqual(before.first(where: { $0.filename == "AGENTS.md" })?.state, .missingReference)
-        XCTAssertEqual(before.first(where: { $0.filename == "CLAUDE.md" })?.state, .fileMissing)
+        XCTAssertEqual(before.map(\.filename), ["AGENTS.md"])
+        XCTAssertEqual(before.first?.state, .missingReference)
 
         let repaired = try MemoryInstructionMountService.repairMounts(homeDirectory: tempHome)
         XCTAssertTrue(repaired.allSatisfy { $0.state == .mounted })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempHome.appendingPathComponent("CLAUDE.md").path))
 
         let agentsContent = try String(contentsOf: tempHome.appendingPathComponent("AGENTS.md"), encoding: .utf8)
         XCTAssertTrue(agentsContent.contains("# Existing AGENTS"))

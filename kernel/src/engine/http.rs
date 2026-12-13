@@ -424,8 +424,44 @@ fn list_tasks(
     let has_more = tasks.len() > PAGE;
     tasks.truncate(PAGE);
     let next_offset = has_more.then_some(offset + PAGE);
-    projection::task_page(store, &tasks, now, next_offset, has_more)
-        .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
+    let mut page = projection::task_page(store, &tasks, now, next_offset, has_more)
+        .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?;
+    if offset == 0 {
+        if let Ok(federated) = store.list_federated_tasks(state, PAGE) {
+            if !federated.is_empty() {
+                if let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) {
+                    let mut seen: std::collections::HashSet<String> = items
+                        .iter()
+                        .filter_map(|v| v.get("task_ref").and_then(Value::as_str).map(str::to_owned))
+                        .collect();
+                    for rec in federated {
+                        if seen.insert(rec.task_ref.clone()) {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&rec.payload_json) {
+                                items.push(parsed);
+                            }
+                        }
+                    }
+                    items.sort_by(|a, b| {
+                        let ts_b = b
+                            .pointer("/timestamps/last_progress_at")
+                            .and_then(Value::as_str)
+                            .or_else(|| b.pointer("/timestamps/updated_at").and_then(Value::as_str))
+                            .unwrap_or("");
+                        let ts_a = a
+                            .pointer("/timestamps/last_progress_at")
+                            .and_then(Value::as_str)
+                            .or_else(|| a.pointer("/timestamps/updated_at").and_then(Value::as_str))
+                            .unwrap_or("");
+                        ts_b.cmp(ts_a)
+                    });
+                    if items.len() > PAGE {
+                        items.truncate(PAGE);
+                    }
+                }
+            }
+        }
+    }
+    Ok(page)
 }
 
 fn task(
@@ -434,11 +470,22 @@ fn task(
     now: &str,
 ) -> std::result::Result<Value, (u16, &'static str)> {
     let task_ref = task_ref(arguments)?;
-    let task = store
+    if let Some(task) = store
         .get_task(&task_ref)
         .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?
-        .ok_or((404, "TASK_NOT_FOUND"))?;
-    projection::task_detail(store, &task, now).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
+    {
+        return projection::task_detail(store, &task, now)
+            .map_err(|_| (503, "PROJECTION_UNAVAILABLE"));
+    }
+    if let Some(rec) = store
+        .get_federated_task(&task_ref)
+        .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&rec.payload_json) {
+            return Ok(parsed);
+        }
+    }
+    Err((404, "TASK_NOT_FOUND"))
 }
 
 fn events(
@@ -476,10 +523,29 @@ fn activity(
     let query = projection::ActivityQueryArgs::from_arguments(arguments)?;
     let task_ref = query.task_ref;
     let execution_ref = query.execution_ref.as_str();
-    let task = store
+    let Some(task) = store
         .get_task(&task_ref)
         .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?
-        .ok_or((404, "TASK_NOT_FOUND"))?;
+    else {
+        if store
+            .get_federated_task(&task_ref)
+            .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?
+            .is_some()
+        {
+            return Ok(json!({
+                "schema_version": "1",
+                "observed_at": now,
+                "task_ref": task_ref,
+                "execution_ref": execution_ref,
+                "availability": "UNAVAILABLE",
+                "items": [],
+                "next_cursor": Value::Null,
+                "older_cursor": Value::Null,
+                "has_more": false,
+            }));
+        }
+        return Err((404, "TASK_NOT_FOUND"));
+    };
     let execution = store
         .execution_for_task(&task_ref, execution_ref)
         .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?;
@@ -711,6 +777,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: Some("strategy-dev".into()),
+                callback_chat: None,
             })
             .unwrap();
         assert_eq!(task.capsule_id.as_deref(), Some("strategy-dev"));

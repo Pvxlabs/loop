@@ -477,6 +477,9 @@ pub fn job_json(job: &model::JobRow, observed_at: &str) -> Value {
         "exit_code": job.exit_code,
         "cpu_pct": job.cpu_pct,
         "rss_bytes": job.rss_bytes,
+        "io_read_bps": job.io_read_bps,
+        "io_write_bps": job.io_write_bps,
+        "disk_io_bps": job.disk_io_bps,
         "elapsed_seconds": elapsed,
         "eta_seconds": eta_seconds,
         "command": job.command,
@@ -887,6 +890,9 @@ mod tests {
             on_complete_prompt: None,
             cpu_pct: None,
             rss_bytes: None,
+            io_read_bps: None,
+            io_write_bps: None,
+            disk_io_bps: None,
             started_at: model::now(),
             updated_at: model::now(),
             completed_at: None,
@@ -972,6 +978,7 @@ mod tests {
             pending_question: None,
             capsule_id: None,
             capsule_name: None,
+            callback_chat: None,
         };
         let block = summary_block(&task, &[row]);
         assert!(block.contains("[Managed Jobs Summary]"));

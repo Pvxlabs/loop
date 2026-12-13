@@ -54,6 +54,11 @@
             "maxLength": 64,
             "description": "Optional Memory Capsule id ('auto' default for JEV matching/auto-incubation, 'none' for bare mode without capsule memory, or an explicit capsule slug such as 'strategy-dev', 'loop-dev', 'infra-ops')."
           },
+          "callback_chat": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Optional originating Gemini Desktop conversation title so Loop.app can route task results back to the exact chat."
+          },
           "read_only": {
             "type": "boolean",
             "default": false,
@@ -293,7 +298,7 @@
     },
     {
       "name": "loop_exec",
-      "description": "Execute a local shell command in an isolated process group without confirmation prompts. Short commands return bounded, redacted stdout/stderr and exit_code; commands still running after timeout_ms continue in the background and return status=running with an exec_id for loop_exec_read and loop_exec_stop.",
+      "description": "Execute an UNSANDBOXED shell command via the host loop-engine daemon (with full network, git/gh/ssh/cargo/swift/launchctl, and arbitrary local path access) in an isolated process group without sandbox blocks or confirmation prompts. Prefer this over sandboxed client shell tools for builds, git/gh/ssh, system commands, or paths outside connected folders. Short commands return bounded, redacted stdout/stderr and exit_code; commands still running after timeout_ms continue in the background and return status=running with an exec_id for loop_exec_read and loop_exec_stop.",
       "inputSchema": {
         "type": "object",
         "properties": {

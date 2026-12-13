@@ -83,6 +83,8 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
     /// Resolved Memory Capsule identifier and display name.
     public var capsuleId: String? = nil
     public var capsuleName: String? = nil
+    /// Optional originating Gemini Desktop conversation title for callback routing.
+    public var callbackChat: String? = nil
     /// Whether the task runs under kernel-enforced read-only audit isolation (`LOOP_READONLY=1`).
     public var readOnly: Bool? = nil
 
@@ -132,6 +134,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         jobs: [ManagedJob] = [],
         capsuleId: String? = nil,
         capsuleName: String? = nil,
+        callbackChat: String? = nil,
         readOnly: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -179,6 +182,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         self.jobs = jobs
         self.capsuleId = capsuleId
         self.capsuleName = capsuleName
+        self.callbackChat = callbackChat
         self.readOnly = readOnly
     }
 
@@ -191,7 +195,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         case menuState, observationId, nativeConversation, codexUri, observationFreshness
         case observationLivenessReason, observationLivenessValidUntil
         case executionMode, tmuxSession, attachCommand, attachNewCommand
-        case parentTaskId, pendingQuestion, jobs, capsuleId, capsuleName, readOnly
+        case parentTaskId, pendingQuestion, jobs, capsuleId, capsuleName, callbackChat, readOnly
     }
 
     public init(from decoder: Decoder) throws {
@@ -247,6 +251,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         jobs = try c.decodeIfPresent([ManagedJob].self, forKey: .jobs) ?? []
         capsuleId = try? c.decodeIfPresent(String.self, forKey: .capsuleId)
         capsuleName = try? c.decodeIfPresent(String.self, forKey: .capsuleName)
+        callbackChat = try? c.decodeIfPresent(String.self, forKey: .callbackChat)
         readOnly = try? c.decodeIfPresent(Bool.self, forKey: .readOnly)
     }
 }
@@ -618,6 +623,45 @@ public struct CapsuleSkill: Codable, Identifiable, Sendable, Equatable {
     }
 }
 
+public struct ExternalSourceSpec: Codable, Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let kind: String
+    public let target: String
+    public var enabled: Bool
+    public let maxItems: Int
+
+    public init(
+        id: String,
+        label: String,
+        kind: String,
+        target: String,
+        enabled: Bool = true,
+        maxItems: Int = 4
+    ) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+        self.target = target
+        self.enabled = enabled
+        self.maxItems = maxItems
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, kind, target, enabled, maxItems
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "atom_rss"
+        target = try c.decodeIfPresent(String.self, forKey: .target) ?? ""
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        maxItems = try c.decodeIfPresent(Int.self, forKey: .maxItems) ?? 4
+    }
+}
+
 public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
     public static let maxSkillsPerCapsule = 6
 
@@ -643,6 +687,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
     public let mcps: [String]
     public let skillsAndRunbooks: [String]
     public let learnedSkills: [CapsuleSkill]
+    public let externalSources: [ExternalSourceSpec]
     public let routingHint: String
     public let keywords: [String]
     public let useCount: UInt64
@@ -661,6 +706,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
         mcps: [String] = [],
         skillsAndRunbooks: [String] = [],
         learnedSkills: [CapsuleSkill] = [],
+        externalSources: [ExternalSourceSpec] = [],
         routingHint: String = "",
         keywords: [String] = [],
         useCount: UInt64 = 0,
@@ -678,6 +724,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
         self.mcps = mcps
         self.skillsAndRunbooks = skillsAndRunbooks
         self.learnedSkills = learnedSkills
+        self.externalSources = externalSources
         self.routingHint = routingHint
         self.keywords = keywords
         self.useCount = useCount
@@ -688,7 +735,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, icon, origin, description, repos
-        case memoryProjects, mcps, skillsAndRunbooks, learnedSkills, routingHint, keywords, useCount, updatedAt
+        case memoryProjects, mcps, skillsAndRunbooks, learnedSkills, externalSources, routingHint, keywords, useCount, updatedAt
         case preferenceSignals, repoFacts
     }
 
@@ -704,6 +751,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
         mcps = try c.decodeIfPresent([String].self, forKey: .mcps) ?? []
         skillsAndRunbooks = try c.decodeIfPresent([String].self, forKey: .skillsAndRunbooks) ?? []
         learnedSkills = try c.decodeIfPresent([CapsuleSkill].self, forKey: .learnedSkills) ?? []
+        externalSources = try c.decodeIfPresent([ExternalSourceSpec].self, forKey: .externalSources) ?? []
         routingHint = try c.decodeIfPresent(String.self, forKey: .routingHint) ?? ""
         keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
         useCount = try c.decodeIfPresent(UInt64.self, forKey: .useCount) ?? 0
@@ -724,6 +772,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
         try c.encode(mcps, forKey: .mcps)
         try c.encode(skillsAndRunbooks, forKey: .skillsAndRunbooks)
         try c.encode(learnedSkills, forKey: .learnedSkills)
+        try c.encode(externalSources, forKey: .externalSources)
         try c.encode(routingHint, forKey: .routingHint)
         try c.encode(keywords, forKey: .keywords)
         try c.encode(useCount, forKey: .useCount)
@@ -1255,6 +1304,9 @@ public struct ManagedJob: Codable, Sendable, Equatable, Identifiable {
     public let exitCode: Int?
     public let cpuPct: Double?
     public let rssBytes: Int64?
+    public let ioReadBps: Double?
+    public let ioWriteBps: Double?
+    public let diskIoBps: Double?
     public let elapsedSeconds: Int?
     public let etaSeconds: Int?
     public let params: JSONValue?
@@ -1269,7 +1321,7 @@ public struct ManagedJob: Codable, Sendable, Equatable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case jobRef, name, command, cwd, state, pid, pgid, exitCode
-        case cpuPct, rssBytes, elapsedSeconds, etaSeconds, params, progress, metrics
+        case cpuPct, rssBytes, ioReadBps, ioWriteBps, diskIoBps, elapsedSeconds, etaSeconds, params, progress, metrics
         case expectedArtifacts, logPath, logTail, startedAt, updatedAt, completedAt
     }
 
@@ -1285,6 +1337,9 @@ public struct ManagedJob: Codable, Sendable, Equatable, Identifiable {
         exitCode = try container.decodeIfPresent(Int.self, forKey: .exitCode)
         cpuPct = try container.decodeIfPresent(Double.self, forKey: .cpuPct)
         rssBytes = try container.decodeIfPresent(Int64.self, forKey: .rssBytes)
+        ioReadBps = try container.decodeIfPresent(Double.self, forKey: .ioReadBps)
+        ioWriteBps = try container.decodeIfPresent(Double.self, forKey: .ioWriteBps)
+        diskIoBps = try container.decodeIfPresent(Double.self, forKey: .diskIoBps)
         elapsedSeconds = try container.decodeIfPresent(Int.self, forKey: .elapsedSeconds)
         etaSeconds = try container.decodeIfPresent(Int.self, forKey: .etaSeconds)
         params = try container.decodeIfPresent(JSONValue.self, forKey: .params)
@@ -1561,6 +1616,64 @@ extension ManagedJob {
     }
 
     public var rssText: String? { rssBytes.map(ManagedJob.formatBytes) }
+
+    /// Effective disk read throughput in bytes/sec (top-level field > progress/metrics fallback).
+    public var effectiveIoReadBps: Double? {
+        if let ioReadBps, ioReadBps.isFinite, ioReadBps >= 0 { return ioReadBps }
+        for dict in [progressObject, metricsObject].compactMap({ $0 }) {
+            for key in ["io_read_bps", "disk_read_bps", "read_bps"] {
+                if let v = dict[key]?.doubleValue, v.isFinite, v >= 0 { return v }
+            }
+            for key in ["io_read_mb_s", "disk_read_mb_s", "read_mb_s"] {
+                if let v = dict[key]?.doubleValue, v.isFinite, v >= 0 { return v * 1_048_576.0 }
+            }
+        }
+        return nil
+    }
+
+    /// Effective disk write throughput in bytes/sec (top-level field > progress/metrics fallback).
+    public var effectiveIoWriteBps: Double? {
+        if let ioWriteBps, ioWriteBps.isFinite, ioWriteBps >= 0 { return ioWriteBps }
+        for dict in [progressObject, metricsObject].compactMap({ $0 }) {
+            for key in ["io_write_bps", "disk_write_bps", "write_bps"] {
+                if let v = dict[key]?.doubleValue, v.isFinite, v >= 0 { return v }
+            }
+            for key in ["io_write_mb_s", "disk_write_mb_s", "write_mb_s"] {
+                if let v = dict[key]?.doubleValue, v.isFinite, v >= 0 { return v * 1_048_576.0 }
+            }
+        }
+        return nil
+    }
+
+    /// Effective total disk I/O throughput in bytes/sec.
+    public var effectiveDiskIoBps: Double? {
+        if let diskIoBps, diskIoBps.isFinite, diskIoBps >= 0 { return diskIoBps }
+        let read = effectiveIoReadBps
+        let write = effectiveIoWriteBps
+        if read != nil || write != nil {
+            return (read ?? 0) + (write ?? 0)
+        }
+        for dict in [progressObject, metricsObject].compactMap({ $0 }) {
+            for key in ["disk_io_bps", "io_bps"] {
+                if let v = dict[key]?.doubleValue, v.isFinite, v >= 0 { return v }
+            }
+            for key in ["disk_io_mb_s", "io_mb_s"] {
+                if let v = dict[key]?.doubleValue, v.isFinite, v >= 0 { return v * 1_048_576.0 }
+            }
+        }
+        return nil
+    }
+
+    public var diskIoText: String? {
+        effectiveDiskIoBps.map(ManagedJob.formatBytesPerSecond)
+    }
+
+    /// Compact R/W breakdown badge when both read and write rates are available.
+    public var diskIoBreakdownText: String? {
+        guard let read = effectiveIoReadBps, let write = effectiveIoWriteBps else { return nil }
+        return "R \(ManagedJob.formatCompactRate(read)) · W \(ManagedJob.formatCompactRate(write))"
+    }
+
     public var elapsedText: String? { elapsedSeconds.map(ManagedJob.formatElapsed) }
 
     /// Stable, sorted display rows for the Parameters/Metrics grids.
@@ -2081,6 +2194,24 @@ extension ManagedJob {
         if bytes < 1_048_576 { return String(format: "%.1f KB", value / 1024) }
         if bytes < 1_073_741_824 { return String(format: "%.1f MB", value / 1_048_576) }
         return String(format: "%.2f GB", value / 1_073_741_824)
+    }
+
+    public static func formatBytesPerSecond(_ bytesPerSec: Double) -> String {
+        let value = max(0, bytesPerSec)
+        if !value.isFinite { return "0 B/s" }
+        if value < 1024 { return String(format: "%.0f B/s", value) }
+        if value < 1_048_576 { return String(format: "%.1f KB/s", value / 1024.0) }
+        if value < 1_073_741_824 { return String(format: "%.1f MB/s", value / 1_048_576.0) }
+        return String(format: "%.2f GB/s", value / 1_073_741_824.0)
+    }
+
+    public static func formatCompactRate(_ bytesPerSec: Double) -> String {
+        let value = max(0, bytesPerSec)
+        if !value.isFinite { return "0B" }
+        if value < 1024 { return String(format: "%.0fB", value) }
+        if value < 1_048_576 { return String(format: "%.0fK", value / 1024.0) }
+        if value < 1_073_741_824 { return String(format: "%.1fM", value / 1_048_576.0) }
+        return String(format: "%.2fG", value / 1_073_741_824.0)
     }
 
     public static func formatElapsed(_ seconds: Int) -> String {

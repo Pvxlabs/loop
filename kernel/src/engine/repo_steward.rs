@@ -2318,6 +2318,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         let exec_ref = format!("exec_{}", task.task_ref);
@@ -2641,6 +2642,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&active_task.task_ref, "exec_active_1").unwrap());
@@ -2817,6 +2819,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         let exec_ref = "exec_e2e_hook";
@@ -3000,6 +3003,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&active.task_ref, "exec_concurrent_1").unwrap());

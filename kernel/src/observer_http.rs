@@ -1118,6 +1118,10 @@ fn serve_activity_stream(
 }
 fn serve_client(mut socket: TcpStream, guard: ActiveClient, call: Callback) {
     let audit = guard.0.audit;
+    // On macOS/BSD, sockets accepted from a non-blocking TcpListener inherit
+    // O_NONBLOCK; clear it before blocking reads/writes so BufReader never
+    // trips on transient EAGAIN and drops connections with 0 bytes (-1005).
+    let _ = socket.set_nonblocking(false);
     let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(copy) = socket.try_clone() else { return };

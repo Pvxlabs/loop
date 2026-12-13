@@ -71,8 +71,8 @@ struct SidebarView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    settingsGroup("执行与指令", items: [.instructions, .supervisor])
-                    settingsGroup("节点与网络", items: [.connection, .ssh, .devices])
+                    settingsGroup("执行与指令", items: [.instructions, .supervisor, .keys])
+                    settingsGroup("节点与网络", items: [.connection, .ssh])
                     settingsGroup("偏好设置", items: [.appearance, .shortcuts])
                 }
                 .padding(.horizontal, 6)

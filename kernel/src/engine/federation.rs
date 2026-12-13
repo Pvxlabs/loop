@@ -1322,6 +1322,123 @@ pub fn inject_node_property(registry: &mut Value) {
     }
 }
 
+fn remote_engine_bin_for_node(node: &NodeSpec) -> String {
+    if let Some(mcp_bin) = node.mcp_bin.as_deref() {
+        let trimmed = mcp_bin.trim();
+        if let Some(prefix) = trimmed.strip_suffix("loop-mcp") {
+            return format!("{prefix}loop-engine");
+        }
+    }
+    "/home/pvxlabs/.local/bin/loop-engine".to_owned()
+}
+
+fn collect_hub_sync_records(
+    store: &crate::engine::Store,
+) -> (Vec<crate::engine::store::FederatedTaskRecord>, String, bool) {
+    let now = model::now();
+    let active = store.list_tasks("active", 50, 0).unwrap_or_default();
+    let recent = store.list_tasks("recent", 50, 0).unwrap_or_default();
+    let has_active = !active.is_empty();
+    let mut seen = std::collections::HashSet::new();
+    let mut records = Vec::new();
+    let mut fingerprint = String::new();
+    for task in active.into_iter().chain(recent.into_iter()) {
+        if !seen.insert(task.task_ref.clone()) {
+            continue;
+        }
+        let Ok(detail) = crate::engine::projection::task_detail(store, &task, &now) else {
+            continue;
+        };
+        let Ok(payload_json) = serde_json::to_string(&detail) else {
+            continue;
+        };
+        fingerprint.push_str(&task.task_ref);
+        fingerprint.push('|');
+        fingerprint.push_str(&task.state);
+        fingerprint.push('|');
+        fingerprint.push_str(&task.updated_at);
+        fingerprint.push(';');
+        records.push(crate::engine::store::FederatedTaskRecord {
+            task_ref: task.task_ref,
+            origin_host: task.host,
+            state: task.state,
+            updated_at: task.updated_at,
+            payload_json,
+        });
+    }
+    (records, fingerprint, has_active)
+}
+
+/// Spawns a lightweight background pusher on non-Hub nodes (`air`, `imac`) that
+/// replicates local active/recent task snapshots into the 24/7 `p620` Hub's
+/// `federated_tasks` table over SSH, so every MonitorApp sees all nodes' tasks
+/// even when a laptop/Mac goes offline.
+pub fn spawn_hub_task_pusher(
+    store: Arc<crate::engine::Store>,
+    engine_config: Arc<config::EngineConfig>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if std::env::var("LOOP_HUB_SYNC_DISABLED").as_deref() == Ok("1") {
+        return None;
+    }
+    let fed = FederationConfig::from_engine_config(&engine_config);
+    if fed.local_node == "p620" {
+        return None;
+    }
+    let hub = fed.nodes.iter().find(|n| n.id == "p620")?.clone();
+    let ssh_target = hub.ssh_target.clone()?;
+    let remote_bin = remote_engine_bin_for_node(&hub);
+    let timeout_s = fed.connect_timeout_s.max(4);
+
+    std::thread::Builder::new()
+        .name("loop-hub-sync".into())
+        .spawn(move || {
+            let mut last_fingerprint = String::new();
+            while !stop.load(Ordering::Acquire) {
+                let (records, fingerprint, has_active) = collect_hub_sync_records(&store);
+                if !records.is_empty() && fingerprint != last_fingerprint {
+                    if let Ok(encoded) = serde_json::to_vec(&records) {
+                        let remote_cmd = format!("{remote_bin} --ingest-federated");
+                        if let Ok(mut child) = Command::new("ssh")
+                            .args([
+                                "-o",
+                                "BatchMode=yes",
+                                "-o",
+                                &format!("ConnectTimeout={timeout_s}"),
+                                "-o",
+                                "ControlMaster=auto",
+                                "-o",
+                                "ControlPersist=60",
+                                &ssh_target,
+                                &remote_cmd,
+                            ])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(&encoded);
+                            }
+                            if let Ok(status) = child.wait() {
+                                if status.success() {
+                                    last_fingerprint = fingerprint;
+                                }
+                            }
+                        }
+                    }
+                }
+                let sleep_ms: u64 = if has_active { 5_000 } else { 20_000 };
+                let mut waited = 0u64;
+                while waited < sleep_ms && !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    waited += 250;
+                }
+            }
+        })
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

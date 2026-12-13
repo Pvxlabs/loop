@@ -641,7 +641,7 @@ pub fn build_pi_argv_with_options(
     session_id: &str,
     read_only: bool,
 ) -> Vec<String> {
-    let mut argv = vec![config.pi_bin.clone()];
+    let mut argv = vec![config.resolve_pi_bin_live()];
     argv.push("--approve".into());
     let (clean_model, clean_effort) = model::split_model_effort(model);
     let (provider, cli_model) = model::pi_cli_model(clean_model);
@@ -4235,6 +4235,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&task.task_ref, "exe_1").unwrap());
@@ -4331,6 +4332,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&task.task_ref, "exe_1").unwrap());
@@ -4399,6 +4401,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: Some("none".into()),
+                callback_chat: None,
             })
             .unwrap();
 

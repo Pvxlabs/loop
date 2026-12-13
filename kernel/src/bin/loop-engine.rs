@@ -6,8 +6,9 @@
 #![forbid(unsafe_code)]
 use loop_decision_kernel::{
     engine::{
-        EngineConfig, Result, Store, cruise, exec_socket, external, http, job_watcher,
-        mcp_surface::Surface, scheduler::Scheduler, shell_exec, tmux, workspace_memory,
+        EngineConfig, Result, Store, cruise, exec_socket, external, federation, http, job_watcher,
+        mcp_surface::Surface, scheduler::Scheduler, shell_exec, store::FederatedTaskRecord, tmux,
+        workspace_memory,
     },
     observer_http,
 };
@@ -27,6 +28,7 @@ fn run() -> Result<()> {
     let mut port: Option<u16> = None;
     let mut print_token = false;
     let mut check = false;
+    let mut ingest_federated = false;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -41,6 +43,7 @@ fn run() -> Result<()> {
             }
             "--print-token" => print_token = true,
             "--check-providers" => check = true,
+            "--ingest-federated" => ingest_federated = true,
             _ => return Err("ENGINE_ARGUMENT_INVALID".into()),
         }
     }
@@ -57,6 +60,17 @@ fn run() -> Result<()> {
     }
     if check {
         return check_providers(&config);
+    }
+    if ingest_federated {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+            .map_err(|_| "FEDERATION_INGEST_STDIN_ERROR")?;
+        let records: Vec<FederatedTaskRecord> =
+            serde_json::from_str(&buf).map_err(|_| "FEDERATION_INGEST_JSON_INVALID")?;
+        let store = Store::open(&config.db_path)?.with_host(config.host.clone());
+        let ingested = store.upsert_federated_tasks(&records)?;
+        println!("{}", json!({ "ingested": ingested }));
+        return Ok(());
     }
     eprintln!(
         "loop-engine: host={} providers claude={} agy={} pi={}",
@@ -131,6 +145,7 @@ fn run() -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let cruise_watcher = cruise::spawn_idle_watcher(store.clone(), stop.clone());
+    let hub_pusher = federation::spawn_hub_task_pusher(store.clone(), config.clone(), stop.clone());
     let mut signals = Vec::new();
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signals.push(
@@ -142,6 +157,9 @@ fn run() -> Result<()> {
         thread::sleep(Duration::from_millis(200));
     }
     exec_server.stop();
+    if let Some(handle) = hub_pusher {
+        let _ = handle.join();
+    }
     let _ = cruise_watcher.join();
     if let Some(handle) = external {
         external::stop(handle);

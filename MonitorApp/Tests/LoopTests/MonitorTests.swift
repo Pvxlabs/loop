@@ -73,6 +73,8 @@ final class MonitorModelTests: XCTestCase {
             try XCTUnwrap(URL(string: "https://127.0.0.1:18789"))))
         XCTAssertTrue(ObserverEndpointPolicy.validates(
             try XCTUnwrap(URL(string: "https://p620:18789"))))
+        XCTAssertTrue(ObserverEndpointPolicy.validates(
+            try XCTUnwrap(URL(string: "http://127.0.0.1:18788"))))
         XCTAssertFalse(ObserverEndpointPolicy.validates(
             try XCTUnwrap(URL(string: "http://workstation-p620.tail691100.ts.net:18789"))))
         XCTAssertFalse(ObserverEndpointPolicy.validates(

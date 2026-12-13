@@ -1,7 +1,10 @@
 import SwiftUI
 
 struct SSHSettingsView: View {
+    @ObservedObject var monitor: MonitorStore
     @EnvironmentObject var dispatch: DispatchStore
+    @StateObject private var devices = DeviceConnectionStore()
+    @StateObject private var nodeService = NodeServiceController()
 
     @State private var modalOpen = false
     @State private var editingID: String?
@@ -18,8 +21,13 @@ struct SSHSettingsView: View {
     @State private var feedbackIsError = false
     @State private var lastProbe: HostProbeResult?
 
+    @State private var devicesExpanded = false
+    @State private var pairing: NearbyDevice?
+    @State private var forgetting: NearbyDevice?
+    @State private var pin = ""
+
     var body: some View {
-        LinearSettingsPage(title: "SSH 主机") {
+        LinearSettingsPage(title: "SSH 与设备") {
             HStack(spacing: 8) {
                 LinearPillButton(title: "同步配置", systemImage: "arrow.clockwise") {
                     dispatch.mergeDiscoveredSSHConfig()
@@ -99,9 +107,64 @@ struct SSHSettingsView: View {
                     .frame(height: 46)
                 }
             }
+
+            PairedDevicesSectionView(
+                monitor: monitor,
+                devices: devices,
+                nodeService: nodeService,
+                expanded: $devicesExpanded,
+                pairing: $pairing,
+                forgetting: $forgetting,
+                pin: $pin
+            )
         }
         .linearModal(isPresented: $modalOpen, onDismiss: { resetForm() }) {
             hostEditorModal
+        }
+        .linearModal(item: $pairing, onDismiss: {
+            pin = ""
+            devices.cancel()
+        }) { device in
+            PairDeviceModalView(
+                device: device,
+                monitor: monitor,
+                devices: devices,
+                pin: $pin,
+                onClose: {
+                    pin = ""
+                    devices.cancel()
+                    pairing = nil
+                }
+            )
+        }
+        .linearModal(item: $forgetting) { device in
+            ForgetDeviceModalView(
+                device: device,
+                monitor: monitor,
+                devices: devices,
+                onClose: { forgetting = nil }
+            )
+        }
+        .onChange(of: devices.connectedDeviceID) { _, id in
+            if let device = pairing, id == device.id {
+                pin = ""
+                pairing = nil
+            }
+        }
+        .task {
+            if monitor.linkedDeviceID != nil {
+                devicesExpanded = true
+            }
+            nodeService.refresh()
+            await devices.scan()
+        }
+        .task(id: devicesExpanded) {
+            guard devicesExpanded else { return }
+            while !Task.isCancelled {
+                nodeService.refresh()
+                await devices.scan()
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+            }
         }
     }
 

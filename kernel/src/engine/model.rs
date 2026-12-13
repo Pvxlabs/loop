@@ -40,8 +40,8 @@ pub const JOB_CANCELLED: &str = "CANCELLED";
 
 pub const JOB_COLUMNS: &str = "job_ref, task_ref, execution_ref, name, command, cwd, pid, pgid, \
      state, exit_code, log_path, params_json, progress_file, metrics_file, progress_json, \
-     metrics_json, expected_artifacts_json, on_complete_prompt, cpu_pct, rss_bytes, started_at, \
-     updated_at, completed_at";
+     metrics_json, expected_artifacts_json, on_complete_prompt, cpu_pct, rss_bytes, \
+     io_read_bps, io_write_bps, disk_io_bps, started_at, updated_at, completed_at";
 
 pub fn job_terminal(state: &str) -> bool {
     matches!(state, JOB_COMPLETED | JOB_FAILED | JOB_CANCELLED)
@@ -102,7 +102,7 @@ pub const TASK_COLUMNS: &str = "task_ref, workspace, project, title, host, provi
      effective_prompt, state, stage, queue_reason, priority, retry_required, created_at, \
      updated_at, started_at, last_progress_at, completed_at, cancel_requested_at, error_code, \
      error_message, result_status, result_text, parent_task_id, tmux_session, tmux_tag, \
-     execution_mode, continue_session, parent_session_id, pending_question, capsule_id, capsule_name";
+     execution_mode, continue_session, parent_session_id, pending_question, capsule_id, capsule_name, callback_chat";
 
 pub const EXEC_COLUMNS: &str = "execution_ref, task_ref, attempt, provider, provider_handle, \
      connection_generation, state, pid, started_at, completed_at, exit_code, cancel_requested, \
@@ -154,6 +154,8 @@ pub struct TaskRow {
     pub capsule_id: Option<String>,
     /// Human-readable Memory Capsule display name.
     pub capsule_name: Option<String>,
+    /// Optional originating Gemini Desktop conversation title for one-click/auto callback.
+    pub callback_chat: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +203,9 @@ pub struct JobRow {
     pub on_complete_prompt: Option<String>,
     pub cpu_pct: Option<f64>,
     pub rss_bytes: Option<i64>,
+    pub io_read_bps: Option<f64>,
+    pub io_write_bps: Option<f64>,
+    pub disk_io_bps: Option<f64>,
     pub started_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
@@ -335,6 +340,7 @@ pub fn task_from_row(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
         pending_question: row.get(30)?,
         capsule_id: row.get(31)?,
         capsule_name: row.get(32)?,
+        callback_chat: row.get(33)?,
     })
 }
 
@@ -381,9 +387,12 @@ pub fn job_from_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
         on_complete_prompt: row.get(17)?,
         cpu_pct: row.get(18)?,
         rss_bytes: row.get(19)?,
-        started_at: row.get(20)?,
-        updated_at: row.get(21)?,
-        completed_at: row.get(22)?,
+        io_read_bps: row.get(20)?,
+        io_write_bps: row.get(21)?,
+        disk_io_bps: row.get(22)?,
+        started_at: row.get(23)?,
+        updated_at: row.get(24)?,
+        completed_at: row.get(25)?,
     })
 }
 
@@ -844,6 +853,7 @@ mod tests {
             pending_question: None,
             capsule_id: None,
             capsule_name: None,
+            callback_chat: None,
         };
         let composed = compose_prompt("do work", Some(&parent));
         assert!(composed.starts_with("[Upstream Task Context: tsk_parent]"));

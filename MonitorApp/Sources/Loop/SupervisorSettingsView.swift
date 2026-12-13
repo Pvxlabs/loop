@@ -1,9 +1,131 @@
 import SwiftUI
 
-/// Linear-style Settings page for Loop's built-in Supervisor (TypeSafe AI JEV + OpenCode Go DeepSeek).
+/// Linear-style Settings page for Supervisor runtime controls (launch bar display,
+/// proactive background cruise, and local daemon MCP surface).
+struct SupervisorSettingsView: View {
+    @ObservedObject var store: MonitorStore
+    @EnvironmentObject var supervisor: SupervisorStore
+
+    private let cruiseFrequencies: [(label: String, value: String)] = [
+        ("仅手动", "manual"),
+        ("每小时", "hourly"),
+        ("每日", "daily"),
+    ]
+
+    private let cruiseThresholds: [Int] = [15, 30, 60, 120]
+
+    var body: some View {
+        LinearSettingsPage(title: "Supervisor") {
+            // MARK: - Composer Bar Usage Display
+            LinearSettingsSection("启动栏") {
+                LinearSettingsRow(
+                    title: "+ Loop 顶部横条",
+                    icon: "chart.bar"
+                ) {
+                    Menu {
+                        ForEach(SupervisorStore.UsagePlan.allCases) { plan in
+                            Button {
+                                supervisor.featuredUsagePlan = plan
+                            } label: {
+                                if supervisor.featuredUsagePlan == plan {
+                                    Label(plan.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(plan.displayName)
+                                }
+                            }
+                        }
+                    } label: {
+                        LinearMenuLabel(title: supervisor.featuredUsagePlan.displayName)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }
+            }
+
+            // MARK: - Proactive Cruise
+            LinearSettingsSection("后台巡航") {
+                LinearSettingsRow(
+                    title: "空闲静默启动",
+                    icon: "safari"
+                ) {
+                    Toggle("空闲静默启动", isOn: Binding(
+                        get: { store.cruiseConfig.autoIdleEnabled },
+                        set: { enabled in
+                            var next = store.cruiseConfig
+                            next.autoIdleEnabled = enabled
+                            Task { await store.updateCruiseConfig(next) }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(
+                    title: "巡航频率",
+                    icon: "clock.arrow.circlepath"
+                ) {
+                    HStack(spacing: 4) {
+                        ForEach(cruiseFrequencies, id: \.value) { item in
+                            LinearChoicePill(
+                                title: item.label,
+                                selected: store.cruiseConfig.frequency == item.value
+                            ) {
+                                var next = store.cruiseConfig
+                                next.frequency = item.value
+                                Task { await store.updateCruiseConfig(next) }
+                            }
+                        }
+                    }
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(
+                    title: "空闲阈值",
+                    icon: "hourglass"
+                ) {
+                    HStack(spacing: 4) {
+                        ForEach(cruiseThresholds, id: \.self) { minutes in
+                            LinearChoicePill(
+                                title: "\(minutes)m",
+                                selected: store.cruiseConfig.idleThresholdMinutes == minutes
+                            ) {
+                                var next = store.cruiseConfig
+                                next.idleThresholdMinutes = minutes
+                                Task { await store.updateCruiseConfig(next) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // MARK: - Local Daemon / MCP Info
+            LinearSettingsSection("本地守护") {
+                LinearSettingsRow(
+                    title: "MCP 工具",
+                    icon: "wrench.and.screwdriver",
+                    meta: "loop_supervisor_triage · loop_supervisor_run · loop_supervisor_supervise · loop_supervisor_usage",
+                    monoMeta: true,
+                    wrapMeta: true
+                ) {
+                    EmptyView()
+                }
+            }
+        }
+        .task {
+            await store.refreshCruise()
+        }
+    }
+}
+
+/// Linear-style Settings page for API Keys, provider connectivity, token budgets, and live CLI quotas.
 /// All API key edits, connectivity tests, deletions, and budget adjustments happen inside unified
 /// `LinearSettingsModal` dialogs so the main list stays calm and uncluttered.
-struct SupervisorSettingsView: View {
+struct KeysSettingsView: View {
     private enum ActiveModal: Identifiable {
         case jevKey
         case jevBudget
@@ -23,7 +145,6 @@ struct SupervisorSettingsView: View {
         case custom
     }
 
-    @ObservedObject var store: MonitorStore
     @EnvironmentObject var supervisor: SupervisorStore
 
     @State private var activeModal: ActiveModal?
@@ -38,14 +159,6 @@ struct SupervisorSettingsView: View {
     @State private var notice: String?
     @State private var noticeIsError = false
 
-    private let cruiseFrequencies: [(label: String, value: String)] = [
-        ("仅手动", "manual"),
-        ("每小时", "hourly"),
-        ("每日", "daily"),
-    ]
-
-    private let cruiseThresholds: [Int] = [15, 30, 60, 120]
-
     private let budgetPresets: [(label: String, value: UInt64)] = [
         ("5M", 5_000_000),
         ("10M", 10_000_000),
@@ -53,7 +166,7 @@ struct SupervisorSettingsView: View {
     ]
 
     var body: some View {
-        LinearSettingsPage(title: "Supervisor & Keys") {
+        LinearSettingsPage(title: "API Keys") {
             HStack(spacing: 8) {
                 if let notice {
                     Text(notice)
@@ -152,95 +265,8 @@ struct SupervisorSettingsView: View {
                 }
             }
 
-            // MARK: - Composer Bar Usage Display
-            LinearSettingsSection("启动栏") {
-                LinearSettingsRow(
-                    title: "+ Loop 顶部横条",
-                    icon: "chart.bar"
-                ) {
-                    Menu {
-                        ForEach(SupervisorStore.UsagePlan.allCases) { plan in
-                            Button {
-                                supervisor.featuredUsagePlan = plan
-                            } label: {
-                                if supervisor.featuredUsagePlan == plan {
-                                    Label(plan.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(plan.displayName)
-                                }
-                            }
-                        }
-                    } label: {
-                        LinearMenuLabel(title: supervisor.featuredUsagePlan.displayName)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                }
-            }
-
-            // MARK: - Proactive Cruise
-            LinearSettingsSection("后台巡航") {
-                LinearSettingsRow(
-                    title: "空闲静默启动",
-                    icon: "safari"
-                ) {
-                    Toggle("空闲静默启动", isOn: Binding(
-                        get: { store.cruiseConfig.autoIdleEnabled },
-                        set: { enabled in
-                            var next = store.cruiseConfig
-                            next.autoIdleEnabled = enabled
-                            Task { await store.updateCruiseConfig(next) }
-                        }
-                    ))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-
-                LinearSettingsDivider(inset: 54)
-
-                LinearSettingsRow(
-                    title: "巡航频率",
-                    icon: "clock.arrow.circlepath"
-                ) {
-                    HStack(spacing: 4) {
-                        ForEach(cruiseFrequencies, id: \.value) { item in
-                            LinearChoicePill(
-                                title: item.label,
-                                selected: store.cruiseConfig.frequency == item.value
-                            ) {
-                                var next = store.cruiseConfig
-                                next.frequency = item.value
-                                Task { await store.updateCruiseConfig(next) }
-                            }
-                        }
-                    }
-                }
-
-                LinearSettingsDivider(inset: 54)
-
-                LinearSettingsRow(
-                    title: "空闲阈值",
-                    icon: "hourglass"
-                ) {
-                    HStack(spacing: 4) {
-                        ForEach(cruiseThresholds, id: \.self) { minutes in
-                            LinearChoicePill(
-                                title: "\(minutes)m",
-                                selected: store.cruiseConfig.idleThresholdMinutes == minutes
-                            ) {
-                                var next = store.cruiseConfig
-                                next.idleThresholdMinutes = minutes
-                                Task { await store.updateCruiseConfig(next) }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // MARK: - Local Daemon / MCP Info
-            LinearSettingsSection("本地守护") {
+            // MARK: - Credential File
+            LinearSettingsSection("凭据存储") {
                 LinearSettingsRow(
                     title: "凭据文件",
                     icon: "lock.doc",
@@ -250,16 +276,6 @@ struct SupervisorSettingsView: View {
                     Text("chmod 600")
                         .font(DS.Font.mono(10.5))
                         .foregroundStyle(DS.Palette.success)
-                }
-                LinearSettingsDivider(inset: 54)
-                LinearSettingsRow(
-                    title: "MCP 工具",
-                    icon: "wrench.and.screwdriver",
-                    meta: "loop_supervisor_triage · loop_supervisor_run · loop_supervisor_supervise · loop_supervisor_usage",
-                    monoMeta: true,
-                    wrapMeta: true
-                ) {
-                    EmptyView()
                 }
             }
         }
@@ -294,7 +310,6 @@ struct SupervisorSettingsView: View {
         .task {
             supervisor.loadFromDisk()
             await supervisor.refreshUsage(forceAgy: false)
-            await store.refreshCruise()
         }
     }
 

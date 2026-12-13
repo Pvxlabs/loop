@@ -1458,9 +1458,20 @@ fn build_external_anchor_tokens(
     recent_entries: &[String],
 ) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
+    let mut ascii_keyword_count = 0usize;
     for kw in capsule.keywords.iter().chain(capsule.repos.iter()) {
         for tok in tokenize_terms(kw) {
             if tok.chars().count() >= 3 {
+                if tok.is_ascii() {
+                    ascii_keyword_count += 1;
+                }
+                tokens.insert(tok);
+            }
+        }
+    }
+    for skill in &capsule.skills_and_runbooks {
+        for tok in tokenize_terms(&clip_chars(skill, 300)) {
+            if tok.chars().count() >= 4 {
                 tokens.insert(tok);
             }
         }
@@ -1479,65 +1490,65 @@ fn build_external_anchor_tokens(
             }
         }
     }
-    // Domain-specific microstructure / execution anchors for strategy-dev.
-    if capsule.id == "strategy-dev" {
-        for kw in [
-            "orderbook",
-            "microstructure",
-            "liquidity",
-            "volatility",
-            "imbalance",
-            "execution",
-            "slippage",
-            "latency",
-            "websocket",
-            "futures",
-            "perp",
-            "funding",
-            "hawkes",
-            "spread",
-            "maker",
-            "rate-limit",
-            "margin",
-            "tick",
-        ] {
-            tokens.insert(kw.to_owned());
-        }
-    } else if capsule.id == "loop-dev" {
-        for kw in [
-            "agent",
-            "mcp",
-            "rust",
-            "swiftui",
-            "orchestration",
-            "memory",
-            "workflow",
-            "sandbox",
-            "cli",
-            "harness",
-            "tool-use",
-            "multi-agent",
-        ] {
-            tokens.insert(kw.to_owned());
-        }
-    } else if capsule.id == "infra-ops" {
-        for kw in [
-            "linux",
-            "kernel",
-            "nvme",
-            "simd",
-            "avx2",
-            "cache",
-            "latency",
-            "ebpf",
-            "flamegraph",
-            "systemd",
-            "tcp",
-            "memory",
-            "swap",
-            "profiling",
-        ] {
-            tokens.insert(kw.to_owned());
+    // Non-destructive fallback ONLY for legacy on-disk builtin capsules whose
+    // JSON `keywords` predates rich English anchor terms. New/edited capsules
+    // drive external signal scoring purely from their JSON configuration.
+    if ascii_keyword_count < 6 {
+        let legacy_defaults: &[&str] = match capsule.id.as_str() {
+            "strategy-dev" => &[
+                "orderbook",
+                "microstructure",
+                "liquidity",
+                "volatility",
+                "imbalance",
+                "execution",
+                "slippage",
+                "latency",
+                "websocket",
+                "futures",
+                "perp",
+                "funding",
+                "hawkes",
+                "spread",
+                "maker",
+                "rate-limit",
+                "margin",
+                "tick",
+            ],
+            "loop-dev" => &[
+                "agent",
+                "mcp",
+                "rust",
+                "swiftui",
+                "orchestration",
+                "memory",
+                "workflow",
+                "sandbox",
+                "cli",
+                "harness",
+                "tool-use",
+                "multi-agent",
+            ],
+            "infra-ops" => &[
+                "linux",
+                "kernel",
+                "nvme",
+                "simd",
+                "avx2",
+                "cache",
+                "latency",
+                "ebpf",
+                "flamegraph",
+                "systemd",
+                "tcp",
+                "memory",
+                "swap",
+                "profiling",
+            ],
+            _ => &[],
+        };
+        for kw in legacy_defaults {
+            tokens.insert((*kw).to_owned());
         }
     }
     tokens

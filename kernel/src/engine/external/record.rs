@@ -64,6 +64,7 @@ pub fn task_row(session: &ExternalSessionRow) -> TaskRow {
         pending_question: None,
         capsule_id: None,
         capsule_name: None,
+        callback_chat: None,
     }
 }
 

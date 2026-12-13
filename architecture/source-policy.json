@@ -2076,6 +2076,9 @@
   "MonitorApp/Sources/Loop/FlywheelView.swift": {
    "role": "ui"
   },
+  "MonitorApp/Sources/Loop/GeminiReviewHandoff.swift": {
+   "role": "ui"
+  },
   "MonitorApp/Sources/Loop/GitWorktreeService.swift": {
    "role": "ui"
   },

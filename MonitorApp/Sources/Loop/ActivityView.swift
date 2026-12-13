@@ -3,6 +3,112 @@ import Combine
 import SwiftUI
 @preconcurrency import MarkdownUI
 
+/// Pure layout contract governing which turn hosts the inline `loop-exp` experiment card
+/// and exactly where it sits relative to `executionGroup` and `liveStatus`.
+enum ActivityInlineExperimentLayout {
+    struct TurnInput: Equatable {
+        let id: String
+        let jobRefs: [String]
+    }
+
+    enum EntryKind: Equatable {
+        case user(String)
+        case executionGroup(String)
+        case assistant(String)
+
+        var id: String {
+            switch self {
+            case .user(let id), .executionGroup(let id), .assistant(let id):
+                return id
+            }
+        }
+    }
+
+    enum RowKind: Equatable {
+        case entry(EntryKind)
+        case fallbackSummary
+        case pendingQuestion
+        case inlineExperiment(turnID: String)
+        case liveStatus
+        case emptyPlaceholder
+    }
+
+    /// Resolves which turn owns the inline experiment card.
+    /// Returns `nil` when there are no first-class `loop-exp` experiments.
+    static func targetTurnID(turns: [TurnInput], experiments: [ManagedJob]) -> String? {
+        guard !experiments.isEmpty, !turns.isEmpty else { return nil }
+        let expRefs = Set(experiments.map(\.jobRef))
+        if let matching = turns.last(where: { turn in
+            turn.jobRefs.contains(where: { expRefs.contains($0) })
+        }) {
+            return matching.id
+        }
+        return turns.last?.id
+    }
+
+    /// Computes the deterministic row order inside one turn section, used both by
+    /// `ActivityContentView.flattenRows` reasoning and unit regression tests.
+    /// Places the inline experiment card immediately below the user prompt (and strictly
+    /// above `Thought...` / `executionGroup` / assistant output) so it stays prominent
+    /// both while running and after the turn finishes.
+    static func resolvedTurnRowOrder(
+        turnID: String,
+        isRunning: Bool,
+        entries: [EntryKind],
+        hasFallbackSummary: Bool,
+        hasPendingQuestion: Bool,
+        hasLiveStatus: Bool,
+        isTargetTurnForExperiments: Bool
+    ) -> [RowKind] {
+        let firstUserID: String? = entries.first(where: {
+            if case .user = $0 { return true }
+            return false
+        })?.id
+
+        var rows: [RowKind] = []
+        var insertedInlineExperiment = false
+
+        if isTargetTurnForExperiments && firstUserID == nil {
+            rows.append(.inlineExperiment(turnID: turnID))
+            insertedInlineExperiment = true
+        }
+
+        for entry in entries {
+            rows.append(.entry(entry))
+            if isTargetTurnForExperiments,
+               !insertedInlineExperiment,
+               let firstUserID,
+               entry.id == firstUserID {
+                rows.append(.inlineExperiment(turnID: turnID))
+                insertedInlineExperiment = true
+            }
+        }
+
+        if hasFallbackSummary {
+            rows.append(.fallbackSummary)
+        }
+
+        if hasPendingQuestion {
+            rows.append(.pendingQuestion)
+        }
+
+        if isTargetTurnForExperiments && !insertedInlineExperiment {
+            rows.append(.inlineExperiment(turnID: turnID))
+            insertedInlineExperiment = true
+        }
+
+        if isRunning && hasLiveStatus {
+            rows.append(.liveStatus)
+        }
+
+        if entries.isEmpty && !isRunning && !hasFallbackSummary && !insertedInlineExperiment {
+            rows.append(.emptyPlaceholder)
+        }
+
+        return rows
+    }
+}
+
 struct ActivityView: View, Equatable {
     let turns: [ObservedTask]
     let threadIdentity: String
@@ -12,6 +118,11 @@ struct ActivityView: View, Equatable {
     let onAnswerQuestion: ((ObservedTask, String) async throws -> Void)?
     let onSendFollowUp: ((ObservedTask, String) async -> Void)?
     let onRetryTurn: ((ObservedTask) -> Void)?
+    let jobs: [ManagedJob]
+    let selectedExperimentRef: Binding<String?>?
+    private let selectedExperimentRefSnapshot: String?
+    let onCancelJob: (@MainActor (ManagedJob) async -> String?)?
+    let onAnnotateVerdict: (@MainActor (ManagedJob, String) async -> String?)?
 
     init(
         turns: [ObservedTask],
@@ -21,7 +132,11 @@ struct ActivityView: View, Equatable {
         pendingFollowUp: PendingFollowUp? = nil,
         onAnswerQuestion: ((ObservedTask, String) async throws -> Void)? = nil,
         onSendFollowUp: ((ObservedTask, String) async -> Void)? = nil,
-        onRetryTurn: ((ObservedTask) -> Void)? = nil
+        onRetryTurn: ((ObservedTask) -> Void)? = nil,
+        jobs: [ManagedJob] = [],
+        selectedExperimentRef: Binding<String?>? = nil,
+        onCancelJob: (@MainActor (ManagedJob) async -> String?)? = nil,
+        onAnnotateVerdict: (@MainActor (ManagedJob, String) async -> String?)? = nil
     ) {
         let resolvedTurns = turns.isEmpty ? [] : turns
         self.turns = resolvedTurns
@@ -32,6 +147,11 @@ struct ActivityView: View, Equatable {
         self.onAnswerQuestion = onAnswerQuestion
         self.onSendFollowUp = onSendFollowUp
         self.onRetryTurn = onRetryTurn
+        self.jobs = jobs
+        self.selectedExperimentRef = selectedExperimentRef
+        self.selectedExperimentRefSnapshot = selectedExperimentRef?.wrappedValue
+        self.onCancelJob = onCancelJob
+        self.onAnnotateVerdict = onAnnotateVerdict
     }
 
     /// Backwards-compatible single-task initializer for tests and standalone views.
@@ -43,6 +163,8 @@ struct ActivityView: View, Equatable {
         guard lhs.threadIdentity == rhs.threadIdentity,
               lhs.turnMetaRevision == rhs.turnMetaRevision,
               lhs.pendingFollowUp == rhs.pendingFollowUp,
+              lhs.jobs == rhs.jobs,
+              lhs.selectedExperimentRefSnapshot == rhs.selectedExperimentRefSnapshot,
               lhs.turns.count == rhs.turns.count else { return false }
         for (l, r) in zip(lhs.turns, rhs.turns) {
             let same = l.taskRef == r.taskRef &&
@@ -57,6 +179,7 @@ struct ActivityView: View, Equatable {
                 l.pendingQuestion == r.pendingQuestion &&
                 l.executionState == r.executionState &&
                 l.codexRunning == r.codexRunning &&
+                l.jobs == r.jobs &&
                 l.timestamps.updatedAt == r.timestamps.updatedAt &&
                 l.timestamps.lastProgressAt == r.timestamps.lastProgressAt &&
                 l.timestamps.completedAt == r.timestamps.completedAt &&
@@ -72,9 +195,13 @@ struct ActivityView: View, Equatable {
             turns: turns,
             threadIdentity: threadIdentity,
             service: service,
+            jobs: jobs,
+            selectedExperimentRef: selectedExperimentRef,
             onAnswerQuestion: onAnswerQuestion,
             onSendFollowUp: onSendFollowUp,
-            onRetryTurn: onRetryTurn
+            onRetryTurn: onRetryTurn,
+            onCancelJob: onCancelJob,
+            onAnnotateVerdict: onAnnotateVerdict
         )
     }
 }
@@ -198,6 +325,7 @@ private enum FlattenedTranscriptRow: Identifiable {
     )
     case fallbackSummary(id: String, section: RenderedTurnSection, summary: String, isTurnStart: Bool)
     case pendingQuestion(id: String, section: RenderedTurnSection, question: PendingQuestion, isTurnStart: Bool)
+    case inlineExperiment(id: String, experiments: [ManagedJob], isTurnStart: Bool)
     case liveStatus(id: String, plan: TaskPlanSnapshot?, statusText: String, isTurnStart: Bool)
     case emptyPlaceholder(id: String, text: String, isTurnStart: Bool)
     case pendingFollowUp(PendingFollowUp)
@@ -209,6 +337,7 @@ private enum FlattenedTranscriptRow: Identifiable {
         case .entry(let id, _, _, _, _, _, _, _): return id
         case .fallbackSummary(let id, _, _, _): return id
         case .pendingQuestion(let id, _, _, _): return id
+        case .inlineExperiment(let id, _, _): return id
         case .liveStatus(let id, _, _, _): return id
         case .emptyPlaceholder(let id, _, _): return id
         case .pendingFollowUp(let p): return "pending:\(p.id)"
@@ -222,6 +351,7 @@ private enum FlattenedTranscriptRow: Identifiable {
              .entry(_, _, _, _, _, _, _, let start),
              .fallbackSummary(_, _, _, let start),
              .pendingQuestion(_, _, _, let start),
+             .inlineExperiment(_, _, let start),
              .liveStatus(_, _, _, let start),
              .emptyPlaceholder(_, _, let start):
             return start ? 8 : 0
@@ -235,9 +365,13 @@ private struct ActivityContentView: View {
     let turns: [ObservedTask]
     let threadIdentity: String
     let service: (any ActivityServing)?
+    let jobs: [ManagedJob]
+    let selectedExperimentRef: Binding<String?>?
     let onAnswerQuestion: ((ObservedTask, String) async throws -> Void)?
     let onSendFollowUp: ((ObservedTask, String) async -> Void)?
     let onRetryTurn: ((ObservedTask) -> Void)?
+    let onCancelJob: (@MainActor (ManagedJob) async -> String?)?
+    let onAnnotateVerdict: (@MainActor (ManagedJob, String) async -> String?)?
 
     @StateObject private var coordinator = ThreadActivityCoordinator()
     @ObservedObject private var turnMetaStore = ConversationTurnStore.shared
@@ -257,10 +391,34 @@ private struct ActivityContentView: View {
     @State private var unfoldedGroupIDs: Set<String> = []
     @State private var expandedThoughtIDs: Set<String> = []
     @State private var expandedPlanTurnIDs: Set<String> = []
+    @State private var localSelectedExperimentRef: String?
     @State private var cachedSections: [RenderedTurnSection] = []
     @State private var cachedBuildKey: String = ""
     @State private var cachedTurnRefsKey: String = ""
     @State private var lastTurnCount: Int = 0
+
+    private var effectiveJobs: [ManagedJob] {
+        if !jobs.isEmpty { return jobs }
+        var byRef: [String: ManagedJob] = [:]
+        var order: [String] = []
+        for turn in turns {
+            for job in turn.jobs {
+                if byRef[job.jobRef] == nil {
+                    order.append(job.jobRef)
+                }
+                byRef[job.jobRef] = job
+            }
+        }
+        return order.compactMap { byRef[$0] }
+    }
+
+    private var experimentJobs: [ManagedJob] {
+        ManagedExperimentSelection.experimentJobs(from: effectiveJobs)
+    }
+
+    private var effectiveSelectedExperimentBinding: Binding<String?> {
+        selectedExperimentRef ?? $localSelectedExperimentRef
+    }
 
     static func isTerminal(_ task: ObservedTask) -> Bool {
         let terminalStates = ["COMPLETED", "FAILED", "CANCELLED", "STOPPED"]
@@ -466,6 +624,17 @@ private struct ActivityContentView: View {
 
     private func flattenRows(from sections: [RenderedTurnSection]) -> [FlattenedTranscriptRow] {
         var rows: [FlattenedTranscriptRow] = []
+        let experiments = experimentJobs
+        let targetExperimentTurnID = ActivityInlineExperimentLayout.targetTurnID(
+            turns: sections.map {
+                ActivityInlineExperimentLayout.TurnInput(
+                    id: $0.id,
+                    jobRefs: $0.turn.jobs.map(\.jobRef)
+                )
+            },
+            experiments: experiments
+        )
+
         for (turnIndex, section) in sections.enumerated() {
             var needsTurnGap = turnIndex > 0
             func consumeTurnGap() -> Bool {
@@ -474,8 +643,15 @@ private struct ActivityContentView: View {
                 return value
             }
 
+            let isTargetTurnForExperiments = !experiments.isEmpty && section.id == targetExperimentTurnID
+            var insertedInlineExperiment = false
+
             let entries = section.transcript.entries
             let lastEntryID = entries.last?.id
+            let firstUserID: String? = entries.first(where: {
+                if case .user = $0 { return true }
+                return false
+            })?.id
             let lastGroupID: String? = entries.last(where: {
                 if case .executionGroup = $0 { return true }
                 return false
@@ -509,6 +685,15 @@ private struct ActivityContentView: View {
                 ))
             }
 
+            if isTargetTurnForExperiments && firstUserID == nil {
+                rows.append(.inlineExperiment(
+                    id: "\(section.id)::inline-experiments",
+                    experiments: experiments,
+                    isTurnStart: consumeTurnGap()
+                ))
+                insertedInlineExperiment = true
+            }
+
             for (index, entry) in entries.enumerated() {
                 let prevWasAssistant: Bool = {
                     guard index > 0 else { return false }
@@ -532,6 +717,17 @@ private struct ActivityContentView: View {
                         feed: feed,
                         isTurnStart: consumeTurnGap()
                     ))
+                }
+                if isTargetTurnForExperiments,
+                   !insertedInlineExperiment,
+                   let firstUserID,
+                   entry.id == firstUserID {
+                    rows.append(.inlineExperiment(
+                        id: "\(section.id)::inline-experiments",
+                        experiments: experiments,
+                        isTurnStart: consumeTurnGap()
+                    ))
+                    insertedInlineExperiment = true
                 }
             }
 
@@ -586,6 +782,15 @@ private struct ActivityContentView: View {
                 }
             }
 
+            if isTargetTurnForExperiments && !insertedInlineExperiment {
+                rows.append(.inlineExperiment(
+                    id: "\(section.id)::inline-experiments",
+                    experiments: experiments,
+                    isTurnStart: consumeTurnGap()
+                ))
+                insertedInlineExperiment = true
+            }
+
             if section.isRunning {
                 let waitingForUser = section.turn.stage == "WAITING_INPUT" || section.turn.pendingQuestion != nil
                 if !waitingForUser || section.turn.pendingQuestion == nil {
@@ -613,7 +818,7 @@ private struct ActivityContentView: View {
                 }
             }
 
-            if entries.isEmpty && section.notice == nil && !section.isRunning && section.turn.exactResult == nil {
+            if entries.isEmpty && section.notice == nil && !section.isRunning && section.turn.exactResult == nil && !insertedInlineExperiment {
                 let placeholder = (section.feed?.loading == true) ? "正在加载对话记录…" : "暂无对话输出。"
                 rows.append(.emptyPlaceholder(
                     id: "\(section.id)::empty",
@@ -762,7 +967,8 @@ private struct ActivityContentView: View {
                         latestTurn: turns.last ?? section.turn,
                         threadIdentity: threadIdentity,
                         turnCount: turns.count,
-                        replyText: summary
+                        replyText: summary,
+                        turns: turns
                     )
                 },
                 onRetry: (!section.turn.isExternalSession && !section.isRunning && onRetryTurn != nil)
@@ -784,6 +990,15 @@ private struct ActivityContentView: View {
                     _ = try await DispatchClient.sendInput(target: target, taskRef: section.turn.taskRef, input: answer)
                 }
             }
+
+        case .inlineExperiment(_, let experiments, _):
+            InlineExperimentCardView(
+                experiments: experiments,
+                selectedExperimentRef: effectiveSelectedExperimentBinding,
+                contentWidth: contentWidth,
+                onCancel: onCancelJob,
+                onAnnotateVerdict: onAnnotateVerdict
+            )
 
         case .liveStatus(_, let plan, let statusText, _):
             LivePlanProgressView(plan: plan, statusText: statusText)
@@ -911,7 +1126,8 @@ private struct ActivityContentView: View {
                         latestTurn: turns.last ?? turn,
                         threadIdentity: threadIdentity,
                         turnCount: turns.count,
-                        replyText: text
+                        replyText: text,
+                        turns: turns
                     )
                 },
                 onRetry: (!turn.isExternalSession && !section.isRunning && onRetryTurn != nil)
@@ -1003,7 +1219,8 @@ private struct ActivityContentView: View {
                         latestTurn: turns.last ?? section.turn,
                         threadIdentity: threadIdentity,
                         turnCount: turns.count,
-                        replyText: summary
+                        replyText: summary,
+                        turns: turns
                     )
                 },
                 onRetry: (!section.turn.isExternalSession && !section.isRunning && onRetryTurn != nil)
@@ -1919,7 +2136,7 @@ private struct AssistantMessageView: View {
                         AssistantIconActionButton(
                             systemImage: sentFlash ? "checkmark" : "sparkles",
                             active: sentFlash,
-                            help: "发给 Gemini"
+                            help: "发回 Gemini（按住 ⌥ 只贴不发）"
                         ) {
                             onSendToGemini()
                             sentFlash = true

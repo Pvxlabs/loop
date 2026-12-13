@@ -639,6 +639,28 @@ struct FlywheelDashboardView: View {
                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(DS.Palette.border, lineWidth: 0.8))
                 .disabled(isLearning)
 
+                Button {
+                    _ = GeminiReviewHandoff.sendToGemini(proposal)
+                    copiedText = "提案 → Gemini"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                        if copiedText == "提案 → Gemini" { copiedText = nil }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text("Gemini 审查")
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(DS.Font.mono(9.5, weight: .medium))
+                .foregroundStyle(DS.Palette.textPrimary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 5).fill(DS.Palette.surfaceSecondary))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(DS.Palette.border, lineWidth: 0.8))
+                .help("复制提案上下文并切到 Gemini（⌘V 粘贴审查）")
+
                 Button("采纳并进入实验") {
                     adoptCruiseProposal(proposal)
                 }

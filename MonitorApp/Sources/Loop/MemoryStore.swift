@@ -1142,12 +1142,12 @@ enum MemoryMarkdownCodec {
     }
 }
 
-// MARK: - Instruction Mount Service (~/AGENTS.md & ~/CLAUDE.md)
+// MARK: - Instruction Mount Service (~/AGENTS.md)
 
 enum MemoryInstructionMountService {
     static let startMarker = "<!-- loop-shared-memory:start -->"
     static let endMarker = "<!-- loop-shared-memory:end -->"
-    static let filenames = ["AGENTS.md", "CLAUDE.md"]
+    static let filenames = ["AGENTS.md"]
 
     static let managedBlock = """
     <!-- loop-shared-memory:start -->

@@ -367,6 +367,16 @@ impl MemoryCapsule {
             })
             .collect();
     }
+
+    /// Return configured Outer Loop external sources, falling back to built-in
+    /// defaults only for legacy on-disk capsules that predate `external_sources`.
+    pub fn effective_external_sources(&self) -> Vec<ExternalSourceSpec> {
+        if !self.external_sources.is_empty() {
+            self.external_sources.clone()
+        } else {
+            default_external_sources_for_capsule(&self.id)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -637,7 +647,10 @@ pub fn list_capsules_page_with_workspaces(
     let items = ensure_builtin_capsules(root)?;
     let enriched: Vec<CapsulePageItem> = items
         .into_iter()
-        .map(|capsule| {
+        .map(|mut capsule| {
+            if capsule.external_sources.is_empty() {
+                capsule.external_sources = capsule.effective_external_sources();
+            }
             let repo_facts = probe_repo_facts_for_capsule(&capsule, known_workspaces);
             CapsulePageItem {
                 capsule,
@@ -775,7 +788,7 @@ pub fn upsert_capsule(root: &Path, input: MemoryCapsule) -> Result<MemoryCapsule
     };
 
     let external_sources = if !input.external_sources.is_empty() {
-        input.external_sources
+        normalize_external_source_list(input.external_sources)
     } else if let Some(ref prev) = existing {
         prev.external_sources.clone()
     } else {
@@ -1848,6 +1861,183 @@ pub fn delete_capsule_skill(
     Ok(cap)
 }
 
+pub const ALLOWED_EXTERNAL_SOURCE_KINDS: [&str; 3] = ["arxiv", "github_commits", "atom_rss"];
+
+/// Normalize and validate a single Outer Loop `ExternalSourceSpec`.
+pub fn normalize_external_source(spec: ExternalSourceSpec) -> Result<ExternalSourceSpec> {
+    let kind = spec.kind.trim().to_ascii_lowercase();
+    if !ALLOWED_EXTERNAL_SOURCE_KINDS.contains(&kind.as_str()) {
+        return Err(format!("EXTERNAL_SOURCE_KIND_INVALID:{kind}"));
+    }
+    let target = spec.target.trim().to_owned();
+    if target.is_empty() {
+        return Err("EXTERNAL_SOURCE_TARGET_REQUIRED".into());
+    }
+    if kind == "atom_rss" && !target.starts_with("https://") {
+        return Err("EXTERNAL_SOURCE_HTTPS_REQUIRED".into());
+    }
+    let label = {
+        let trimmed = spec.label.trim();
+        if trimmed.is_empty() {
+            target.chars().take(40).collect::<String>()
+        } else {
+            trimmed.chars().take(64).collect::<String>()
+        }
+    };
+    let id = {
+        let candidate = if spec.id.trim().is_empty() {
+            sanitize_capsule_slug(&label)
+        } else {
+            sanitize_capsule_slug(&spec.id)
+        };
+        if candidate.is_empty() {
+            format!("src-{}", &model::sha(target.as_bytes())[..8])
+        } else {
+            candidate
+        }
+    };
+    Ok(ExternalSourceSpec {
+        id,
+        label,
+        kind,
+        target,
+        enabled: spec.enabled,
+        max_items: spec.max_items.clamp(1, 6),
+    })
+}
+
+/// Normalize & deduplicate a list of Outer Loop external sources.
+pub fn normalize_external_source_list(sources: Vec<ExternalSourceSpec>) -> Vec<ExternalSourceSpec> {
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_targets = BTreeSet::new();
+    for raw in sources {
+        let Ok(norm) = normalize_external_source(raw) else {
+            continue;
+        };
+        let target_key = format!("{}:{}", norm.kind, norm.target.to_ascii_lowercase());
+        if seen_ids.insert(norm.id.clone()) && seen_targets.insert(target_key) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// List effective Outer Loop external sources for one capsule (or all capsules when `None`).
+pub fn list_external_sources(
+    root: &Path,
+    capsule_id: Option<&str>,
+) -> Result<Vec<(String, String, Vec<ExternalSourceSpec>)>> {
+    let all = ensure_builtin_capsules(root)?;
+    let filter = capsule_id
+        .map(sanitize_capsule_slug)
+        .filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for cap in all {
+        if let Some(ref wanted) = filter
+            && cap.id != *wanted
+        {
+            continue;
+        }
+        let sources = cap.effective_external_sources();
+        out.push((cap.id, cap.name, sources));
+    }
+    if filter.is_some() && out.is_empty() {
+        return Err(format!(
+            "CAPSULE_NOT_FOUND:{}",
+            capsule_id.unwrap_or_default()
+        ));
+    }
+    Ok(out)
+}
+
+/// Add or update an Outer Loop external source inside a capsule JSON without touching code.
+pub fn upsert_external_source(
+    root: &Path,
+    capsule_id: &str,
+    spec: ExternalSourceSpec,
+) -> Result<MemoryCapsule> {
+    let norm = normalize_external_source(spec)?;
+    let _lock = acquire_capsule_write_lock(root)?;
+    let _ = ensure_builtin_capsules_unlocked(root)?;
+    let mut cap = load_capsule_unlocked(root, capsule_id)?
+        .ok_or_else(|| format!("CAPSULE_NOT_FOUND:{capsule_id}"))?;
+    if cap.external_sources.is_empty() {
+        cap.external_sources = cap.effective_external_sources();
+    }
+    if let Some(existing) = cap
+        .external_sources
+        .iter_mut()
+        .find(|s| s.id == norm.id || (s.kind == norm.kind && s.target.eq_ignore_ascii_case(&norm.target)))
+    {
+        *existing = norm;
+    } else {
+        cap.external_sources.push(norm);
+    }
+    cap.updated_at = model::now();
+    save_capsule_unlocked(root, &cap)?;
+    Ok(cap)
+}
+
+/// Remove an Outer Loop external source by `source_id` from a capsule.
+pub fn remove_external_source(
+    root: &Path,
+    capsule_id: &str,
+    source_id: &str,
+) -> Result<MemoryCapsule> {
+    let target = source_id.trim();
+    if target.is_empty() {
+        return Err("EXTERNAL_SOURCE_ID_REQUIRED".into());
+    }
+    let _lock = acquire_capsule_write_lock(root)?;
+    let _ = ensure_builtin_capsules_unlocked(root)?;
+    let mut cap = load_capsule_unlocked(root, capsule_id)?
+        .ok_or_else(|| format!("CAPSULE_NOT_FOUND:{capsule_id}"))?;
+    if cap.external_sources.is_empty() {
+        cap.external_sources = cap.effective_external_sources();
+    }
+    let before = cap.external_sources.len();
+    cap.external_sources
+        .retain(|s| !s.id.eq_ignore_ascii_case(target));
+    if cap.external_sources.len() == before {
+        return Err(format!("EXTERNAL_SOURCE_NOT_FOUND:{target}"));
+    }
+    cap.updated_at = model::now();
+    save_capsule_unlocked(root, &cap)?;
+    Ok(cap)
+}
+
+/// Toggle (or explicitly set) `enabled` on an Outer Loop external source inside a capsule.
+pub fn toggle_external_source(
+    root: &Path,
+    capsule_id: &str,
+    source_id: &str,
+    enabled: Option<bool>,
+) -> Result<MemoryCapsule> {
+    let target = source_id.trim();
+    if target.is_empty() {
+        return Err("EXTERNAL_SOURCE_ID_REQUIRED".into());
+    }
+    let _lock = acquire_capsule_write_lock(root)?;
+    let _ = ensure_builtin_capsules_unlocked(root)?;
+    let mut cap = load_capsule_unlocked(root, capsule_id)?
+        .ok_or_else(|| format!("CAPSULE_NOT_FOUND:{capsule_id}"))?;
+    if cap.external_sources.is_empty() {
+        cap.external_sources = cap.effective_external_sources();
+    }
+    let Some(item) = cap
+        .external_sources
+        .iter_mut()
+        .find(|s| s.id.eq_ignore_ascii_case(target))
+    else {
+        return Err(format!("EXTERNAL_SOURCE_NOT_FOUND:{target}"));
+    };
+    item.enabled = enabled.unwrap_or(!item.enabled);
+    cap.updated_at = model::now();
+    save_capsule_unlocked(root, &cap)?;
+    Ok(cap)
+}
+
 pub(crate) fn resolve_repo_path(
     repo: &str,
     current_workspace: Option<&Path>,
@@ -2040,6 +2230,9 @@ pub fn merge_capsule_documents(local_raw: &str, remote_raw: &str) -> Option<Memo
                 &winner.preference_signals.disliked,
                 &loser.preference_signals.disliked,
             );
+            if winner.external_sources.is_empty() && !loser.external_sources.is_empty() {
+                winner.external_sources = loser.external_sources.clone();
+            }
             if !winner.learned_skills.is_empty() || !loser.learned_skills.is_empty() {
                 winner.learned_skills =
                     merge_learned_skills(&winner.learned_skills, &loser.learned_skills);

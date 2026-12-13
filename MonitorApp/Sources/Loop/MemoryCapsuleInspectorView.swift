@@ -25,6 +25,11 @@ struct MemoryCapsuleInspectorView: View {
     @State private var draftMcps: [String] = []
     @State private var draftSkills: [String] = []
     @State private var draftKeywords: [String] = []
+    @State private var draftExternalSources: [ExternalSourceSpec] = []
+    @State private var showAddSourceForm = false
+    @State private var newSourceKind = "atom_rss"
+    @State private var newSourceLabel = ""
+    @State private var newSourceTarget = ""
     @State private var draftRoutingHint = ""
     @State private var draftLiked: [String] = []
     @State private var draftDisliked: [String] = []
@@ -180,6 +185,8 @@ struct MemoryCapsuleInspectorView: View {
                     items: $draftKeywords,
                     tint: DS.Palette.warning
                 )
+
+                externalSourcesSection
 
                 if !draftLiked.isEmpty || !draftDisliked.isEmpty {
                     preferenceSignalsSection
@@ -976,10 +983,202 @@ struct MemoryCapsuleInspectorView: View {
         return trimmed
     }
 
+    private var externalSourcesSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                sectionLabel("外循环信源 · \(draftExternalSources.count)")
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showAddSourceForm.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: showAddSourceForm ? "minus" : "plus")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text(showAddSourceForm ? "收起" : "添加")
+                            .font(DS.Font.mono(9.5, weight: .medium))
+                    }
+                    .foregroundStyle(DS.Palette.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(DS.Palette.accent.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+            }
+
+            if draftExternalSources.isEmpty && !showAddSourceForm {
+                Text("暂无配置信源，保存后立即生效")
+                    .font(DS.Font.meta)
+                    .foregroundStyle(DS.Palette.textTertiary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(Array(draftExternalSources.enumerated()), id: \.element.id) { idx, src in
+                        HStack(spacing: 6) {
+                            Button {
+                                draftExternalSources[idx].enabled.toggle()
+                            } label: {
+                                Circle()
+                                    .fill(src.enabled ? DS.Palette.success : DS.Palette.unknown)
+                                    .frame(width: 6.5, height: 6.5)
+                                    .padding(3)
+                            }
+                            .buttonStyle(.plain)
+                            .help(src.enabled ? "点击停用" : "点击启用")
+
+                            Text(externalSourceKindBadge(src.kind))
+                                .font(DS.Font.mono(8.5, weight: .semibold))
+                                .foregroundStyle(DS.Palette.textSecondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(DS.Palette.surfaceSecondary))
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(src.label.isEmpty ? src.id : src.label)
+                                    .font(DS.Font.metaEmphasis)
+                                    .foregroundStyle(src.enabled ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                                    .lineLimit(1)
+                                Text(src.target)
+                                    .font(DS.Font.mono(9))
+                                    .foregroundStyle(DS.Palette.textTertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Button {
+                                draftExternalSources.remove(at: idx)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(DS.Palette.textTertiary)
+                                    .padding(4)
+                            }
+                            .buttonStyle(.plain)
+                            .help("移除该信源")
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(DS.Palette.surface.opacity(0.6)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DS.Palette.border.opacity(0.7), lineWidth: 0.8))
+                    }
+                }
+            }
+
+            if showAddSourceForm {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 4) {
+                        ForEach([("atom_rss", "RSS"), ("github_commits", "GitHub"), ("arxiv", "arXiv")], id: \.0) { kind, title in
+                            Button {
+                                newSourceKind = kind
+                            } label: {
+                                Text(title)
+                                    .font(DS.Font.mono(9.5, weight: newSourceKind == kind ? .semibold : .medium))
+                                    .foregroundStyle(newSourceKind == kind ? DS.Palette.accent : DS.Palette.textSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(newSourceKind == kind ? DS.Palette.accent.opacity(0.14) : DS.Palette.surfaceSecondary))
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                        }
+                    }
+
+                    TextField("名称（如 Simon Willison Blog）", text: $newSourceLabel)
+                        .textFieldStyle(.plain)
+                        .font(DS.Font.meta)
+                        .foregroundStyle(DS.Palette.textPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 25)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(DS.Palette.surface.opacity(0.85)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(DS.Palette.border, lineWidth: 1))
+
+                    TextField(externalSourceTargetPlaceholder(newSourceKind), text: $newSourceTarget)
+                        .textFieldStyle(.plain)
+                        .font(DS.Font.mono(10))
+                        .foregroundStyle(DS.Palette.textPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 25)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(DS.Palette.surface.opacity(0.85)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(DS.Palette.border, lineWidth: 1))
+                        .onSubmit { appendExternalSource() }
+
+                    HStack {
+                        Spacer()
+                        let canAdd = !newSourceTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button("添加信源") {
+                            appendExternalSource()
+                        }
+                        .buttonStyle(.plain)
+                        .font(DS.Font.mono(9.5, weight: .semibold))
+                        .foregroundStyle(canAdd ? DS.Palette.accent : DS.Palette.textTertiary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(canAdd ? DS.Palette.accent.opacity(0.14) : DS.Palette.surfaceSecondary))
+                        .disabled(!canAdd)
+                    }
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 7).fill(DS.Palette.surface.opacity(0.75)))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DS.Palette.border, lineWidth: 1))
+            }
+        }
+    }
+
+    private func externalSourceKindBadge(_ kind: String) -> String {
+        switch kind.lowercased() {
+        case "github_commits": return "GitHub"
+        case "arxiv": return "arXiv"
+        default: return "RSS"
+        }
+    }
+
+    private func externalSourceTargetPlaceholder(_ kind: String) -> String {
+        switch kind {
+        case "github_commits": return "owner/repo（如 tokio-rs/tokio）"
+        case "arxiv": return "arXiv 检索式（如 cat:q-fin.TR）"
+        default: return "Atom / RSS URL（https://…）"
+        }
+    }
+
+    private func appendExternalSource() {
+        let target = newSourceTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        let label = newSourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLabel = label.isEmpty ? target : label
+        let slugBase = (label.isEmpty ? target : label)
+            .lowercased()
+            .map { $0.isLetter || $0.isNumber ? String($0) : "-" }
+            .joined()
+            .split(separator: "-")
+            .joined(separator: "-")
+        let rawID = String(slugBase.prefix(32))
+        let finalID = rawID.isEmpty ? "src-\(draftExternalSources.count + 1)" : rawID
+        if !draftExternalSources.contains(where: { $0.id == finalID || $0.target.caseInsensitiveCompare(target) == .orderedSame }) {
+            draftExternalSources.append(
+                ExternalSourceSpec(
+                    id: finalID,
+                    label: resolvedLabel,
+                    kind: newSourceKind,
+                    target: target,
+                    enabled: true,
+                    maxItems: 3
+                )
+            )
+        }
+        newSourceLabel = ""
+        newSourceTarget = ""
+        showAddSourceForm = false
+    }
+
     private func syncDraftFromSelection() {
         confirmDelete = false
         savedToast = false
         isEditingEntry = false
+        showAddSourceForm = false
+        newSourceLabel = ""
+        newSourceTarget = ""
 
         switch selection {
         case .capsule:
@@ -994,6 +1193,7 @@ struct MemoryCapsuleInspectorView: View {
                 draftMcps = cap.mcps
                 draftSkills = cap.skillsAndRunbooks
                 draftKeywords = cap.keywords
+                draftExternalSources = cap.externalSources
                 draftRoutingHint = cap.routingHint
                 draftLiked = cap.preferenceSignals.liked
                 draftDisliked = cap.preferenceSignals.disliked
@@ -1010,6 +1210,7 @@ struct MemoryCapsuleInspectorView: View {
             draftMcps = []
             draftSkills = []
             draftKeywords = []
+            draftExternalSources = []
             draftRoutingHint = ""
             draftLiked = []
             draftDisliked = []
@@ -1043,6 +1244,8 @@ struct MemoryCapsuleInspectorView: View {
             memoryProjects: draftMemoryProjects,
             mcps: draftMcps,
             skillsAndRunbooks: draftSkills,
+            learnedSkills: existing?.learnedSkills ?? [],
+            externalSources: draftExternalSources,
             routingHint: draftRoutingHint.trimmingCharacters(in: .whitespacesAndNewlines),
             keywords: draftKeywords,
             useCount: draftUseCount,
@@ -1190,6 +1393,7 @@ private struct InspectorCruiseProposalRow: View {
 
     @State private var expanded = false
     @State private var hovering = false
+    @State private var sentToGemini = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1303,6 +1507,32 @@ private struct InspectorCruiseProposalRow: View {
                         .background(Capsule().fill(DS.Palette.surfaceSecondary))
                         .overlay(Capsule().strokeBorder(DS.Palette.border, lineWidth: 0.8))
                         .disabled(isLearning)
+
+                        Button {
+                            _ = GeminiReviewHandoff.sendToGemini(proposal)
+                            withAnimation(.snappy(duration: 0.18)) {
+                                sentToGemini = true
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    sentToGemini = false
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: sentToGemini ? "checkmark" : "arrow.up.forward.app")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(sentToGemini ? "已复制" : "Gemini")
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(DS.Font.mono(9.5, weight: .medium))
+                        .foregroundStyle(sentToGemini ? DS.Palette.success : DS.Palette.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(sentToGemini ? DS.Palette.success.opacity(0.12) : DS.Palette.surfaceSecondary))
+                        .overlay(Capsule().strokeBorder(sentToGemini ? DS.Palette.success.opacity(0.32) : DS.Palette.border, lineWidth: 0.8))
+                        .help("复制提案并切到 Gemini 审查（⌘V 粘贴）")
 
                         Button("采纳", action: onAdopt)
                             .buttonStyle(.plain)

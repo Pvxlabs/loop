@@ -775,6 +775,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&task.task_ref, "exe_1").unwrap());
@@ -876,6 +877,7 @@ mod tests {
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap();
         assert!(store.claim(&task.task_ref, "exe_1").unwrap());

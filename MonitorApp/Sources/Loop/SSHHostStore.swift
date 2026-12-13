@@ -657,10 +657,14 @@ final class ConversationTurnStore: ObservableObject {
 
     private static let storageKey = "monitor.conversationTurns.v1"
     private static let geminiOriginsKey = "monitor.geminiOrigins.v1"
+    private static let autoCallbackThreadsKey = "monitor.autoCallbackThreads.v1"
+    private static let autoCallbackFiredKey = "monitor.autoCallbackFiredTaskRefs.v1"
     private static let maxStoredEntries = 1200
+    private static let maxFiredTaskRefs = 500
 
     @Published private(set) var entries: [String: ConversationTurnMeta] = [:]
     @Published private(set) var geminiOrigins: [String: String] = [:]
+    @Published private(set) var autoCallbackThreads: Set<String> = []
     @Published private(set) var revision: Int = 0
     @Published var pendingFollowUp: PendingFollowUp? {
         didSet {
@@ -671,6 +675,8 @@ final class ConversationTurnStore: ObservableObject {
     }
 
     private let defaults: UserDefaults
+    private var autoCallbackFiredTaskRefs: [String] = []
+    private var autoCallbackFiredSet: Set<String> = []
     private var attemptedBackfillRefs: Set<String> = []
     private var inFlightRefs: Set<String> = []
 
@@ -684,12 +690,73 @@ final class ConversationTurnStore: ObservableObject {
            let decodedOrigins = try? JSONDecoder().decode([String: String].self, from: originData) {
             self.geminiOrigins = decodedOrigins
         }
+        if let storedThreads = defaults.stringArray(forKey: Self.autoCallbackThreadsKey) {
+            self.autoCallbackThreads = Set(storedThreads)
+        }
+        if let storedFired = defaults.stringArray(forKey: Self.autoCallbackFiredKey) {
+            self.autoCallbackFiredTaskRefs = storedFired
+            self.autoCallbackFiredSet = Set(storedFired)
+        }
     }
 
     func geminiOrigin(for threadIdentity: String) -> String? {
         guard let title = geminiOrigins[threadIdentity]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty else { return nil }
         return title
+    }
+
+    func effectiveGeminiOrigin(for threadIdentity: String, turns: [ObservedTask] = []) -> String? {
+        if let manual = geminiOrigin(for: threadIdentity) {
+            return manual
+        }
+        for turn in turns.reversed() {
+            if let chat = turn.callbackChat?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !chat.isEmpty {
+                return chat
+            }
+        }
+        return nil
+    }
+
+    func isAutoCallbackEnabled(for threadIdentity: String) -> Bool {
+        autoCallbackThreads.contains(threadIdentity)
+    }
+
+    func setAutoCallbackEnabled(_ enabled: Bool, for threadIdentity: String) {
+        let changed: Bool
+        if enabled {
+            changed = autoCallbackThreads.insert(threadIdentity).inserted
+        } else {
+            changed = autoCallbackThreads.remove(threadIdentity) != nil
+        }
+        guard changed else { return }
+        revision &+= 1
+        defaults.set(Array(autoCallbackThreads).sorted(), forKey: Self.autoCallbackThreadsKey)
+    }
+
+    @discardableResult
+    func toggleAutoCallback(for threadIdentity: String) -> Bool {
+        let next = !isAutoCallbackEnabled(for: threadIdentity)
+        setAutoCallbackEnabled(next, for: threadIdentity)
+        return next
+    }
+
+    func hasFiredAutoCallback(for taskRef: String) -> Bool {
+        autoCallbackFiredSet.contains(taskRef)
+    }
+
+    func markAutoCallbackFired(for taskRef: String) {
+        guard autoCallbackFiredSet.insert(taskRef).inserted else { return }
+        autoCallbackFiredTaskRefs.append(taskRef)
+        if autoCallbackFiredTaskRefs.count > Self.maxFiredTaskRefs {
+            let overflow = autoCallbackFiredTaskRefs.count - Self.maxFiredTaskRefs
+            let evicted = autoCallbackFiredTaskRefs.prefix(overflow)
+            autoCallbackFiredTaskRefs.removeFirst(overflow)
+            for ref in evicted {
+                autoCallbackFiredSet.remove(ref)
+            }
+        }
+        defaults.set(autoCallbackFiredTaskRefs, forKey: Self.autoCallbackFiredKey)
     }
 
     func setGeminiOrigin(_ title: String?, for threadIdentity: String) {
@@ -1019,16 +1086,17 @@ enum DispatchClient {
     private static func probeScript(workspaceRoot: String) -> String {
         let quotedRoot = shellQuote(workspaceRoot)
         return """
-        nvm_bin="$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | tail -n 1 || true)"
-        PATH="$HOME/.local/bin:${nvm_bin:+$nvm_bin:}$HOME/.npm-global/bin:$HOME/.antigravity/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        nvm_bins="$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | sort -r | tr '\n' ':' || true)"
+        PATH="$HOME/.local/bin:$HOME/.cargo/bin:${nvm_bins}$HOME/.npm-global/bin:$HOME/Library/pnpm:$HOME/.local/share/pnpm:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.yarn/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$HOME/.fnm/current/bin:$HOME/Library/Application Support/fnm/aliases/default/bin:$HOME/.antigravity/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        has_cli() { command -v "$1" >/dev/null 2>&1 || "${SHELL:-/bin/zsh}" -lc "command -v $1 >/dev/null 2>&1" 2>/dev/null; }
         echo "SSH=OK"
         command -v loop-mcp >/dev/null 2>&1 && echo "MCP=OK" || echo "MCP=MISSING"
         command -v loop-engine >/dev/null 2>&1 && echo "ENGINE=OK" || echo "ENGINE=MISSING"
         command -v tmux >/dev/null 2>&1 && echo "TMUX=OK" || echo "TMUX=MISSING"
         clis=""
-        if command -v claude >/dev/null 2>&1 || command -v claude-go >/dev/null 2>&1; then clis="claude"; fi
-        if command -v agy >/dev/null 2>&1; then clis="${clis:+$clis,}agy"; fi
-        if command -v pi >/dev/null 2>&1; then clis="${clis:+$clis,}pi"; fi
+        if has_cli claude || has_cli claude-go; then clis="claude"; fi
+        if has_cli agy; then clis="${clis:+$clis,}agy"; fi
+        if has_cli pi; then clis="${clis:+$clis,}pi"; fi
         echo "CLIS=$clis"
         root=\(quotedRoot)
         case "$root" in "~"|"~"/*) root="$HOME${root#\\~}" ;; esac
@@ -2350,11 +2418,16 @@ final class DispatchStore: ObservableObject {
     func probeSelectedTargetIfNeeded() async {
         switch selectedTarget {
         case .local:
-            if localProjects.isEmpty || localCLIs.count < 2 { await probeLocal() }
+            let lower = Set(localCLIs.map { $0.lowercased() })
+            if localProjects.isEmpty || !lower.contains("pi") || !lower.contains("agy") {
+                await probeLocal()
+            }
         case .ssh(let alias):
-            if let host = hosts.first(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }),
-               host.lastCheckedAt == nil || host.availableCLIs.count < 2 {
-                _ = await probeHost(host)
+            if let host = hosts.first(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) {
+                let lower = Set(host.availableCLIs.map { $0.lowercased() })
+                if host.lastCheckedAt == nil || !lower.contains("pi") || !lower.contains("agy") {
+                    _ = await probeHost(host)
+                }
             }
         }
     }
@@ -2742,17 +2815,25 @@ extension Notification.Name {
 
 @MainActor
 enum GeminiDesktopBridge {
-    /// Copies structured LOOP handoff context to the clipboard and brings
-    /// Gemini Desktop to the foreground so the user can press Cmd+V directly.
+    /// Copies structured LOOP handoff context and routes it back to the
+    /// originating Gemini Desktop conversation via Shortcuts (or activates
+    /// Gemini.app directly if no shortcut is configured).
     @discardableResult
+    @MainActor
     static func handoff(
         rootTitle: String,
         latestTurn: ObservedTask,
         threadIdentity: String,
         turnCount: Int,
-        replyText: String? = nil
+        replyText: String? = nil,
+        turns: [ObservedTask] = [],
+        autoSendOverride: Bool? = nil
     ) -> Bool {
-        let originTitle = ConversationTurnStore.shared.geminiOrigin(for: threadIdentity)
+        let effectiveTurns = turns.isEmpty ? [latestTurn] : turns
+        let originTitle = ConversationTurnStore.shared.effectiveGeminiOrigin(
+            for: threadIdentity,
+            turns: effectiveTurns
+        )
         let payload = buildHandoffPrompt(
             rootTitle: rootTitle,
             latestTurn: latestTurn,
@@ -2760,9 +2841,18 @@ enum GeminiDesktopBridge {
             turnCount: turnCount,
             replyText: replyText
         )
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(payload, forType: .string)
-        return activateGeminiDesktop()
+        let capsuleId = latestTurn.capsuleId ?? effectiveTurns.reversed().compactMap(\.capsuleId).first ?? ""
+        let capsuleName = latestTurn.capsuleName ?? effectiveTurns.reversed().compactMap(\.capsuleName).first ?? ""
+        let outcome = GeminiReviewHandoff.sendTaskCallback(
+            taskRef: latestTurn.taskRef,
+            title: rootTitle,
+            capsuleId: capsuleId,
+            capsuleName: capsuleName,
+            targetChat: originTitle,
+            prompt: payload,
+            autoSend: autoSendOverride
+        )
+        return outcome != .copiedOnly
     }
 
     static func buildHandoffPrompt(

@@ -302,6 +302,7 @@ pub fn task_json(
         "execution_mode": task.execution_mode,
         "capsule_id": task.capsule_id,
         "capsule_name": task.capsule_name,
+        "callback_chat": task.callback_chat,
         "read_only": crate::engine::tmux_runner::task_has_readonly_marker(task),
         "tmux_session": task.tmux_session,
         "attach_command": task.tmux_session.as_deref().map(attach_command),
@@ -2031,6 +2032,7 @@ mod tests {
             pending_question: None,
             capsule_id: None,
             capsule_name: None,
+            callback_chat: None,
         }
     }
 

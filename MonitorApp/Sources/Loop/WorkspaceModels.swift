@@ -15,9 +15,9 @@ enum PaneSide: String, Hashable, CaseIterable {
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     case instructions = "Instructions"
     case supervisor = "Supervisor"
+    case keys = "Keys"
     case connection = "Connection"
     case ssh = "SSH"
-    case devices = "Devices"
     case appearance = "Appearance"
     case shortcuts = "Shortcuts"
 
@@ -25,11 +25,11 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
-        case .instructions: return "AGENTS & CLAUDE"
-        case .supervisor: return "Supervisor & Keys"
+        case .instructions: return "个性指令"
+        case .supervisor: return "Supervisor"
+        case .keys: return "API Keys"
         case .connection: return "节点与连接"
-        case .ssh: return "SSH 主机"
-        case .devices: return "配对设备"
+        case .ssh: return "SSH 与设备"
         case .appearance: return "外观与字体"
         case .shortcuts: return "快捷键"
         }
@@ -39,9 +39,9 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .instructions: return "doc.text"
         case .supervisor: return "cpu"
+        case .keys: return "key"
         case .connection: return "bolt.horizontal"
         case .ssh: return "terminal"
-        case .devices: return "desktopcomputer"
         case .appearance: return "circle.lefthalf.filled"
         case .shortcuts: return "keyboard"
         }

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import Loop
 
@@ -517,5 +518,628 @@ final class ManagedJobsTests: XCTestCase {
         let smoothed = try XCTUnwrap(tracker.smoothedEtaSeconds(for: job2))
         XCTAssertGreaterThan(smoothed, 50)
         XCTAssertLessThan(smoothed, 90)
+    }
+
+    // MARK: - Split Telemetry Drawer & Inline Conversation Experiment Card
+
+    func testTopDrawerTelemetryOnlySplitAndInlineFullWidthLayoutRules() throws {
+        // 1. Top floating RUNTIME drawer keeps strictly host compute telemetry + ops drawer.
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.topExperimentDrawerSections,
+            [.hostComputeTelemetry, .opsDrawer]
+        )
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.resolvedTelemetryDrawerMaxHeight(
+                paneMaxExpandedHeight: 360,
+                showOpsDrawer: false
+            ),
+            260
+        )
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.resolvedTelemetryDrawerMaxHeight(
+                paneMaxExpandedHeight: 360,
+                showOpsDrawer: true
+            ),
+            360
+        )
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.resolvedTelemetryDrawerMaxHeight(
+                paneMaxExpandedHeight: 200,
+                showOpsDrawer: false
+            ),
+            200
+        )
+
+        // 2. Heavy experiment visualizations, dedicated switch row, and ETA bar live in InlineExperimentCardView.
+        XCTAssertEqual(
+            InlineExperimentCardView.sections,
+            [
+                .header,
+                .experimentSwitchRow,
+                .heroKPIs,
+                .armLatencyMatrix,
+                .parallelLanes,
+                .uninstrumentedFallback,
+                .equityAndAnomalies,
+                .timeWeightedProgress,
+                .verdictAndLogFooter,
+            ]
+        )
+
+        // 3. Full-width matrix layout at standard 800pt reading width (778pt inner width).
+        let standardInnerWidth: CGFloat = ActivityMarkdownView.readingWidth - 22
+        XCTAssertFalse(
+            InlineExperimentCardView.shouldUseHorizontalScrollForMatrix(
+                latencyCount: 3,
+                availableWidth: standardInnerWidth
+            )
+        )
+        XCTAssertFalse(
+            InlineExperimentCardView.shouldUseHorizontalScrollForMatrix(
+                latencyCount: 4,
+                availableWidth: standardInnerWidth
+            )
+        )
+        // > 4 latency columns always fall back to horizontal scrolling.
+        XCTAssertTrue(
+            InlineExperimentCardView.shouldUseHorizontalScrollForMatrix(
+                latencyCount: 5,
+                availableWidth: standardInnerWidth
+            )
+        )
+        // Narrow split pane falls back to horizontal scrolling when below minimum column budget.
+        XCTAssertTrue(
+            InlineExperimentCardView.shouldUseHorizontalScrollForMatrix(
+                latencyCount: 3,
+                availableWidth: 420
+            )
+        )
+
+        // 4. Hero KPI strip distributes evenly across the full reading width on wide panes.
+        XCTAssertEqual(
+            InlineExperimentCardView.heroKPIColumnCount(itemCount: 4, availableWidth: standardInnerWidth),
+            4
+        )
+        XCTAssertEqual(
+            InlineExperimentCardView.heroKPIColumnCount(itemCount: 6, availableWidth: standardInnerWidth),
+            6
+        )
+        XCTAssertEqual(
+            InlineExperimentCardView.heroKPIColumnCount(itemCount: 6, availableWidth: 420),
+            3
+        )
+    }
+
+    func testInlineExperimentPlacementInRunningAndTerminalTurns() throws {
+        let expJob = try decodeJob([
+            "job_ref": "exp_r1",
+            "name": "q1-v02-r1-47sym",
+            "state": "RUNNING",
+            "elapsed_seconds": 42,
+            "params": ["kind": "experiment", "tag": "q1"],
+            "log_tail": "",
+        ])
+        let opsOnlyJob = try decodeJob([
+            "job_ref": "job_prep_only",
+            "name": "stage_q1_dataset",
+            "state": "RUNNING",
+            "elapsed_seconds": 120,
+            "progress": ["done": 5, "total": 10],
+            "log_tail": "",
+        ])
+
+        // No experiments (or ops-only jobs) -> never renders an inline experiment row.
+        XCTAssertTrue(ManagedExperimentSelection.experimentJobs(from: [opsOnlyJob]).isEmpty)
+        XCTAssertNil(
+            ActivityInlineExperimentLayout.targetTurnID(
+                turns: [ActivityInlineExperimentLayout.TurnInput(id: "tsk_1", jobRefs: ["job_prep_only"])],
+                experiments: ManagedExperimentSelection.experimentJobs(from: [opsOnlyJob])
+            )
+        )
+        let noExpRows = ActivityInlineExperimentLayout.resolvedTurnRowOrder(
+            turnID: "tsk_1",
+            isRunning: true,
+            entries: [.user("u1"), .executionGroup("g1")],
+            hasFallbackSummary: false,
+            hasPendingQuestion: false,
+            hasLiveStatus: true,
+            isTargetTurnForExperiments: false
+        )
+        XCTAssertEqual(noExpRows, [.entry(.user("u1")), .entry(.executionGroup("g1")), .liveStatus])
+
+        // Multi-turn targeting anchors to the latest turn containing an experiment.
+        let targetTurn = ActivityInlineExperimentLayout.targetTurnID(
+            turns: [
+                ActivityInlineExperimentLayout.TurnInput(id: "tsk_1", jobRefs: ["job_prep_only"]),
+                ActivityInlineExperimentLayout.TurnInput(id: "tsk_2", jobRefs: ["exp_r1"]),
+            ],
+            experiments: [expJob]
+        )
+        XCTAssertEqual(targetTurn, "tsk_2")
+
+        // Running turn WITH executionGroup: directly below user prompt and above executionGroup / Thought.
+        let runningWithGroup = ActivityInlineExperimentLayout.resolvedTurnRowOrder(
+            turnID: "tsk_2",
+            isRunning: true,
+            entries: [.user("u1"), .executionGroup("g1")],
+            hasFallbackSummary: false,
+            hasPendingQuestion: false,
+            hasLiveStatus: true,
+            isTargetTurnForExperiments: true
+        )
+        XCTAssertEqual(
+            runningWithGroup,
+            [
+                .entry(.user("u1")),
+                .inlineExperiment(turnID: "tsk_2"),
+                .entry(.executionGroup("g1")),
+                .liveStatus,
+            ]
+        )
+
+        // Running turn WITHOUT executionGroup: directly below user prompt and above liveStatus.
+        let runningWithoutGroup = ActivityInlineExperimentLayout.resolvedTurnRowOrder(
+            turnID: "tsk_2",
+            isRunning: true,
+            entries: [.user("u1")],
+            hasFallbackSummary: false,
+            hasPendingQuestion: false,
+            hasLiveStatus: true,
+            isTargetTurnForExperiments: true
+        )
+        XCTAssertEqual(
+            runningWithoutGroup,
+            [
+                .entry(.user("u1")),
+                .inlineExperiment(turnID: "tsk_2"),
+                .liveStatus,
+            ]
+        )
+
+        // Completed turn WITH executionGroup (and trailing assistant summary): stays below user prompt and above Thought/executionGroup.
+        let completedWithGroups = ActivityInlineExperimentLayout.resolvedTurnRowOrder(
+            turnID: "tsk_2",
+            isRunning: false,
+            entries: [.user("u1"), .executionGroup("g1"), .executionGroup("g2"), .assistant("a1")],
+            hasFallbackSummary: false,
+            hasPendingQuestion: false,
+            hasLiveStatus: false,
+            isTargetTurnForExperiments: true
+        )
+        XCTAssertEqual(
+            completedWithGroups,
+            [
+                .entry(.user("u1")),
+                .inlineExperiment(turnID: "tsk_2"),
+                .entry(.executionGroup("g1")),
+                .entry(.executionGroup("g2")),
+                .entry(.assistant("a1")),
+            ]
+        )
+
+        // Completed turn WITHOUT executionGroup: directly below user prompt and above assistant reply.
+        let completedWithoutGroup = ActivityInlineExperimentLayout.resolvedTurnRowOrder(
+            turnID: "tsk_2",
+            isRunning: false,
+            entries: [.user("u1"), .assistant("a1")],
+            hasFallbackSummary: false,
+            hasPendingQuestion: false,
+            hasLiveStatus: false,
+            isTargetTurnForExperiments: true
+        )
+        XCTAssertEqual(
+            completedWithoutGroup,
+            [
+                .entry(.user("u1")),
+                .inlineExperiment(turnID: "tsk_2"),
+                .entry(.assistant("a1")),
+            ]
+        )
+
+        // Turn WITHOUT user prompt entry: pinned to top above executionGroup and assistant reply.
+        let withoutUserPrompt = ActivityInlineExperimentLayout.resolvedTurnRowOrder(
+            turnID: "tsk_2",
+            isRunning: false,
+            entries: [.executionGroup("g1"), .assistant("a1")],
+            hasFallbackSummary: false,
+            hasPendingQuestion: false,
+            hasLiveStatus: false,
+            isTargetTurnForExperiments: true
+        )
+        XCTAssertEqual(
+            withoutUserPrompt,
+            [
+                .inlineExperiment(turnID: "tsk_2"),
+                .entry(.executionGroup("g1")),
+                .entry(.assistant("a1")),
+            ]
+        )
+    }
+
+    @MainActor
+    func testSharedSelectedExperimentSyncAndActivityViewEquatableDetectsChanges() throws {
+        let expSmoke = try decodeJob([
+            "job_ref": "exp_smoke",
+            "name": "q1-v02-smoke-6sym",
+            "state": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_seconds": 38,
+            "params": ["kind": "experiment", "tag": "smoke"],
+            "metrics": ["net_bp": 0.25],
+            "log_tail": "",
+        ])
+        let expR1 = try decodeJob([
+            "job_ref": "exp_r1",
+            "name": "q1-v02-r1-47sym",
+            "state": "RUNNING",
+            "elapsed_seconds": 124,
+            "params": ["kind": "experiment", "tag": "r1"],
+            "metrics": ["net_bp": 0.42],
+            "log_tail": "",
+        ])
+        let expR2 = try decodeJob([
+            "job_ref": "exp_r2",
+            "name": "q1-v02-r2-smoke10",
+            "state": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_seconds": 54,
+            "params": ["kind": "experiment", "tag": "r2"],
+            "metrics": ["net_bp": 0.61],
+            "log_tail": "",
+        ])
+        let opsJob = try decodeJob([
+            "job_ref": "job_ops",
+            "name": "stage_q1_dataset",
+            "state": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_seconds": 180,
+            "log_tail": "",
+        ])
+
+        let allJobs = [expSmoke, expR1, expR2, opsJob]
+        let experiments = ManagedExperimentSelection.experimentJobs(from: allJobs)
+        XCTAssertEqual(experiments.map(\.jobRef), ["exp_r1", "exp_smoke", "exp_r2"])
+
+        // Default selection picks the active experiment; explicit ref switches cleanly; unknown ref falls back.
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveSelectedExperiment(from: experiments, selectedRef: nil)?.jobRef,
+            "exp_r1"
+        )
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveSelectedExperiment(from: experiments, selectedRef: "exp_r2")?.jobRef,
+            "exp_r2"
+        )
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveSelectedExperiment(from: experiments, selectedRef: "missing")?.jobRef,
+            "exp_r1"
+        )
+
+        // Verify ActivityView.== detects both dynamic Binding<String?> selection changes and live job metric updates.
+        let record = try fixtureResponse("running_detail")
+        let taskData = try JSONSerialization.data(withJSONObject: record)
+        let task = try decoder.decode(ObservedTask.self, from: taskData)
+
+        var sharedRef: String? = "exp_r1"
+        let sharedBinding = Binding<String?>(
+            get: { sharedRef },
+            set: { sharedRef = $0 }
+        )
+
+        let viewA = ActivityView(
+            turns: [task],
+            threadIdentity: "task:\(task.taskRef)",
+            service: nil,
+            jobs: allJobs,
+            selectedExperimentRef: sharedBinding
+        )
+        let viewASame = ActivityView(
+            turns: [task],
+            threadIdentity: "task:\(task.taskRef)",
+            service: nil,
+            jobs: allJobs,
+            selectedExperimentRef: sharedBinding
+        )
+        XCTAssertEqual(viewA, viewASame)
+
+        // Mutate the backing store behind the closure Binding (simulating @State change in WorkspacePaneView).
+        sharedRef = "exp_r2"
+        let viewSwitched = ActivityView(
+            turns: [task],
+            threadIdentity: "task:\(task.taskRef)",
+            service: nil,
+            jobs: allJobs,
+            selectedExperimentRef: sharedBinding
+        )
+        XCTAssertNotEqual(viewA, viewSwitched)
+
+        // Live metric update on jobs invalidates ActivityView equality even when selection stays identical.
+        let expR1Updated = try decodeJob([
+            "job_ref": "exp_r1",
+            "name": "q1-v02-r1-47sym",
+            "state": "RUNNING",
+            "elapsed_seconds": 130,
+            "params": ["kind": "experiment", "tag": "r1"],
+            "metrics": ["net_bp": 0.55],
+            "log_tail": "",
+        ])
+        let viewUpdatedMetrics = ActivityView(
+            turns: [task],
+            threadIdentity: "task:\(task.taskRef)",
+            service: nil,
+            jobs: [expSmoke, expR1Updated, expR2, opsJob],
+            selectedExperimentRef: sharedBinding
+        )
+        XCTAssertNotEqual(viewSwitched, viewUpdatedMetrics)
+
+        // Backwards-compatible default initializers remain intact.
+        _ = ManagedJobsPanelView(jobs: allJobs)
+        _ = ManagedJobsPanelView(jobs: allJobs, selectedExperimentRef: sharedBinding)
+        _ = ManagedJobsPanelView(jobs: allJobs, compactTelemetryOnly: true)
+        _ = ManagedJobsPanelView(jobs: allJobs, selectedExperimentRef: sharedBinding, compactTelemetryOnly: true)
+        _ = ActivityView(task: task, service: nil)
+    }
+
+    @MainActor
+    func testCompactTelemetryOnlyLocksPrimaryExperimentAndHidesDuplicateSelectorStrip() throws {
+        let expSmoke = try decodeJob([
+            "job_ref": "exp_smoke",
+            "name": "q1-v02-smoke-6sym",
+            "state": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_seconds": 38,
+            "params": ["kind": "experiment", "tag": "smoke"],
+            "log_tail": "",
+        ])
+        let expR1Running = try decodeJob([
+            "job_ref": "exp_r1",
+            "name": "q1-v02-r1-47sym",
+            "state": "RUNNING",
+            "elapsed_seconds": 124,
+            "params": ["kind": "experiment", "tag": "r1"],
+            "progress": [
+                "done": 22,
+                "total": 47,
+                "lanes": [
+                    ["id": "arm_0", "group": "arm", "label": "B0_Control", "state": "running", "done": 22, "total": 47],
+                    ["id": "arm_1", "group": "arm", "label": "v011_R4_C", "state": "done", "done": 47, "total": 47],
+                    ["id": "arm_2", "group": "arm", "label": "V5_StateCond_SlowFastV3_Bal", "state": "running", "done": 8, "total": 47],
+                ],
+            ],
+            "log_tail": "",
+        ])
+        let expR2Completed = try decodeJob([
+            "job_ref": "exp_r2",
+            "name": "q1-v02-r2-47sym",
+            "state": "COMPLETED",
+            "exit_code": 0,
+            "elapsed_seconds": 91,
+            "params": ["kind": "experiment", "tag": "r2"],
+            "log_tail": "",
+        ])
+
+        // 1. Selector strip visibility: hidden in compactTelemetryOnly mode, retained in default mode.
+        XCTAssertFalse(
+            ManagedJobsPanelView<EmptyView>.shouldShowExperimentSelectorStrip(
+                compactTelemetryOnly: true,
+                experimentCount: 3,
+                opsCount: 0
+            )
+        )
+        XCTAssertFalse(
+            ManagedJobsPanelView<EmptyView>.shouldShowExperimentSelectorStrip(
+                compactTelemetryOnly: true,
+                experimentCount: 3,
+                opsCount: 2
+            )
+        )
+        XCTAssertTrue(
+            ManagedJobsPanelView<EmptyView>.shouldShowExperimentSelectorStrip(
+                compactTelemetryOnly: false,
+                experimentCount: 3,
+                opsCount: 0
+            )
+        )
+        XCTAssertTrue(
+            ManagedJobsPanelView<EmptyView>.shouldShowExperimentSelectorStrip(
+                compactTelemetryOnly: false,
+                experimentCount: 1,
+                opsCount: 2
+            )
+        )
+
+        // 2. Compact `Ops · N` toggle sits in masterBar when compactTelemetryOnly && experiments && opsCount > 0,
+        //    and Stop buttons are suppressed from the top RUNTIME bar & drawer in compact mode.
+        XCTAssertTrue(
+            ManagedJobsPanelView<EmptyView>.shouldShowOpsToggleInMasterBar(
+                compactTelemetryOnly: true,
+                experimentCount: 2,
+                opsCount: 2
+            )
+        )
+        XCTAssertFalse(
+            ManagedJobsPanelView<EmptyView>.shouldShowOpsToggleInMasterBar(
+                compactTelemetryOnly: true,
+                experimentCount: 2,
+                opsCount: 0
+            )
+        )
+        XCTAssertFalse(
+            ManagedJobsPanelView<EmptyView>.shouldShowOpsToggleInMasterBar(
+                compactTelemetryOnly: false,
+                experimentCount: 2,
+                opsCount: 2
+            )
+        )
+        XCTAssertFalse(
+            ManagedJobsPanelView<EmptyView>.shouldShowStopInRuntimeChrome(
+                compactTelemetryOnly: true,
+                hasCancelHandler: true,
+                isPrimaryJobActive: true
+            )
+        )
+        XCTAssertTrue(
+            ManagedJobsPanelView<EmptyView>.shouldShowStopInRuntimeChrome(
+                compactTelemetryOnly: false,
+                hasCancelHandler: true,
+                isPrimaryJobActive: true
+            )
+        )
+
+        // 3. When an active experiment exists, compactTelemetryOnly locks top telemetry to `exp_r1`
+        //    even as inline conversation cards switch `selectedRef` to historical runs.
+        let withActive = ManagedExperimentSelection.experimentJobs(from: [expSmoke, expR1Running, expR2Completed])
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveTopPanelExperiment(
+                from: withActive,
+                selectedRef: "exp_smoke",
+                compactTelemetryOnly: true
+            )?.jobRef,
+            "exp_r1"
+        )
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveSelectedExperiment(
+                from: withActive,
+                selectedRef: "exp_smoke"
+            )?.jobRef,
+            "exp_smoke"
+        )
+        // Default mode (`compactTelemetryOnly == false`) preserves existing selection sync.
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveTopPanelExperiment(
+                from: withActive,
+                selectedRef: "exp_smoke",
+                compactTelemetryOnly: false
+            )?.jobRef,
+            "exp_smoke"
+        )
+
+        // 4. When all experiments are terminal, compactTelemetryOnly locks to the latest (`exp_r2`)
+        //    while inline cards remain free to inspect `exp_smoke`.
+        let allTerminal = ManagedExperimentSelection.experimentJobs(from: [expSmoke, expR2Completed])
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveTopPanelExperiment(
+                from: allTerminal,
+                selectedRef: "exp_smoke",
+                compactTelemetryOnly: true
+            )?.jobRef,
+            "exp_r2"
+        )
+        XCTAssertEqual(
+            ManagedExperimentSelection.resolveSelectedExperiment(
+                from: allTerminal,
+                selectedRef: "exp_smoke"
+            )?.jobRef,
+            "exp_smoke"
+        )
+
+        // 5. Parallel lane label column gives generous aligned width for long arm names without clipping
+        //    on standard reading width, while remaining bounded on narrow split panes.
+        let lanes = expR1Running.progressLanes
+        let standardWidth = ManagedJobParallelSectionView.laneLabelColumnWidth(
+            for: lanes,
+            availableWidth: ActivityMarkdownView.readingWidth - 22
+        )
+        XCTAssertGreaterThanOrEqual(standardWidth, 180)
+        XCTAssertLessThanOrEqual(standardWidth, 240)
+
+        let narrowWidth = ManagedJobParallelSectionView.laneLabelColumnWidth(
+            for: lanes,
+            availableWidth: 420
+        )
+        XCTAssertGreaterThanOrEqual(narrowWidth, 140)
+        XCTAssertLessThan(narrowWidth, standardWidth)
+
+        // 6. Top RUNTIME bar title extracts concise project/version task title from prompts and fallbacks.
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.compactRuntimeTitle(
+                prompts: [
+                    "任务：orion-microfm `v0.2.1`「清零陈旧微批延迟 + 实盘分片 WS 限频对齐 + 新 Q1 (Seen-47 × 2026-12-10) G0–G4 全门禁双档冲正」",
+                    "可以，执行。",
+                ],
+                fallbackTitle: "v0.2 升级与三大盲测病灶"
+            ),
+            "orion-microfm v0.2.1"
+        )
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.compactRuntimeTitle(
+                prompts: ["**任务：LeadMM v1.1.6：实盘滑点排查**"],
+                fallbackTitle: nil
+            ),
+            "LeadMM v1.1.6"
+        )
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.compactRuntimeTitle(
+                prompts: ["继续"],
+                fallbackTitle: "v0.2 升级与三大盲测病灶"
+            ),
+            "v0.2 升级与三大盲测病灶"
+        )
+
+        // 7. Multi-tab inline card enables stabilized max-tab height locking.
+        XCTAssertFalse(InlineExperimentCardView.usesStabilizedMultiTabHeight(experimentCount: 1))
+        XCTAssertTrue(InlineExperimentCardView.usesStabilizedMultiTabHeight(experimentCount: 3))
+
+        // Default panel mode check remains intact.
+        let defaultPanel = ManagedJobsPanelView(jobs: [expSmoke, expR1Running])
+        XCTAssertFalse(defaultPanel.compactTelemetryOnly)
+        let compactPanel = ManagedJobsPanelView(jobs: [expSmoke, expR1Running], taskTitle: "orion-microfm v0.2.1", compactTelemetryOnly: true)
+        XCTAssertTrue(compactPanel.compactTelemetryOnly)
+        XCTAssertEqual(compactPanel.taskTitle, "orion-microfm v0.2.1")
+    }
+
+    @MainActor
+    func testRuntimeMasterBarOrderCollapseDeduplicationAndDiskIoTelemetry() throws {
+        // 1. Master bar pill order & expand/collapse deduplication contract.
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.masterBarTelemetryPillOrder,
+            ["eta", "cpu", "memory", "disk_io"]
+        )
+        XCTAssertTrue(ManagedJobsPanelView<EmptyView>.shouldShowResourcePillsInMasterBar(expanded: false))
+        XCTAssertFalse(ManagedJobsPanelView<EmptyView>.shouldShowResourcePillsInMasterBar(expanded: true))
+        XCTAssertEqual(
+            ManagedJobsPanelView<EmptyView>.hostComputeCardKinds,
+            ["cpu", "memory", "disk_io"]
+        )
+
+        // 2. Top-level disk I/O decoding + R/W breakdown + formatting.
+        let ioJob = try decodeJob([
+            "job_ref": "exp_io_1",
+            "name": "q1-v021-r1",
+            "state": "RUNNING",
+            "cpu_pct": 1600.0,
+            "rss_bytes": 13_357_348_000,
+            "io_read_bps": 88_290_099.2,   // 84.2 MB/s
+            "io_write_bps": 12_687_769.6,  // 12.1 MB/s
+            "elapsed_seconds": 95,
+            "eta_seconds": 180,
+            "log_tail": "",
+        ])
+        XCTAssertEqual(ioJob.diskIoText, "96.3 MB/s")
+        XCTAssertEqual(ioJob.diskIoBreakdownText, "R 84.2M · W 12.1M")
+
+        // 3. Fallback to progress/metrics disk_io_mb_s when top-level fields are omitted.
+        let fallbackIoJob = try decodeJob([
+            "job_ref": "exp_io_2",
+            "name": "q1-v021-r2",
+            "state": "RUNNING",
+            "progress": ["disk_io_mb_s": 256.5],
+            "log_tail": "",
+        ])
+        XCTAssertEqual(fallbackIoJob.diskIoText, "256.5 MB/s")
+        XCTAssertNil(fallbackIoJob.diskIoBreakdownText)
+
+        // 4. Formatter edge cases.
+        XCTAssertEqual(ManagedJob.formatBytesPerSecond(0), "0 B/s")
+        XCTAssertEqual(ManagedJob.formatBytesPerSecond(512), "512 B/s")
+        XCTAssertEqual(ManagedJob.formatBytesPerSecond(15_360), "15.0 KB/s")
+        XCTAssertEqual(ManagedJob.formatBytesPerSecond(1_610_612_736), "1.50 GB/s")
+
+        // 5. Telemetry tracker records diskIoMBps alongside CPU and RSS.
+        let tracker = ExperimentTelemetryTracker()
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        tracker.record(jobs: [ioJob], now: t0)
+        let sample = try XCTUnwrap(tracker.samples(for: "exp_io_1").first)
+        XCTAssertEqual(sample.cpuCores, 16.0, accuracy: 0.01)
+        XCTAssertEqual(sample.diskIoMBps, 96.3, accuracy: 0.1)
     }
 }

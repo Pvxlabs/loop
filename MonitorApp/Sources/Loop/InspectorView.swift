@@ -73,7 +73,8 @@ struct InspectorView: View {
         threadID: String,
         turnCount: Int
     ) -> some View {
-        let originTitle = turnMetaStore.geminiOrigin(for: threadID)
+        let turns = store.conversationTurns(for: latestTurn)
+        let originTitle = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns)
 
         return HStack(spacing: 10) {
             Text(rootTurn.titleText)
@@ -133,7 +134,8 @@ struct InspectorView: View {
                     rootTitle: rootTurn.titleText,
                     latestTurn: latestTurn,
                     threadIdentity: threadID,
-                    turnCount: turnCount
+                    turnCount: turnCount,
+                    turns: turns
                 )
                 handoffFlash = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
@@ -157,7 +159,7 @@ struct InspectorView: View {
             .help("复制本会话最新进展并唤起 Gemini Desktop（粘贴即可继续接手）")
 
             ToolbarIconButton(system: "info.circle", size: 13, help: "任务概览 (Overview)", active: diagnosticsOpen) {
-                originDraft = turnMetaStore.geminiOrigin(for: threadID) ?? ""
+                originDraft = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns) ?? ""
                 diagnosticsOpen.toggle()
             }
             .nativeFloatingPopover(isPresented: $diagnosticsOpen, preferredEdge: .minY) {

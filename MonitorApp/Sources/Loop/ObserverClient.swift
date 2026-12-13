@@ -36,13 +36,22 @@ enum ObserverEndpointPolicy {
         return false
     }
 
+    static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased()
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
     static func validates(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
+        guard let scheme = url.scheme?.lowercased(),
               let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil,
               url.query == nil, url.fragment == nil,
               (url.path.isEmpty || url.path == "/")
         else { return false }
+        if scheme == "http" {
+            return isLoopbackHost(host)
+        }
+        guard scheme == "https" else { return false }
         return (url.port ?? 443) == 443 || isPrivateHost(host)
     }
 }
@@ -571,6 +580,34 @@ public actor ObserverClient: ObserverServing, ArchiveSyncServing, CapsuleServing
             credential: { try ObserverKeychain.read(account: credentialAccount) }
         )
     }
+    /// Direct local loopback client reading `~/.config/loop/engine-token` in-process
+    /// without Keychain prompts or SSH/shell subprocess overhead.
+    public static func localLoopback(port: Int = 18788, tokenPath: String? = nil) throws -> ObserverClient {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = port
+        guard let url = components.url else {
+            throw MonitorError.invalidEndpoint
+        }
+        let resolvedPath = tokenPath ?? (NSHomeDirectory() as NSString)
+            .appendingPathComponent(".config/loop/engine-token")
+        return try ObserverClient(
+            baseURL: url,
+            session: Self.makeSession(),
+            streamSession: Self.makeStreamSession(),
+            credentialAccount: nil,
+            enableHostBridge: false,
+            credential: {
+                guard let raw = try? String(contentsOfFile: resolvedPath, encoding: .utf8) else {
+                    throw MonitorError.credentialUnavailable
+                }
+                let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty else { throw MonitorError.credentialUnavailable }
+                return token
+            }
+        )
+    }
     init(baseURL: URL, candidateCredential: String) throws {
         try self.init(
             baseURL: baseURL,
@@ -670,6 +707,9 @@ public actor ObserverClient: ObserverServing, ArchiveSyncServing, CapsuleServing
         request.httpMethod = method
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if targetBaseURL.scheme?.lowercased() == "http" {
+            request.setValue("close", forHTTPHeaderField: "Connection")
+        }
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1327,7 +1367,7 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
     }
 
     func tasks(active: Bool, offset: Int = 0) async throws -> TaskPage {
-        var merged: [ObservedTask] = []
+        var merged: [(ObservedTask, Int)] = []
         var latestObservedAt = ""
         var anyHasMore = false
         var nextOffset: Int?
@@ -1353,8 +1393,7 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
                         nextOffset = nextOffset ?? page.nextOffset
                     }
                     for item in page.items {
-                        taskOwners[item.taskRef] = index
-                        merged.append(item)
+                        merged.append((item, index))
                     }
                 case .failure(let error):
                     firstError = firstError ?? error
@@ -1365,8 +1404,7 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
                             nextOffset = nextOffset ?? cached.nextOffset
                         }
                         for item in cached.items {
-                            taskOwners[item.taskRef] = index
-                            merged.append(item)
+                            merged.append((item, index))
                         }
                     }
                 }
@@ -1374,7 +1412,27 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
         }
 
         if succeeded == 0 && merged.isEmpty { throw firstError ?? MonitorError.invalidResponse }
-        merged.sort { lhs, rhs in
+
+        // Deduplicate by taskRef when both the origin node (e.g. local air/imac)
+        // and the P620 Hub replica return the same task. Prefer newer updatedAt,
+        // and on ties prefer higher client index (local/peer live origin over Hub replica).
+        var bestByRef: [String: (item: ObservedTask, owner: Int)] = [:]
+        for (item, owner) in merged {
+            if let existing = bestByRef[item.taskRef] {
+                let lhsTs = existing.item.timestamps.updatedAt ?? existing.item.timestamps.lastProgressAt ?? ""
+                let rhsTs = item.timestamps.updatedAt ?? item.timestamps.lastProgressAt ?? ""
+                if rhsTs > lhsTs || (rhsTs == lhsTs && owner > existing.owner) {
+                    bestByRef[item.taskRef] = (item, owner)
+                }
+            } else {
+                bestByRef[item.taskRef] = (item, owner)
+            }
+        }
+        for (ref, entry) in bestByRef {
+            taskOwners[ref] = entry.owner
+        }
+        var deduped = bestByRef.values.map(\.item)
+        deduped.sort { lhs, rhs in
             let l = lhs.timestamps.lastProgressAt ?? lhs.timestamps.updatedAt ?? ""
             let r = rhs.timestamps.lastProgressAt ?? rhs.timestamps.updatedAt ?? ""
             return l > r
@@ -1382,7 +1440,7 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
         return TaskPage(
             schemaVersion: "1",
             observedAt: latestObservedAt,
-            items: merged,
+            items: deduped,
             nextOffset: nextOffset,
             hasMore: anyHasMore
         )
