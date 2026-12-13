@@ -204,12 +204,20 @@ public final class RemoteHubStore {
         return threads
     }
 
-    private func threadTurns(for task: ObservedTask, includeArchived: Bool = true) -> [ObservedTask] {
+    public func conversationTurns(for task: ObservedTask, includeArchived: Bool = true) -> [ObservedTask] {
         let threads = collapsedThreads(includeArchived: includeArchived)
         if let match = threads.first(where: { $0.turns.contains(where: { $0.taskRef == task.taskRef }) }) {
             return match.turns
         }
         return [task]
+    }
+
+    public func threadTitle(for task: ObservedTask) -> String {
+        let turns = conversationTurns(for: task, includeArchived: true)
+        if let root = turns.first {
+            return root.remoteDisplayTitle
+        }
+        return task.remoteDisplayTitle
     }
 
     public func liveSnapshot(for taskRef: String) -> ObservedTask? {
@@ -257,10 +265,11 @@ public final class RemoteHubStore {
     // MARK: - Unified Archive / Unarchive (Synced with Loop macOS)
 
     public func archiveTask(_ task: ObservedTask) {
-        let turns = threadTurns(for: task, includeArchived: true).filter(\.canRemoteArchive)
+        let turns = conversationTurns(for: task, includeArchived: true).filter(\.canRemoteArchive)
         guard !turns.isEmpty else { return }
 
         let iso = ISO8601DateFormatter().string(from: Date())
+        let title = threadTitle(for: task)
         var entries: [RemoteArchiveEntry] = []
         for turn in turns {
             localArchivedRefs.insert(turn.taskRef)
@@ -269,7 +278,7 @@ public final class RemoteHubStore {
             let entry = RemoteArchiveEntry(
                 taskRef: turn.taskRef,
                 executionRef: turn.executionRef,
-                title: task.remoteDisplayTitle,
+                title: title,
                 archivedAt: iso
             )
             entries.append(entry)
@@ -290,7 +299,7 @@ public final class RemoteHubStore {
     }
 
     public func unarchiveTask(_ task: ObservedTask) {
-        let turns = threadTurns(for: task, includeArchived: true)
+        let turns = conversationTurns(for: task, includeArchived: true)
         let refs = Set(turns.map(\.taskRef)).union([task.taskRef])
         for ref in refs {
             localArchivedRefs.remove(ref)

@@ -15,6 +15,9 @@ public struct RemoteTaskDetailView: View {
     let initialTask: ObservedTask
 
     @State private var task: ObservedTask
+    @State private var priorTurns: [ObservedTask] = []
+    @State private var priorTurnActivities: [String: [RemoteActivityMessage]] = [:]
+    @State private var expandedPriorPrompts: Set<String> = []
     @State private var activityMessages: [RemoteActivityMessage] = []
     @State private var activityCursor: String? = nil
     @State private var activityUnavailableOnHub = false
@@ -79,6 +82,19 @@ public struct RemoteTaskDetailView: View {
                         }
                         .foregroundStyle(LoopPalette.accent)
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
+                    // 0. Earlier conversation turns in the same thread (parentTaskId / tmux_session chain)
+                    if !priorTurns.isEmpty {
+                        ForEach(Array(priorTurns.enumerated()), id: \.element.taskRef) { idx, prior in
+                            priorTurnSection(prior, turnNumber: idx + 1)
+                        }
+
+                        turnDivider(
+                            turnNumber: priorTurns.count + 1,
+                            title: task.remoteDisplayTitle,
+                            status: task.remoteStatus
+                        )
                     }
 
                     // 1. User Prompt (cleanly unwrapped, collapsible when long)
@@ -358,6 +374,12 @@ public struct RemoteTaskDetailView: View {
                         .foregroundStyle(LoopPalette.accent)
                 }
 
+                if !priorTurns.isEmpty {
+                    Text("· \(priorTurns.count + 1) turns")
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
                 if store.isArchived(task) {
                     Text("· Archived")
                         .font(.system(size: 11.5, weight: .medium))
@@ -365,12 +387,125 @@ public struct RemoteTaskDetailView: View {
                 }
             }
 
-            Text(task.remoteDisplayTitle)
+            Text(priorTurns.first?.remoteDisplayTitle ?? store.threadTitle(for: task))
                 .font(.system(size: 20, weight: .bold))
                 .tracking(-0.2)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func turnDivider(turnNumber: Int, title: String, status: RemoteTaskStatus) -> some View {
+        HStack(spacing: 7) {
+            LinearStatusGlyph(status: status, size: 12)
+            Text("TURN \(turnNumber)")
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .tracking(0.4)
+            Text("·")
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+        }
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private func priorTurnSection(_ prior: ObservedTask, turnNumber: Int) -> some View {
+        let priorMsgs = priorTurnActivities[prior.taskRef] ?? []
+        let priorSnap = RemoteTranscriptBuilder.build(
+            from: priorMsgs,
+            isTerminal: true,
+            hasBlocker: prior.blocker != nil
+        )
+        let priorOutput: String? = {
+            if !priorSnap.assistantEntries.isEmpty {
+                return priorSnap.assistantEntries.map(\.markdown).joined(separator: "\n\n")
+            }
+            if let summary = prior.finalResult?.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !summary.isEmpty {
+                return summary
+            }
+            return nil
+        }()
+
+        VStack(alignment: .leading, spacing: 12) {
+            if turnNumber > 1 {
+                turnDivider(turnNumber: turnNumber, title: prior.remoteDisplayTitle, status: prior.remoteStatus)
+            }
+
+            if let prompt = priorSnap.userPrompts.last {
+                priorPromptCard(prompt, turnRef: prior.taskRef)
+            }
+
+            if let priorOutput {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("OUTPUT")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .tracking(0.4)
+                    RemoteMarkdownView(markdown: priorOutput)
+                }
+            } else if let blocker = prior.blocker {
+                blockerCard(code: blocker.code, message: blocker.message)
+            }
+        }
+        .padding(.bottom, 6)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 0.5)
+        }
+    }
+
+    private func priorPromptCard(_ prompt: String, turnRef: String) -> some View {
+        let isLong = prompt.count > 180 || prompt.components(separatedBy: .newlines).count > 4
+        let isExpanded = expandedPriorPrompts.contains(turnRef)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("PROMPT")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.4)
+                Spacer()
+                if isLong {
+                    Button {
+                        withAnimation(RemoteMotion.snappy) {
+                            if isExpanded {
+                                expandedPriorPrompts.remove(turnRef)
+                            } else {
+                                expandedPriorPrompts.insert(turnRef)
+                            }
+                        }
+                    } label: {
+                        Text(isExpanded ? "Collapse" : "More")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(LoopPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(prompt)
+                .font(.system(size: 14))
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineSpacing(3)
+                .lineLimit(isLong && !isExpanded ? 4 : nil)
+                .textSelection(.enabled)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
+        )
     }
 
     private func promptCard(_ prompt: String) -> some View {
@@ -699,10 +834,62 @@ public struct RemoteTaskDetailView: View {
         }
     }
 
+    private func loadPriorConversationTurns() async {
+        var chain = store.conversationTurns(for: task, includeArchived: true)
+        if let idx = chain.firstIndex(where: { $0.taskRef == task.taskRef }) {
+            chain[idx] = task
+        } else {
+            chain.append(task)
+        }
+
+        // Walk up `parentTaskId` even if the ancestor aged out of the 50-row recent cache.
+        var seenRefs = Set(chain.map(\.taskRef))
+        for _ in 0..<8 {
+            guard let parentRef = chain.first?.parentTaskId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !parentRef.isEmpty,
+                  !seenRefs.contains(parentRef) else {
+                break
+            }
+            if let parentTask = try? await store.fetchTaskDetail(parentRef) {
+                chain.insert(parentTask, at: 0)
+                seenRefs.insert(parentTask.taskRef)
+            } else {
+                break
+            }
+        }
+
+        let earlier = chain.filter { $0.taskRef != task.taskRef }
+        guard !earlier.isEmpty else {
+            if !priorTurns.isEmpty { priorTurns = [] }
+            return
+        }
+        priorTurns = earlier
+
+        for idx in earlier.indices {
+            guard !Task.isCancelled else { return }
+            var turn = earlier[idx]
+            if turn.executionRef == nil || turn.finalResult == nil {
+                if let detailed = try? await store.fetchTaskDetail(turn.taskRef) {
+                    turn = detailed
+                    if let pos = priorTurns.firstIndex(where: { $0.taskRef == detailed.taskRef }) {
+                        priorTurns[pos] = detailed
+                    }
+                }
+            }
+            if let execRef = turn.executionRef, !execRef.isEmpty,
+               let page = try? await store.fetchActivity(taskRef: turn.taskRef, executionRef: execRef, after: nil, limit: 240),
+               !page.items.isEmpty {
+                priorTurnActivities[turn.taskRef] = page.items.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+            }
+        }
+    }
+
     private func runLiveDetailAndActivityLoop() async {
         if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
             task = fresh
         }
+
+        await loadPriorConversationTurns()
 
         if let execRef = task.executionRef, !execRef.isEmpty {
             if let page = try? await store.fetchActivity(taskRef: task.taskRef, executionRef: execRef, after: nil, limit: 240) {

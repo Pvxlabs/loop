@@ -233,7 +233,7 @@ public struct LoopRemoteRootView: View {
                     store.markInboxRead(task)
                     inboxPath.append(NavigatedRemoteTask(task: task))
                 } label: {
-                    NativeInboxRowView(task: task, isUnread: unread)
+                    NativeInboxRowView(task: task, title: store.threadTitle(for: task), isUnread: unread)
                 }
                 .tint(.primary)
                 .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
@@ -477,7 +477,7 @@ public struct LoopRemoteRootView: View {
             store.markInboxRead(task)
             tasksPath.append(NavigatedRemoteTask(task: task))
         } label: {
-            LinearTaskRow(task: task, isArchived: isArchived)
+            LinearTaskRow(task: task, title: store.threadTitle(for: task), isArchived: isArchived)
         }
         .tint(.primary)
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
@@ -890,13 +890,14 @@ struct LinearStatusGlyph: View {
 /// Original clean 1-line Linear task row (`[StatusGlyph]  Title...          node`).
 private struct LinearTaskRow: View {
     let task: ObservedTask
+    let title: String
     var isArchived: Bool = false
 
     var body: some View {
         HStack(spacing: 10) {
             LinearStatusGlyph(status: task.remoteStatus, size: 16)
 
-            Text(task.remoteDisplayTitle)
+            Text(title)
                 .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(isArchived ? Color.secondary : Color.primary)
                 .lineLimit(1)
@@ -916,6 +917,7 @@ private struct LinearTaskRow: View {
 /// Clean Linear `Inbox` row inside `.plain` `List` (no disclosure chevron).
 private struct NativeInboxRowView: View {
     let task: ObservedTask
+    let title: String
     let isUnread: Bool
 
     var body: some View {
@@ -946,7 +948,7 @@ private struct NativeInboxRowView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(task.remoteDisplayTitle)
+                Text(title)
                     .font(.system(size: 15.5, weight: isUnread ? .medium : .regular))
                     .foregroundStyle(isUnread ? Color.primary : Color.primary.opacity(0.62))
                     .lineLimit(1)
