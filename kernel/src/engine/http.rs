@@ -76,14 +76,10 @@ fn write(store: &Store, surface: Option<&Surface>, args: &Value) -> Value {
         ("store", "upsert_capsule") => upsert_capsule(store, arguments).map_err(static_err),
         ("store", "delete_capsule") => delete_capsule(store, arguments).map_err(static_err),
         ("surface", "submit_task") => invoke_surface(surface, "loop_submit_task", arguments),
-        ("surface", "send_input") => {
-            let resolved = resolve_task_node_argument(store, arguments);
-            invoke_surface(surface, "loop_send_input", &resolved)
-        }
-        ("surface", "cancel_task") => {
-            let resolved = resolve_task_node_argument(store, arguments);
-            invoke_surface(surface, "loop_cancel_task", &resolved)
-        }
+        ("surface", "send_input") => resolve_task_node_argument(store, arguments)
+            .and_then(|resolved| invoke_surface(surface, "loop_send_input", &resolved)),
+        ("surface", "cancel_task") => resolve_task_node_argument(store, arguments)
+            .and_then(|resolved| invoke_surface(surface, "loop_cancel_task", &resolved)),
         _ => Err((404, Cow::Borrowed("NOT_FOUND"))),
     };
     match outcome {
@@ -105,40 +101,58 @@ fn invoke_surface(
         .map_err(|err| map_surface_error(&err))
 }
 
+fn normalize_node_label(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.strip_suffix(".local").unwrap_or(&trimmed);
+    match base {
+        "workstation-p620" => "p620".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// For task-scoped remote actions (`send_input`, `cancel_task`, `peek_pane`),
 /// infer the target node from `federated_tasks.origin_host` when the caller
 /// omitted `node` and the task does not live in the local SQLite store.
-fn resolve_task_node_argument(store: &Store, arguments: &Value) -> Value {
+/// When the caller explicitly passes a `node` that contradicts the recorded
+/// `origin_host` of a federated task, reject with `403 NODE_MISMATCH`.
+fn resolve_task_node_argument(
+    store: &Store,
+    arguments: &Value,
+) -> std::result::Result<Value, ApiErr> {
     let explicit_node = arguments
         .get("node")
         .and_then(Value::as_str)
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if explicit_node {
-        return arguments.clone();
-    }
+        .filter(|s| !s.is_empty());
     let Some(task_ref) = arguments.get("task_ref").and_then(Value::as_str) else {
-        return arguments.clone();
+        return Ok(arguments.clone());
     };
     if store.get_task(task_ref).ok().flatten().is_some() {
-        return arguments.clone();
+        return Ok(arguments.clone());
     }
     if let Ok(Some(rec)) = store.get_federated_task(task_ref) {
         let origin = rec.origin_host.trim();
         if !origin.is_empty() {
+            if let Some(explicit) = explicit_node {
+                if normalize_node_label(explicit) != normalize_node_label(origin) {
+                    return Err((403, Cow::Borrowed("NODE_MISMATCH")));
+                }
+                return Ok(arguments.clone());
+            }
             let mut patched = arguments.clone();
             if let Some(obj) = patched.as_object_mut() {
                 obj.insert("node".into(), json!(origin));
             }
-            return patched;
+            return Ok(patched);
         }
     }
-    arguments.clone()
+    Ok(arguments.clone())
 }
 
 fn map_surface_error(err: &str) -> ApiErr {
     let code = err.trim();
     let status = match code {
+        "TASK_READ_ONLY" | "READ_ONLY_MODE" | "NODE_MISMATCH" => 403,
         "TASK_NOT_FOUND" | "PROPOSAL_NOT_FOUND" => 404,
         "TASK_NOT_WAITING"
         | "TASK_ALREADY_TERMINAL"
@@ -592,10 +606,8 @@ fn read(
         ("store", "cruise_state") => cruise_state_federated(store, surface, arguments),
         ("store", "dataprep_state") => dataprep_state(store).map_err(static_err),
         ("surface", "engine_status") => invoke_surface(surface, "loop_engine_status", arguments),
-        ("surface", "peek_pane") => {
-            let resolved = resolve_task_node_argument(store, arguments);
-            invoke_surface(surface, "loop_peek_pane", &resolved)
-        }
+        ("surface", "peek_pane") => resolve_task_node_argument(store, arguments)
+            .and_then(|resolved| invoke_surface(surface, "loop_peek_pane", &resolved)),
         ("network", "list") => Ok(projection::observation_page()),
         ("network", _) => Err((404, Cow::Borrowed("OBSERVATION_NOT_FOUND"))),
         _ => Err((503, Cow::Borrowed("PROJECTION_UNAVAILABLE"))),
@@ -1456,14 +1468,26 @@ mod tests {
             }])
             .unwrap();
 
-        let resolved = resolve_task_node_argument(&store, &json!({"task_ref": "tsk_remote_1"}));
+        let resolved =
+            resolve_task_node_argument(&store, &json!({"task_ref": "tsk_remote_1"})).unwrap();
         assert_eq!(resolved["node"], "imac");
 
-        let explicit = resolve_task_node_argument(
+        // Matching node (including .local alias) is accepted.
+        let matching = resolve_task_node_argument(
+            &store,
+            &json!({"task_ref": "tsk_remote_1", "node": "imac.local"}),
+        )
+        .unwrap();
+        assert_eq!(matching["node"], "imac.local");
+
+        // Conflicting explicit node is rejected with 403 NODE_MISMATCH.
+        let mismatch = resolve_task_node_argument(
             &store,
             &json!({"task_ref": "tsk_remote_1", "node": "air"}),
-        );
-        assert_eq!(explicit["node"], "air");
+        )
+        .unwrap_err();
+        assert_eq!(mismatch.0, 403);
+        assert_eq!(mismatch.1, "NODE_MISMATCH");
 
         let local = store
             .submit(crate::engine::store::SubmitRequest {
@@ -1482,8 +1506,13 @@ mod tests {
             })
             .unwrap();
         let local_resolved =
-            resolve_task_node_argument(&store, &json!({"task_ref": local.task_ref}));
+            resolve_task_node_argument(&store, &json!({"task_ref": local.task_ref})).unwrap();
         assert!(local_resolved.get("node").is_none());
+
+        // Verify 403 error mappings for security codes.
+        assert_eq!(map_surface_error("TASK_READ_ONLY").0, 403);
+        assert_eq!(map_surface_error("READ_ONLY_MODE").0, 403);
+        assert_eq!(map_surface_error("NODE_MISMATCH").0, 403);
     }
 
     #[test]

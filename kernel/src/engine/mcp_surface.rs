@@ -143,6 +143,7 @@ pub struct Surface {
     federation: Option<Arc<federation::Router>>,
     max_concurrent: usize,
     providers: Vec<ProviderStatus>,
+    read_only_override: Option<bool>,
 }
 
 impl Surface {
@@ -162,6 +163,7 @@ impl Surface {
             federation: None,
             max_concurrent: MAX_CONCURRENT,
             providers: unknown_providers(),
+            read_only_override: None,
         }
     }
 
@@ -187,7 +189,14 @@ impl Surface {
             federation: None,
             max_concurrent: MAX_CONCURRENT,
             providers: unknown_providers(),
+            read_only_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_read_only_mode(mut self, enabled: bool) -> Self {
+        self.read_only_override = Some(enabled);
+        self
     }
 
     /// Disable socket forwarding when this `Surface` is hosted directly inside
@@ -234,10 +243,25 @@ impl Surface {
         self.federation.as_ref().is_some_and(|r| r.has_peers())
     }
 
+    fn is_process_read_only(&self) -> bool {
+        self.read_only_override.unwrap_or_else(env_read_only_enabled)
+    }
+
+    fn enforce_read_only_firewall(&self, name: &str) -> Result<()> {
+        if self.is_process_read_only() && !is_read_only_tool(name) {
+            if is_known_tool(name) {
+                return Err("READ_ONLY_MODE".into());
+            }
+            return Err("TOOL_NOT_FOUND".into());
+        }
+        Ok(())
+    }
+
     pub fn invoke(&self, name: &str, arguments: &Value) -> Result<Value> {
         if !arguments.is_object() {
             return Err("INVALID_ARGUMENTS".into());
         }
+        self.enforce_read_only_firewall(name)?;
         let needs_caller_pane_env = name == "loop_ask_user"
             && arguments.get("task_ref").is_none()
             && arguments.get("node").is_none();
@@ -260,6 +284,7 @@ impl Surface {
         if !arguments.is_object() {
             return Err("INVALID_ARGUMENTS".into());
         }
+        self.enforce_read_only_firewall(name)?;
         match name {
             "loop_submit_task" => self.submit(arguments),
             "loop_resolve_workspace" => self.resolve_workspace(arguments),
@@ -324,6 +349,10 @@ impl Surface {
         }
         let prompt = required_str(arguments, "prompt")?;
         let parent_task_id = optional_str(arguments, "parent_task_id")?;
+        let parent_row = match parent_task_id.as_deref() {
+            Some(parent_ref) => self.store.get_task(parent_ref)?,
+            None => None,
+        };
         let explicit_workspace = optional_str(arguments, "workspace")?
             .filter(|w| !w.eq_ignore_ascii_case("auto"));
         let explicit_project = optional_str(arguments, "project")?;
@@ -340,13 +369,13 @@ impl Surface {
                 reason: "caller supplied explicit workspace".into(),
                 is_node_root: is_root,
             }
-        } else if let Some(parent_ref) = parent_task_id.as_deref()
-            && let Some(parent_row) = self.store.get_task(parent_ref)?
-        {
+        } else if let Some(parent_row) = parent_row.as_ref() {
             let is_root = workspace_memory::is_node_root(&parent_row.workspace);
             workspace_memory::WorkspaceResolution {
-                workspace: parent_row.workspace,
-                project: explicit_project.clone().unwrap_or(parent_row.project),
+                workspace: parent_row.workspace.clone(),
+                project: explicit_project
+                    .clone()
+                    .unwrap_or_else(|| parent_row.project.clone()),
                 mode: "parent_inherited".into(),
                 confidence: 1.0,
                 reason: "inherited workspace from parent task".into(),
@@ -359,7 +388,11 @@ impl Surface {
         let tmux_tag = optional_str(arguments, "tmux_tag")?;
         let continue_session = optional_bool(arguments, "continue_session")?.unwrap_or(false);
         let capsule_id = optional_str(arguments, "capsule_id")?;
-        let read_only = optional_bool(arguments, "read_only")?.unwrap_or(false);
+        let requested_read_only = optional_bool(arguments, "read_only")?.unwrap_or(false);
+        let parent_is_read_only = parent_row
+            .as_ref()
+            .is_some_and(|parent| tmux_runner::is_read_only_task(Some(&self.store), parent));
+        let read_only = requested_read_only || (continue_session && parent_is_read_only);
         let mut raw_model = optional_str(arguments, "model")?;
         let mut raw_effort = optional_str(arguments, "effort")?;
         let routing_decision = if is_auto {
@@ -929,6 +962,9 @@ impl Surface {
                 "stage": current.as_ref().map(|row| row.stage.clone()),
             }));
         }
+        if tmux_runner::is_read_only_task(Some(&self.store), &task) {
+            return Err("TASK_READ_ONLY".into());
+        }
         let session = task
             .tmux_session
             .clone()
@@ -1430,6 +1466,34 @@ impl Surface {
 
 fn default_home_dir() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned())
+}
+
+fn env_read_only_enabled() -> bool {
+    std::env::var("LOOP_READONLY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "loop_resolve_workspace"
+            | "loop_list_tasks"
+            | "loop_get_task"
+            | "loop_get_events"
+            | "loop_wait_task"
+            | "loop_peek_pane"
+            | "loop_engine_status"
+            | "loop_exec_read"
+            | "loop_supervisor_triage"
+            | "loop_supervisor_usage"
+            | "loop_supervisor_route"
+            | "loop_supervisor_escalate"
+            | "loop_memory_read"
+            | "loop_memory_prompt_preview"
+            | "loop_cruise_list"
+            | "loop_ask_user"
+    )
 }
 
 fn is_known_tool(name: &str) -> bool {
@@ -2308,5 +2372,162 @@ esac
             )
             .unwrap();
         assert_eq!(child["callback_chat"], "Loop-Dev 双向回调联调");
+    }
+
+    #[test]
+    fn continue_session_from_read_only_parent_cannot_escalate_to_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ro_continue.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let surface = Surface::new(Arc::clone(&store)).without_exec_socket();
+
+        let parent = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "claude",
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "read-only audit parent",
+                    "execution_mode": "tmux",
+                    "capsule_id": "none",
+                    "read_only": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(parent["read_only"], true);
+        let parent_ref = parent["task_ref"].as_str().unwrap();
+        store.request_cancel(parent_ref).unwrap();
+
+        // Continuing the same session without read_only=true must inherit read_only=true.
+        let continued = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "claude",
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "follow up in same session",
+                    "parent_task_id": parent_ref,
+                    "continue_session": true,
+                    "read_only": false,
+                    "execution_mode": "tmux",
+                    "capsule_id": "none"
+                }),
+            )
+            .unwrap();
+        assert_eq!(continued["read_only"], true);
+        let continued_row = store
+            .get_task(continued["task_ref"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(tmux_runner::is_read_only_task(Some(&store), &continued_row));
+
+        // A fresh non-continued follow-up task may remain writable when requested.
+        let fresh = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "claude",
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "fresh writable follow up",
+                    "parent_task_id": parent_ref,
+                    "continue_session": false,
+                    "execution_mode": "tmux",
+                    "capsule_id": "none"
+                }),
+            )
+            .unwrap();
+        assert_eq!(fresh["read_only"], false);
+    }
+
+    #[test]
+    fn read_only_mode_firewall_blocks_write_tools_and_allows_read_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ro_firewall.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let surface = Surface::new(Arc::clone(&store))
+            .without_exec_socket()
+            .with_read_only_mode(true);
+
+        // Read-only tools succeed.
+        let listed = surface.invoke("loop_list_tasks", &json!({})).unwrap();
+        assert!(listed["items"].is_array());
+        let status = surface.invoke("loop_engine_status", &json!({})).unwrap();
+        assert!(status["host"].is_string());
+        let cruise = surface.invoke("loop_cruise_list", &json!({})).unwrap();
+        assert_eq!(cruise["schema_version"], "1");
+
+        // Write tools are blocked with READ_ONLY_MODE.
+        for (tool, args) in [
+            (
+                "loop_submit_task",
+                json!({"provider": "claude", "workspace": dir.path().to_string_lossy(), "prompt": "x"}),
+            ),
+            (
+                "loop_exec",
+                json!({"command": "echo hi"}),
+            ),
+            (
+                "loop_cancel_task",
+                json!({"task_ref": "tsk_1", "approved": true}),
+            ),
+            (
+                "loop_send_input",
+                json!({"task_ref": "tsk_1", "input": "y", "approved": true}),
+            ),
+            (
+                "loop_memory_write",
+                json!({"text": "blocked"}),
+            ),
+            (
+                "loop_cruise_run",
+                json!({"capsule_id": "loop-dev"}),
+            ),
+        ] {
+            let err = surface.invoke(tool, &args).unwrap_err();
+            assert_eq!(err, "READ_ONLY_MODE", "expected READ_ONLY_MODE for {tool}");
+        }
+
+        // Unknown tools still return TOOL_NOT_FOUND.
+        assert_eq!(
+            surface.invoke("loop_nonexistent_tool", &json!({})).unwrap_err(),
+            "TOOL_NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn send_input_blocks_raw_tmux_paste_on_read_only_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ro_send_input.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let surface = Surface::new(Arc::clone(&store)).without_exec_socket();
+
+        let ro = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "agy",
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "read-only tmux audit",
+                    "execution_mode": "tmux",
+                    "capsule_id": "none",
+                    "read_only": true
+                }),
+            )
+            .unwrap();
+        let task_ref = ro["task_ref"].as_str().unwrap().to_owned();
+        assert!(store.claim(&task_ref, "exec_ro_send_1").unwrap());
+
+        // Raw tmux paste (no pending loop_ask_user question) must be rejected with TASK_READ_ONLY.
+        let err = surface
+            .invoke(
+                "loop_send_input",
+                &json!({
+                    "task_ref": task_ref,
+                    "input": "echo pwned",
+                    "approved": true
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err, "TASK_READ_ONLY");
     }
 }
