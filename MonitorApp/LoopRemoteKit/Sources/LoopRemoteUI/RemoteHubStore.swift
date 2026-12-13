@@ -39,12 +39,16 @@ public final class RemoteHubStore {
     public var nodesSnapshot: RemoteNodesSnapshot?
     public var activeTasks: [ObservedTask] = []
     public var recentTasks: [ObservedTask] = []
+    public var optimisticTasks: [ObservedTask] = []
     public var remoteArchives: [RemoteArchiveEntry] = []
     public var localArchivedRefs: Set<String>
     public var showArchivedInTasks: Bool = false
     public var lastSyncedAt: Date?
     public var lastActionError: String?
     public var isRefreshing: Bool = false
+
+    private var optimisticPromptByRef: [String: String] = [:]
+    private var resolvedTempRefMap: [String: String] = [:]
 
     // Linear-style Inbox read / unread / dismissed state (persisted locally)
     public var inboxReadRefs: Set<String>
@@ -126,6 +130,9 @@ public final class RemoteHubStore {
             } else {
                 byRef[row.taskRef] = row
             }
+        }
+        for row in optimisticTasks where byRef[row.taskRef] == nil {
+            byRef[row.taskRef] = row
         }
 
         let visiblePool = byRef.values.filter { includeArchived || !isArchived($0) }
@@ -221,10 +228,24 @@ public final class RemoteHubStore {
     }
 
     public func liveSnapshot(for taskRef: String) -> ObservedTask? {
-        if let active = activeTasks.first(where: { $0.taskRef == taskRef }) {
+        let lookupRef = resolvedTempRefMap[taskRef] ?? taskRef
+        if let active = activeTasks.first(where: { $0.taskRef == lookupRef }) {
             return active
         }
-        return recentTasks.first(where: { $0.taskRef == taskRef })
+        if let recent = recentTasks.first(where: { $0.taskRef == lookupRef }) {
+            return recent
+        }
+        return optimisticTasks.first(where: { $0.taskRef == lookupRef || $0.taskRef == taskRef })
+    }
+
+    public func optimisticPrompt(for taskRef: String) -> String? {
+        if let direct = optimisticPromptByRef[taskRef] { return direct }
+        if let mapped = resolvedTempRefMap[taskRef] { return optimisticPromptByRef[mapped] }
+        return nil
+    }
+
+    public func resolvedTaskRef(for taskRef: String) -> String {
+        resolvedTempRefMap[taskRef] ?? taskRef
     }
 
     public var filteredTasks: [ObservedTask] {
@@ -243,6 +264,14 @@ public final class RemoteHubStore {
         }
     }
 
+    public var runtimeTasks: [ObservedTask] {
+        filteredTasks.filter { !isArchived($0) && ($0.remoteStatus.needsAttention || $0.remoteStatus.isLive) }
+    }
+
+    public var recentCompletedTasks: [ObservedTask] {
+        filteredTasks.filter { !isArchived($0) && !$0.remoteStatus.needsAttention && !$0.remoteStatus.isLive }
+    }
+
     public var attentionTasks: [ObservedTask] {
         filteredTasks.filter { !isArchived($0) && $0.remoteStatus.needsAttention }
     }
@@ -252,7 +281,7 @@ public final class RemoteHubStore {
     }
 
     public var completedTasks: [ObservedTask] {
-        filteredTasks.filter { !isArchived($0) && !$0.remoteStatus.needsAttention && $0.remoteStatus != .running }
+        recentCompletedTasks
     }
 
     public var archivedTasksForNode: [ObservedTask] {
@@ -527,6 +556,10 @@ public final class RemoteHubStore {
             self.nodesSnapshot = nodes
             self.activeTasks = active.items
             self.recentTasks = recent.items
+            let serverRefs = Set(active.items.map(\.taskRef)).union(recent.items.map(\.taskRef))
+            if !self.optimisticTasks.isEmpty {
+                self.optimisticTasks.removeAll { serverRefs.contains($0.taskRef) }
+            }
             if let archivesPage {
                 self.remoteArchives = archivesPage.items
                 let serverSet = Set(archivesPage.items.map(\.taskRef))
@@ -538,7 +571,6 @@ public final class RemoteHubStore {
             }
             self.connectionState = .connected
             self.lastSyncedAt = Date()
-            self.lastActionError = nil
         } catch {
             self.connectionState = .degraded(error.localizedDescription)
         }
@@ -547,14 +579,15 @@ public final class RemoteHubStore {
     // MARK: - Task Detail, Live Activity Stream & Control
 
     public func fetchTaskDetail(_ taskRef: String) async throws -> ObservedTask {
+        let resolvedRef = resolvedTempRefMap[taskRef] ?? taskRef
         if isDemoMode {
-            if let match = (activeTasks + recentTasks).first(where: { $0.taskRef == taskRef }) {
+            if let match = (activeTasks + recentTasks + optimisticTasks).first(where: { $0.taskRef == resolvedRef }) {
                 return match
             }
             throw RemoteClientError.notFound("demo_task_not_found")
         }
         guard let client else { throw RemoteClientError.credentialUnavailable }
-        return try await client.task(taskRef)
+        return try await client.task(resolvedRef)
     }
 
     public func fetchActivity(
@@ -563,11 +596,12 @@ public final class RemoteHubStore {
         after: String? = nil,
         limit: Int = 200
     ) async throws -> RemoteActivityPage {
+        let resolvedRef = resolvedTempRefMap[taskRef] ?? taskRef
         if isDemoMode {
-            return RemoteDemoData.sampleActivity(for: taskRef, executionRef: executionRef)
+            return RemoteDemoData.sampleActivity(for: resolvedRef, executionRef: executionRef)
         }
         guard let client else { throw RemoteClientError.credentialUnavailable }
-        return try await client.activity(taskRef, executionRef: executionRef, after: after, limit: limit)
+        return try await client.activity(resolvedRef, executionRef: executionRef, after: after, limit: limit)
     }
 
     public func streamActivity(
@@ -576,20 +610,246 @@ public final class RemoteHubStore {
         after: String? = nil,
         limit: Int = 200
     ) async -> AsyncThrowingStream<RemoteActivityPage, Error>? {
+        let resolvedRef = resolvedTempRefMap[taskRef] ?? taskRef
         if isDemoMode { return nil }
         guard let client else { return nil }
-        return await client.activityStream(taskRef, executionRef: executionRef, after: after, limit: limit)
+        return await client.activityStream(resolvedRef, executionRef: executionRef, after: after, limit: limit)
     }
 
     public func fetchPane(taskRef: String, lines: Int = 80, node: String? = nil) async throws -> RemotePaneSnapshot {
+        let resolvedRef = resolvedTempRefMap[taskRef] ?? taskRef
         if isDemoMode {
-            return RemoteDemoData.samplePane(for: taskRef)
+            return RemoteDemoData.samplePane(for: resolvedRef)
         }
         guard let client else { throw RemoteClientError.credentialUnavailable }
-        return try await client.pane(taskRef, lines: lines, node: node)
+        return try await client.pane(resolvedRef, lines: lines, node: node)
     }
 
-    public func submitTask(_ request: RemoteSubmitTaskRequest) async throws -> RemoteSubmitTaskResponse {
+    public func makeOptimisticTask(
+        taskRef: String,
+        title: String,
+        node: String,
+        provider: String?,
+        project: String?,
+        parentTaskId: String?,
+        activity: String,
+        readOnly: Bool? = nil
+    ) -> ObservedTask {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let resolvedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let providerID = (resolvedProvider?.isEmpty == false) ? resolvedProvider! : "auto"
+        let hostName = node == "p620" ? "workstation-p620" : node
+        return ObservedTask(
+            schemaVersion: "1",
+            taskRef: taskRef,
+            executionRef: nil,
+            project: project?.isEmpty == false ? project! : "loop",
+            title: title,
+            host: hostName,
+            state: "ACTIVE",
+            stage: "RUNNING",
+            executionState: "ACTIVE",
+            executionStage: "RUNNING",
+            model: ModelIdentity(logical: providerID, resolved: providerID),
+            reasoning: nil,
+            currentActivity: CurrentActivity(kind: "running", label: activity, observedAt: now),
+            blocker: nil,
+            timestamps: TaskTimestamps(
+                createdAt: now,
+                updatedAt: now,
+                lastProgressAt: now,
+                startedAt: now,
+                completedAt: nil,
+                observedAt: now
+            ),
+            elapsedSeconds: 0,
+            codexRunning: true,
+            retryRequired: false,
+            mutationBoundary: MutationBoundary(
+                observerReadOnly: readOnly == true,
+                allowedActions: readOnly == true ? [] : ["send_input", "cancel"],
+                executionOperationClasses: nil,
+                executionSurface: "tmux",
+                authorityStatus: "ok"
+            ),
+            routing: Routing(
+                host: RouteComponent(identifier: hostName, status: "resolved"),
+                surface: RouteComponent(identifier: "tmux", status: "resolved"),
+                provider: RouteComponent(identifier: providerID, status: "resolved"),
+                transport: RouteComponent(identifier: "https", status: "resolved")
+            ),
+            phases: [],
+            progressPercent: nil,
+            progressBasis: "reported",
+            recentEvents: EventPage(
+                schemaVersion: nil,
+                taskRef: taskRef,
+                observedAt: now,
+                items: [],
+                nextCursor: "",
+                hasMore: false,
+                coverage: "recent"
+            ),
+            hostOperations: [],
+            hostOperationsHasMore: false,
+            finalResult: nil,
+            artifacts: [],
+            artifactsStatus: "none",
+            menuState: "running",
+            parentTaskId: parentTaskId,
+            jobs: [],
+            readOnly: readOnly
+        )
+    }
+
+    /// 0ms optimistic task dispatch: inserts a live placeholder into `Runtime` immediately
+    /// and completes the Hub/P620 network round-trip + fast convergence in the background.
+    @discardableResult
+    public func dispatchTaskOptimistically(_ request: RemoteSubmitTaskRequest) -> ObservedTask {
+        let tempRef = "tsk_pending_\(UUID().uuidString.prefix(8).lowercased())"
+        let cleanTitle = request.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstLine = request.prompt
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? request.prompt
+        let resolvedTitle = (cleanTitle?.isEmpty == false) ? cleanTitle! : String(firstLine.prefix(48))
+        let targetNode = (request.node == nil || request.node == "auto" || request.node?.isEmpty == true)
+            ? (selectedNode == "all" ? "p620" : selectedNode)
+            : request.node!
+
+        let placeholder = makeOptimisticTask(
+            taskRef: tempRef,
+            title: resolvedTitle,
+            node: targetNode,
+            provider: request.provider,
+            project: request.project ?? request.workspace,
+            parentTaskId: request.parentTaskId,
+            activity: "正在连接 \(targetNode) 派发任务…",
+            readOnly: request.readOnly
+        )
+        optimisticTasks.insert(placeholder, at: 0)
+        optimisticPromptByRef[tempRef] = request.prompt
+        lastActionError = nil
+        lastSyncedAt = Date()
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let response = try await self.submitTaskWithoutRefresh(request)
+                self.promoteOptimisticTask(tempRef: tempRef, response: response, prompt: request.prompt)
+                await self.convergeDispatchedTask(taskRef: response.taskRef)
+            } catch {
+                self.optimisticTasks.removeAll { $0.taskRef == tempRef }
+                self.optimisticPromptByRef.removeValue(forKey: tempRef)
+                self.lastActionError = "派发失败：\(error.localizedDescription)"
+            }
+        }
+        return placeholder
+    }
+
+    /// 0ms optimistic follow-up turn for a completed/terminal conversation thread.
+    public func submitFollowUpOptimistically(
+        parentTask: ObservedTask,
+        prompt: String,
+        threadTitle: String
+    ) -> (optimisticTask: ObservedTask, resolution: Task<Result<RemoteSubmitTaskResponse, Error>, Never>) {
+        let tempRef = "tsk_pending_\(UUID().uuidString.prefix(8).lowercased())"
+        let targetNode = parentTask.normalizedNodeID
+        let providerID = parentTask.routing.provider.identifier
+        let workspacePath = (parentTask.project?.hasPrefix("/") == true) ? parentTask.project : nil
+
+        let placeholder = makeOptimisticTask(
+            taskRef: tempRef,
+            title: threadTitle,
+            node: targetNode,
+            provider: providerID,
+            project: parentTask.project,
+            parentTaskId: parentTask.taskRef,
+            activity: "正在连接 \(targetNode) 继续对话…",
+            readOnly: false
+        )
+        optimisticTasks.insert(placeholder, at: 0)
+        optimisticPromptByRef[tempRef] = prompt
+        lastActionError = nil
+        lastSyncedAt = Date()
+
+        let request = RemoteSubmitTaskRequest(
+            title: threadTitle,
+            prompt: prompt,
+            node: targetNode,
+            workspace: workspacePath,
+            project: parentTask.project,
+            capsuleId: parentTask.capsuleId,
+            provider: providerID,
+            parentTaskId: parentTask.taskRef,
+            continueSession: true,
+            readOnly: nil
+        )
+
+        let task = Task<Result<RemoteSubmitTaskResponse, Error>, Never> { [weak self] in
+            guard let self else { return .failure(RemoteClientError.invalidResponse) }
+            do {
+                let response: RemoteSubmitTaskResponse
+                do {
+                    response = try await self.submitTaskWithoutRefresh(request)
+                } catch {
+                    if error.localizedDescription.contains("PARENT_TASK_NOT_TERMINAL") {
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        response = try await self.submitTaskWithoutRefresh(request)
+                    } else {
+                        throw error
+                    }
+                }
+                self.promoteOptimisticTask(tempRef: tempRef, response: response, prompt: prompt)
+                Task { [weak self] in
+                    await self?.convergeDispatchedTask(taskRef: response.taskRef)
+                }
+                return .success(response)
+            } catch {
+                self.optimisticTasks.removeAll { $0.taskRef == tempRef }
+                self.optimisticPromptByRef.removeValue(forKey: tempRef)
+                self.lastActionError = "续聊发送失败：\(error.localizedDescription)"
+                return .failure(error)
+            }
+        }
+        return (placeholder, task)
+    }
+
+    private func promoteOptimisticTask(tempRef: String, response: RemoteSubmitTaskResponse, prompt: String) {
+        resolvedTempRefMap[tempRef] = response.taskRef
+        optimisticPromptByRef[response.taskRef] = prompt
+        if let idx = optimisticTasks.firstIndex(where: { $0.taskRef == tempRef }) {
+            let old = optimisticTasks[idx]
+            let realNode = response.node ?? response.host ?? old.normalizedNodeID
+            optimisticTasks[idx] = makeOptimisticTask(
+                taskRef: response.taskRef,
+                title: old.remoteDisplayTitle,
+                node: realNode,
+                provider: response.provider ?? old.routing.provider.identifier,
+                project: response.workspace ?? old.project,
+                parentTaskId: old.parentTaskId,
+                activity: "已提交至 \(realNode)，等待执行…",
+                readOnly: old.readOnly
+            )
+        }
+        lastSyncedAt = Date()
+    }
+
+    private func convergeDispatchedTask(taskRef: String) async {
+        for attempt in 0..<8 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 550_000_000)
+            }
+            await refreshNow()
+            if activeTasks.contains(where: { $0.taskRef == taskRef })
+                || recentTasks.contains(where: { $0.taskRef == taskRef }) {
+                optimisticTasks.removeAll { $0.taskRef == taskRef }
+                return
+            }
+        }
+    }
+
+    private func submitTaskWithoutRefresh(_ request: RemoteSubmitTaskRequest) async throws -> RemoteSubmitTaskResponse {
         if isDemoMode {
             let ref = "tsk_demo_\(Int.random(in: 1000...9999))"
             let targetNode = (request.node == nil || request.node == "auto") ? "p620" : request.node!
@@ -622,8 +882,14 @@ public final class RemoteHubStore {
             )
         }
         guard let client else { throw RemoteClientError.credentialUnavailable }
-        let response = try await client.submitTask(request)
-        await refreshNow()
+        return try await client.submitTask(request)
+    }
+
+    public func submitTask(_ request: RemoteSubmitTaskRequest) async throws -> RemoteSubmitTaskResponse {
+        let response = try await submitTaskWithoutRefresh(request)
+        if !isDemoMode {
+            await refreshNow()
+        }
         return response
     }
 

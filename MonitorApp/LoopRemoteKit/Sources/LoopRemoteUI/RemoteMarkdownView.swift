@@ -208,21 +208,28 @@ struct RemoteMarkdownView: View {
     }
 }
 
-// MARK: - Loop macOS-Style Horizontally Scrollable Markdown Table
+// MARK: - Loop macOS-Style Markdown Table (Full-Width 2-Col + Auto-Filling 3+ Col)
 
-/// Styled Markdown table matching Loop macOS `MarkdownTableMetrics` width calculation
-/// (`min 76pt`, `max 220pt`, CJK = 1em / ASCII = 0.58em) with monospaced digits & semantic polarity.
+/// Styled Markdown table with inline Markdown rendering, full-width 2-column layout,
+/// and horizontally scrollable 3+ column layout that never cuts off on the right edge.
 struct RemoteMarkdownTableView: View {
     let headers: [String]
     let rows: [[String]]
 
+    private var columnCount: Int {
+        max(headers.count, rows.map(\.count).max() ?? 0)
+    }
+
     private var columnWidths: [CGFloat] {
-        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        let colCount = columnCount
         guard colCount > 0 else { return [] }
         return (0..<colCount).map { col in
-            var maxWidth = estimateCellWidth(col < headers.count ? headers[col] : "", fontSize: 11.5)
+            var maxWidth = estimateCellWidth(plainText(col < headers.count ? headers[col] : ""), fontSize: 11.5)
             for row in rows where col < row.count {
-                maxWidth = max(maxWidth, estimateCellWidth(row[col], fontSize: 12.5))
+                maxWidth = max(maxWidth, estimateCellWidth(plainText(row[col]), fontSize: 12.5))
+            }
+            if colCount == 2 && col == 0 {
+                return min(116, max(64, maxWidth + 20))
             }
             return min(220, max(76, maxWidth + 22))
         }
@@ -231,62 +238,137 @@ struct RemoteMarkdownTableView: View {
     var body: some View {
         let widths = columnWidths
         let colCount = widths.count
-        if colCount > 0 {
+        if colCount == 2 {
+            twoColumnTable(firstColumnWidth: widths[0])
+                .tableCardContainer(background: tableBackground)
+        } else if colCount > 0 {
+            let totalWidth = widths.reduce(0, +)
             ScrollView(.horizontal, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    // Header row
-                    HStack(spacing: 0) {
-                        ForEach(0..<colCount, id: \.self) { col in
-                            let text = col < headers.count ? headers[col] : ""
-                            Text(text)
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .frame(width: widths[col], alignment: .leading)
-                                .padding(.vertical, 8)
-                                .padding(.horizontal, 10)
-                        }
+                multiColumnTable(widths: widths)
+                    .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in
+                        max(length, totalWidth)
                     }
-                    .background(Color.primary.opacity(0.05))
+            }
+            .tableCardContainer(background: tableBackground)
+        }
+    }
 
+    private func twoColumnTable(firstColumnWidth: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                headerCell(text: headers.first ?? "")
+                    .frame(width: firstColumnWidth, alignment: .topLeading)
+                headerCell(text: headers.count > 1 ? headers[1] : "")
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.05))
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(height: 0.75)
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                HStack(alignment: .top, spacing: 0) {
+                    bodyCell(raw: row.first ?? "", isFirstColumn: true)
+                        .frame(width: firstColumnWidth, alignment: .topLeading)
+                    bodyCell(raw: row.count > 1 ? row[1] : "", isFirstColumn: false)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(rowIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+
+                if rowIdx < rows.count - 1 {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.10))
-                        .frame(height: 0.75)
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 0.5)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
-                    // Data rows
-                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                        HStack(spacing: 0) {
-                            ForEach(0..<colCount, id: \.self) { col in
-                                let raw = col < row.count ? row[col] : ""
-                                Text(raw)
-                                    .font(.system(size: 12.5, weight: col == 0 ? .medium : .regular).monospacedDigit())
-                                    .foregroundStyle(semanticColor(for: raw, isFirstColumn: col == 0))
-                                    .lineLimit(2)
-                                    .frame(width: widths[col], alignment: .leading)
-                                    .padding(.vertical, 8)
-                                    .padding(.horizontal, 10)
-                            }
-                        }
-                        .background(rowIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
-
-                        if rowIdx < rows.count - 1 {
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.06))
-                                .frame(height: 0.5)
-                        }
+    private func multiColumnTable(widths: [CGFloat]) -> some View {
+        let colCount = widths.count
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(0..<colCount, id: \.self) { col in
+                    let text = col < headers.count ? headers[col] : ""
+                    if col == colCount - 1 {
+                        headerCell(text: text)
+                            .frame(minWidth: widths[col], maxWidth: .infinity, alignment: .topLeading)
+                    } else {
+                        headerCell(text: text)
+                            .frame(width: widths[col], alignment: .topLeading)
                     }
                 }
             }
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(tableBackground)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.05))
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(height: 0.75)
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<colCount, id: \.self) { col in
+                        let raw = col < row.count ? row[col] : ""
+                        if col == colCount - 1 {
+                            bodyCell(raw: raw, isFirstColumn: col == 0)
+                                .frame(minWidth: widths[col], maxWidth: .infinity, alignment: .topLeading)
+                        } else {
+                            bodyCell(raw: raw, isFirstColumn: col == 0)
+                                .frame(width: widths[col], alignment: .topLeading)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(rowIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+
+                if rowIdx < rows.count - 1 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 0.5)
+                }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func headerCell(text: String) -> some View {
+        Text(inlineCellAttributed(text))
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+    }
+
+    private func bodyCell(raw: String, isFirstColumn: Bool) -> some View {
+        Text(inlineCellAttributed(raw))
+            .font(.system(size: 12.5, weight: isFirstColumn ? .medium : .regular).monospacedDigit())
+            .foregroundStyle(semanticColor(for: plainText(raw), isFirstColumn: isFirstColumn))
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+    }
+
+    private func inlineCellAttributed(_ raw: String) -> AttributedString {
+        if let parsed = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return parsed
+        }
+        return AttributedString(raw)
+    }
+
+    private func plainText(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
     }
 
     private var tableBackground: Color {
@@ -329,5 +411,21 @@ struct RemoteMarkdownTableView: View {
             return LoopPalette.error
         }
         return Color.primary.opacity(0.86)
+    }
+}
+
+private extension View {
+    func tableCardContainer(background: Color) -> some View {
+        self
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(background)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+            )
     }
 }

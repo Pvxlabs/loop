@@ -100,9 +100,11 @@ public struct LoopRemoteRootView: View {
             }
         }
         .sheet(isPresented: $showComposer) {
-            RemoteComposerSheet(store: store, defaultNode: composerDefaultNode)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+            RemoteComposerSheet(store: store, defaultNode: composerDefaultNode) {
+                activeTab = .tasks
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showPairing) {
             RemotePairingSheet(store: store)
@@ -286,18 +288,24 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Tasks Tab (Restored Original Pure-Canvas Linear Layout + Native 120Hz List Feel)
+    // MARK: - Tasks Tab (Aligned with macOS: Runtime at Top, Recent Directly Below)
 
     private var tasksListView: some View {
-        let attention = store.attentionTasks
-        let live = store.liveTasks
-        let completed = Array(store.completedTasks.prefix(40))
+        let runtime = store.runtimeTasks
+        let recent = Array(store.recentCompletedTasks.prefix(40))
         let archived = store.showArchivedInTasks ? Array(store.archivedTasksForNode.prefix(40)) : []
 
         return List {
             if case .degraded = store.connectionState {
                 degradedConnectionRow
                     .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(RemoteSemanticSurface.canvas)
+            }
+
+            if let actionError = store.lastActionError, !actionError.isEmpty {
+                actionErrorBannerRow(actionError)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
                     .listRowSeparator(.hidden)
                     .listRowBackground(RemoteSemanticSurface.canvas)
             }
@@ -309,25 +317,30 @@ public struct LoopRemoteRootView: View {
                 .listRowSeparator(.hidden)
                 .listRowBackground(RemoteSemanticSurface.canvas)
 
-            if !attention.isEmpty {
-                linearSectionHeaderRow("Needs Input", defaultNode: activeDefaultNode)
-                ForEach(attention) { task in
+            // 1. Runtime (top-most section, aligned with macOS Running)
+            linearSectionHeaderRow("Runtime", defaultNode: activeDefaultNode)
+            if runtime.isEmpty {
+                Text("No active tasks")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(RemoteSemanticSurface.canvas)
+            } else {
+                ForEach(runtime) { task in
                     linearTaskListRow(for: task, isArchived: false)
                 }
-                linearSectionDividerRow
             }
 
-            if !live.isEmpty {
-                linearSectionHeaderRow("In Progress", defaultNode: activeDefaultNode)
-                ForEach(live) { task in
-                    linearTaskListRow(for: task, isArchived: false)
-                }
-                linearSectionDividerRow
-            }
+            linearSectionDividerRow
 
-            linearSectionHeaderRow("Completed", defaultNode: activeDefaultNode)
-            if completed.isEmpty {
-                Text("No unarchived completed tasks")
+            // 2. Recent (directly below Runtime, aligned with macOS Recent)
+            linearSectionHeaderRow("Recent", defaultNode: activeDefaultNode)
+            if recent.isEmpty {
+                Text("No recent tasks")
                     .font(.system(size: 15))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -336,7 +349,7 @@ public struct LoopRemoteRootView: View {
                     .listRowSeparator(.hidden)
                     .listRowBackground(RemoteSemanticSurface.canvas)
             } else {
-                ForEach(completed) { task in
+                ForEach(recent) { task in
                     linearTaskListRow(for: task, isArchived: false)
                 }
             }
@@ -367,6 +380,36 @@ public struct LoopRemoteRootView: View {
         .refreshable {
             await store.refreshNow()
         }
+    }
+
+    private func actionErrorBannerRow(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(LoopPalette.error)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(RemoteMotion.snappy) {
+                    store.lastActionError = nil
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(LoopPalette.error.opacity(0.10))
+        )
     }
 
     private var nodeFilterStripRow: some View {

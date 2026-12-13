@@ -26,6 +26,7 @@ public struct RemoteTaskDetailView: View {
     @State private var expandBlockerDetails = false
 
     @State private var customReply: String = ""
+    @State private var pendingLiveReply: String? = nil
     @State private var isSubmittingAction = false
     @State private var actionFeedback: String?
     @State private var showRuntimeDrawer = false
@@ -75,7 +76,17 @@ public struct RemoteTaskDetailView: View {
     }
 
     private var canSendReply: Bool {
-        task.remoteStatus == .waitingInput || task.remoteStatus.isLive
+        task.readOnly != true && task.observationId == nil
+    }
+
+    private var inputPlaceholder: String {
+        if task.remoteStatus == .waitingInput {
+            return "回复以继续任务…"
+        }
+        if task.remoteStatus.isLive {
+            return "向当前任务发送指令…"
+        }
+        return "继续追问或发送新指令…"
     }
 
     public var body: some View {
@@ -113,7 +124,7 @@ public struct RemoteTaskDetailView: View {
                     }
 
                     // 1. User Prompt (cleanly unwrapped, collapsible when long)
-                    if let firstPrompt = snap.userPrompts.last {
+                    if let firstPrompt = snap.userPrompts.last ?? store.optimisticPrompt(for: task.taskRef) {
                         promptCard(firstPrompt)
                     }
 
@@ -169,6 +180,12 @@ public struct RemoteTaskDetailView: View {
                             RemoteMarkdownView(markdown: outputMarkdown)
                         }
                     }
+
+                    // 10. 0ms optimistic live reply bubble while background send_input is in flight
+                    if let pendingReply = pendingLiveReply {
+                        promptCard(pendingReply)
+                        liveActivityPill("正在发送到 \(task.normalizedNodeID)…")
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 10)
@@ -205,7 +222,7 @@ public struct RemoteTaskDetailView: View {
         .safeAreaBar(edge: .bottom) {
             if canSendReply {
                 RemoteNativeGlassInputBar(
-                    placeholder: task.remoteStatus == .waitingInput ? "回复以继续任务…" : "向当前任务发送指令…",
+                    placeholder: inputPlaceholder,
                     text: $customReply,
                     isFocused: $replyFocused,
                     isSubmitting: isSubmittingAction,
@@ -216,9 +233,10 @@ public struct RemoteTaskDetailView: View {
                     onSend: {
                         let trimmed = customReply.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
+                        customReply = ""
+                        replyFocused = false
                         Task {
                             await performSendInput(trimmed)
-                            customReply = ""
                         }
                     }
                 )
@@ -900,6 +918,12 @@ public struct RemoteTaskDetailView: View {
     }
 
     private func runLiveDetailAndActivityLoop() async {
+        // Optimistic pending dispatch hasn't received its real Hub taskRef yet; wait for promotion.
+        if task.taskRef.hasPrefix("tsk_pending_") {
+            await loadPriorConversationTurns()
+            return
+        }
+
         if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
             task = fresh
         }
@@ -1058,22 +1082,99 @@ public struct RemoteTaskDetailView: View {
     }
 
     private func performSendInput(_ text: String) async {
-        isSubmittingAction = true
-        defer { isSubmittingAction = false }
-        do {
-            _ = try await store.sendInput(taskRef: task.taskRef, input: text)
-            RemoteHaptics.success()
+        // 0ms immediate haptic & optimistic feedback; Hub/P620 latency runs asynchronously in background.
+        RemoteHaptics.success()
+
+        let isLiveOrWaiting = task.remoteStatus == .waitingInput || task.remoteStatus.isLive
+        if isLiveOrWaiting {
             withAnimation(RemoteMotion.snappy) {
-                actionFeedback = "Input sent"
+                pendingLiveReply = text
+                actionFeedback = nil
             }
-            if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
+            do {
+                _ = try await store.sendInput(taskRef: task.taskRef, input: text, node: task.normalizedNodeID)
                 withAnimation(RemoteMotion.snappy) {
-                    task = fresh
+                    pendingLiveReply = nil
+                    actionFeedback = "已发送"
+                }
+                if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
+                    withAnimation(RemoteMotion.snappy) {
+                        task = fresh
+                    }
+                }
+            } catch {
+                RemoteHaptics.error()
+                withAnimation(RemoteMotion.snappy) {
+                    pendingLiveReply = nil
+                    if customReply.isEmpty { customReply = text }
+                    actionFeedback = error.localizedDescription
                 }
             }
-        } catch {
+            return
+        }
+
+        // Terminal task (completed / failed / cancelled): start a 0ms optimistic follow-up turn.
+        let previousTask = task
+        let previousMessages = activityMessages
+        let previousCursor = activityCursor
+        let title = threadTitle
+
+        let (optimisticChild, resolution) = store.submitFollowUpOptimistically(
+            parentTask: previousTask,
+            prompt: text,
+            threadTitle: title
+        )
+
+        withAnimation(RemoteMotion.snappy) {
+            if !priorTurns.contains(where: { $0.taskRef == previousTask.taskRef }) {
+                priorTurns.append(previousTask)
+            }
+            if !previousMessages.isEmpty {
+                priorTurnActivities[previousTask.taskRef] = previousMessages
+            }
+            task = optimisticChild
+            activityMessages = [
+                RemoteActivityMessage(
+                    id: "optimistic_user_\(optimisticChild.taskRef)",
+                    ordinal: 1,
+                    timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    kind: "user",
+                    text: text,
+                    role: "user",
+                    itemType: "message"
+                )
+            ]
+            activityCursor = nil
+            activityUnavailableOnHub = false
+            actionFeedback = nil
+        }
+
+        switch await resolution.value {
+        case .success(let response):
+            let promoted = store.liveSnapshot(for: response.taskRef)
+                ?? store.makeOptimisticTask(
+                    taskRef: response.taskRef,
+                    title: title,
+                    node: response.node ?? previousTask.normalizedNodeID,
+                    provider: response.provider ?? previousTask.routing.provider.identifier,
+                    project: response.workspace ?? previousTask.project,
+                    parentTaskId: previousTask.taskRef,
+                    activity: "已提交至 \(response.node ?? previousTask.normalizedNodeID)，等待执行…",
+                    readOnly: false
+                )
+            withAnimation(RemoteMotion.snappy) {
+                task = promoted
+            }
+        case .failure(let error):
             RemoteHaptics.error()
-            actionFeedback = error.localizedDescription
+            withAnimation(RemoteMotion.snappy) {
+                priorTurns.removeAll { $0.taskRef == previousTask.taskRef }
+                task = previousTask
+                activityMessages = previousMessages
+                activityCursor = previousCursor
+                if customReply.isEmpty { customReply = text }
+                actionFeedback = error.localizedDescription
+            }
         }
     }
 

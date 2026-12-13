@@ -150,6 +150,8 @@ extension RemoteNativeGlassInputBar where LeadingMenuContent == EmptyView {
 public struct RemoteComposerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: RemoteHubStore
+    private let defaultNode: String
+    private let onDispatched: (() -> Void)?
 
     @State private var title: String = ""
     @State private var prompt: String = ""
@@ -160,8 +162,14 @@ public struct RemoteComposerSheet: View {
 
     @FocusState private var promptFocused: Bool
 
-    public init(store: RemoteHubStore, defaultNode: String = "auto") {
+    public init(
+        store: RemoteHubStore,
+        defaultNode: String = "auto",
+        onDispatched: (() -> Void)? = nil
+    ) {
         self.store = store
+        self.defaultNode = defaultNode
+        self.onDispatched = onDispatched
     }
 
     private var hasDraftContent: Bool {
@@ -273,7 +281,7 @@ public struct RemoteComposerSheet: View {
                             }
                         },
                         onSend: {
-                            Task { await dispatch() }
+                            dispatch()
                         }
                     )
                 }
@@ -287,26 +295,21 @@ public struct RemoteComposerSheet: View {
         }
     }
 
-    private func dispatch() async {
-        isSubmitting = true
-        errorMessage = nil
-        defer { isSubmitting = false }
-
+    private func dispatch() {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrompt.isEmpty else { return }
+
+        let targetNode = defaultNode == "auto" ? nil : defaultNode
         let req = RemoteSubmitTaskRequest(
             title: cleanTitle.isEmpty ? nil : cleanTitle,
             prompt: cleanPrompt,
-            node: nil,
+            node: targetNode,
             readOnly: readOnly ? true : nil
         )
-        do {
-            _ = try await store.submitTask(req)
-            RemoteHaptics.success()
-            dismiss()
-        } catch {
-            RemoteHaptics.error()
-            errorMessage = error.localizedDescription
-        }
+        _ = store.dispatchTaskOptimistically(req)
+        RemoteHaptics.success()
+        onDispatched?()
+        dismiss()
     }
 }

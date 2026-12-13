@@ -339,10 +339,13 @@ public struct RemoteSubmitTaskRequest: Encodable, Sendable, Equatable {
     public let prompt: String
     public let node: String?
     public let workspace: String?
+    public let project: String?
     public let capsuleId: String?
     public let provider: String?
     public let model: String?
     public let effort: String?
+    public let parentTaskId: String?
+    public let continueSession: Bool?
     public let readOnly: Bool?
 
     public init(
@@ -350,20 +353,26 @@ public struct RemoteSubmitTaskRequest: Encodable, Sendable, Equatable {
         prompt: String,
         node: String? = nil,
         workspace: String? = nil,
+        project: String? = nil,
         capsuleId: String? = nil,
         provider: String? = nil,
         model: String? = nil,
         effort: String? = nil,
+        parentTaskId: String? = nil,
+        continueSession: Bool? = nil,
         readOnly: Bool? = nil
     ) {
         self.title = title
         self.prompt = prompt
         self.node = node
         self.workspace = workspace
+        self.project = project
         self.capsuleId = capsuleId
         self.provider = provider
         self.model = model
         self.effort = effort
+        self.parentTaskId = parentTaskId
+        self.continueSession = continueSession
         self.readOnly = readOnly
     }
 }
