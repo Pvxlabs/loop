@@ -9,6 +9,7 @@ import Observation
 public final class RemoteHubStore {
     public enum ConnectionState: Equatable {
         case unpaired
+        case demo
         case connecting
         case connected
         case degraded(String)
@@ -41,7 +42,9 @@ public final class RemoteHubStore {
         }
     }
 
-    public var isPaired: Bool { client != nil }
+    public var isDemoMode: Bool { connectionState == .demo }
+
+    public var isPaired: Bool { client != nil || isDemoMode }
 
     /// Deduplicated combined task list, filtered by `selectedNode` and sorted with attention-needed tasks first.
     public var filteredTasks: [ObservedTask] {
@@ -75,7 +78,7 @@ public final class RemoteHubStore {
         filteredTasks.filter { !$0.remoteStatus.needsAttention && $0.remoteStatus != .running }
     }
 
-    // MARK: - Pairing
+    // MARK: - Pairing & Demo Preview
 
     public func pair(endpoint: String, token: String) async throws {
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,12 +112,26 @@ public final class RemoteHubStore {
         try await pair(endpoint: payload.endpoint, token: payload.token)
     }
 
+    public func enterDemoMode() {
+        stopPolling()
+        client = nil
+        let sample = RemoteDemoData.initialTasks()
+        activeTasks = sample.active
+        recentTasks = sample.recent
+        nodesSnapshot = RemoteDemoData.nodesSnapshot(activeCount: sample.active.count)
+        connectionState = .demo
+        lastSyncedAt = Date()
+        lastActionError = nil
+    }
+
     public func unpair() {
         stopPolling()
-        RemoteKeychainStore.deleteToken()
-        UserDefaults.standard.removeObject(forKey: Self.endpointDefaultsKey)
+        if !isDemoMode {
+            RemoteKeychainStore.deleteToken()
+            UserDefaults.standard.removeObject(forKey: Self.endpointDefaultsKey)
+            hubEndpoint = ""
+        }
         client = nil
-        hubEndpoint = ""
         nodesSnapshot = nil
         activeTasks = []
         recentTasks = []
@@ -146,6 +163,11 @@ public final class RemoteHubStore {
     }
 
     public func refreshNow() async {
+        if isDemoMode {
+            nodesSnapshot = RemoteDemoData.nodesSnapshot(activeCount: activeTasks.count)
+            lastSyncedAt = Date()
+            return
+        }
         guard let client else {
             connectionState = .unpaired
             return
@@ -174,16 +196,56 @@ public final class RemoteHubStore {
     // MARK: - Task Control
 
     public func fetchTaskDetail(_ taskRef: String) async throws -> ObservedTask {
+        if isDemoMode {
+            if let match = (activeTasks + recentTasks).first(where: { $0.taskRef == taskRef }) {
+                return match
+            }
+            throw RemoteClientError.notFound("demo_task_not_found")
+        }
         guard let client else { throw RemoteClientError.credentialUnavailable }
         return try await client.task(taskRef)
     }
 
     public func fetchPane(taskRef: String, lines: Int = 80, node: String? = nil) async throws -> RemotePaneSnapshot {
+        if isDemoMode {
+            return RemoteDemoData.samplePane(for: taskRef)
+        }
         guard let client else { throw RemoteClientError.credentialUnavailable }
         return try await client.pane(taskRef, lines: lines, node: node)
     }
 
     public func submitTask(_ request: RemoteSubmitTaskRequest) async throws -> RemoteSubmitTaskResponse {
+        if isDemoMode {
+            let ref = "tsk_demo_\(Int.random(in: 1000...9999))"
+            let targetNode = (request.node == nil || request.node == "auto") ? "p620" : request.node!
+            let host = targetNode == "p620" ? "workstation-p620" : targetNode
+            let title = request.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = (title?.isEmpty == false) ? title! : String(request.prompt.prefix(48))
+            let created = RemoteDemoData.makeTask(
+                taskRef: ref,
+                title: resolvedTitle,
+                host: host,
+                provider: request.provider ?? "claude",
+                state: "ACTIVE",
+                stage: "RUNNING",
+                activity: "Dispatched to \(targetNode) — starting execution",
+                updatedAt: Date(),
+                progressPercent: 12
+            )
+            activeTasks.insert(created, at: 0)
+            nodesSnapshot = RemoteDemoData.nodesSnapshot(activeCount: activeTasks.count)
+            lastSyncedAt = Date()
+            return RemoteSubmitTaskResponse(
+                taskRef: ref,
+                state: "ACTIVE",
+                node: targetNode,
+                host: host,
+                workspace: request.workspace,
+                provider: request.provider,
+                model: request.model,
+                tmuxSession: "loop-\(ref)"
+            )
+        }
         guard let client else { throw RemoteClientError.credentialUnavailable }
         let response = try await client.submitTask(request)
         await refreshNow()
@@ -191,6 +253,30 @@ public final class RemoteHubStore {
     }
 
     public func sendInput(taskRef: String, input: String, node: String? = nil) async throws -> RemoteSendInputResponse {
+        if isDemoMode {
+            if let idx = activeTasks.firstIndex(where: { $0.taskRef == taskRef }) {
+                let current = activeTasks[idx]
+                activeTasks[idx] = RemoteDemoData.makeTask(
+                    taskRef: current.taskRef,
+                    title: current.remoteDisplayTitle,
+                    host: current.host ?? current.normalizedNodeID,
+                    provider: current.routing.provider.identifier ?? "claude",
+                    state: "ACTIVE",
+                    stage: "RUNNING",
+                    activity: "Resumed with operator input: \(input)",
+                    updatedAt: Date(),
+                    progressPercent: max(current.progressPercent ?? 50, 82)
+                )
+                lastSyncedAt = Date()
+            }
+            return RemoteSendInputResponse(
+                taskRef: taskRef,
+                sent: true,
+                state: "ACTIVE",
+                stage: "RUNNING",
+                node: node ?? "p620"
+            )
+        }
         guard let client else { throw RemoteClientError.credentialUnavailable }
         let response = try await client.sendInput(taskRef: taskRef, input: input, node: node, approved: true)
         await refreshNow()
@@ -198,6 +284,32 @@ public final class RemoteHubStore {
     }
 
     public func cancelTask(taskRef: String, node: String? = nil) async throws -> RemoteCancelTaskResponse {
+        if isDemoMode {
+            if let idx = activeTasks.firstIndex(where: { $0.taskRef == taskRef }) {
+                let current = activeTasks.remove(at: idx)
+                let cancelled = RemoteDemoData.makeTask(
+                    taskRef: current.taskRef,
+                    title: current.remoteDisplayTitle,
+                    host: current.host ?? current.normalizedNodeID,
+                    provider: current.routing.provider.identifier ?? "claude",
+                    state: "CANCELLED",
+                    stage: "CANCELLED",
+                    activity: "Cancelled by operator",
+                    updatedAt: Date(),
+                    progressPercent: current.progressPercent,
+                    summary: "Cancelled remotely from LoopRemote."
+                )
+                recentTasks.insert(cancelled, at: 0)
+                nodesSnapshot = RemoteDemoData.nodesSnapshot(activeCount: activeTasks.count)
+                lastSyncedAt = Date()
+            }
+            return RemoteCancelTaskResponse(
+                taskRef: taskRef,
+                state: "CANCELLED",
+                cancelRequested: true,
+                node: node ?? "p620"
+            )
+        }
         guard let client else { throw RemoteClientError.credentialUnavailable }
         let response = try await client.cancelTask(taskRef: taskRef, node: node, approved: true)
         await refreshNow()

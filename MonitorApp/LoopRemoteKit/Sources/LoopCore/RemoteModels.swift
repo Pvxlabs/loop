@@ -230,6 +230,32 @@ public struct RemoteNodeSummary: Codable, Sendable, Equatable, Identifiable {
         case sqliteBytes, observedAt, activeWorkspaces, providers, error
     }
 
+    public init(
+        node: String? = nil,
+        host: String,
+        online: Bool = true,
+        activeCount: Int = 0,
+        queuedCount: Int = 0,
+        maxConcurrent: Int = 4,
+        sqliteBytes: Int64? = nil,
+        observedAt: String? = nil,
+        activeWorkspaces: [String] = [],
+        providers: [RemoteProviderInfo] = [],
+        error: String? = nil
+    ) {
+        self.node = node
+        self.host = host
+        self.online = online
+        self.activeCount = activeCount
+        self.queuedCount = queuedCount
+        self.maxConcurrent = maxConcurrent
+        self.sqliteBytes = sqliteBytes
+        self.observedAt = observedAt
+        self.activeWorkspaces = activeWorkspaces
+        self.providers = providers
+        self.error = error
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         node = try c.decodeIfPresent(String.self, forKey: .node)
@@ -352,6 +378,26 @@ public struct RemoteSubmitTaskResponse: Codable, Sendable, Equatable {
     public let provider: String?
     public let model: String?
     public let tmuxSession: String?
+
+    public init(
+        taskRef: String,
+        state: String? = nil,
+        node: String? = nil,
+        host: String? = nil,
+        workspace: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        tmuxSession: String? = nil
+    ) {
+        self.taskRef = taskRef
+        self.state = state
+        self.node = node
+        self.host = host
+        self.workspace = workspace
+        self.provider = provider
+        self.model = model
+        self.tmuxSession = tmuxSession
+    }
 }
 
 /// `POST /v1/tasks/{ref}/input` request body.
@@ -374,6 +420,20 @@ public struct RemoteSendInputResponse: Codable, Sendable, Equatable {
     public let state: String?
     public let stage: String?
     public let node: String?
+
+    public init(
+        taskRef: String,
+        sent: Bool? = true,
+        state: String? = nil,
+        stage: String? = nil,
+        node: String? = nil
+    ) {
+        self.taskRef = taskRef
+        self.sent = sent
+        self.state = state
+        self.stage = stage
+        self.node = node
+    }
 }
 
 /// `POST /v1/tasks/{ref}/cancel` request body.
@@ -393,6 +453,18 @@ public struct RemoteCancelTaskResponse: Codable, Sendable, Equatable {
     public let state: String
     public let cancelRequested: Bool
     public let node: String?
+
+    public init(
+        taskRef: String,
+        state: String,
+        cancelRequested: Bool,
+        node: String? = nil
+    ) {
+        self.taskRef = taskRef
+        self.state = state
+        self.cancelRequested = cancelRequested
+        self.node = node
+    }
 }
 
 /// `GET /v1/tasks/{ref}/pane` response body.
@@ -407,6 +479,24 @@ public struct RemotePaneSnapshot: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case taskRef, session, alive, paneCurrentCommand, captured, text, output, lines, node
+    }
+
+    public init(
+        taskRef: String,
+        session: String? = nil,
+        alive: Bool? = nil,
+        paneCurrentCommand: String? = nil,
+        captured: String? = nil,
+        lines: Int? = nil,
+        node: String? = nil
+    ) {
+        self.taskRef = taskRef
+        self.session = session
+        self.alive = alive
+        self.paneCurrentCommand = paneCurrentCommand
+        self.captured = captured
+        self.lines = lines
+        self.node = node
     }
 
     public init(from decoder: Decoder) throws {

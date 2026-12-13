@@ -1908,7 +1908,7 @@
   "MonitorApp/Sources/Loop/MonitorMenuBar.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopCore/MonitorPollingPolicy.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/MonitorPollingPolicy.swift": {
    "role": "ui"
   },
   "MonitorApp/Sources/Loop/MonitorRootView.swift": {
@@ -1947,7 +1947,7 @@
   "MonitorApp/Sources/Loop/ObserverClient.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopCore/ObserverModels.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/ObserverModels.swift": {
    "role": "ui"
   },
   "MonitorApp/Sources/Loop/SSHHostStore.swift": {
@@ -2091,43 +2091,58 @@
   "MonitorApp/Sources/Loop/ManagedJobsPanelView.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopCore/StructuredOptionParser.swift": {
+  "MonitorApp/LoopRemoteKit/Package.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/StructuredOptionParser.swift": {
    "role": "ui"
   },
   "MonitorApp/Sources/Loop/LoopCoreBridge.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopCore/LoopPalette.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/LoopPalette.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopCore/RemoteHubClient.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/RemoteHubClient.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopCore/RemoteModels.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/RemoteModels.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopCore/TimestampParser.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/TimestampParser.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopRemoteUI/LoopRemoteRootView.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/LoopRemoteRootView.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopRemoteUI/RemoteComposerSheet.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteComposerSheet.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopRemoteUI/RemoteHubStore.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteDemoData.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopRemoteUI/RemotePairingSheet.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteGlassPopover.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/LoopRemoteUI/RemoteTaskDetailView.swift": {
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteHubStore.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteMarkdownView.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemotePairingSheet.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteRuntimeViews.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteTaskDetailView.swift": {
    "role": "ui"
   },
   "MonitorApp/LoopRemoteApp/LoopRemoteApp.swift": {
    "role": "ui"
   },
-  "MonitorApp/Tests/LoopCoreTests/LoopCoreTests.swift": {
+  "MonitorApp/LoopRemoteKit/Tests/LoopCoreTests/LoopCoreTests.swift": {
    "role": "qualification"
   },
   "MonitorApp/Tests/LoopTests/DispatchSelectionPersistenceTests.swift": {

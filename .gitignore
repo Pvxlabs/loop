@@ -7,6 +7,10 @@ bridge.toml.local
 .env
 kernel/target/
 MonitorApp/.build/
+MonitorApp/.swiftpm/
+MonitorApp/LoopRemoteKit/.build/
+MonitorApp/LoopRemoteKit/.swiftpm/
+xcuserdata/
 
 .venv/
 .venv-node

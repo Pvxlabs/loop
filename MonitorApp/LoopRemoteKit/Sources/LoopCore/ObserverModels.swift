@@ -1554,6 +1554,58 @@ public struct ManagedJob: Codable, Sendable, Equatable, Identifiable {
     public let updatedAt: String?
     public let completedAt: String?
 
+    public init(
+        jobRef: String,
+        name: String,
+        command: String? = nil,
+        cwd: String? = nil,
+        state: String,
+        pid: Int? = nil,
+        pgid: Int? = nil,
+        exitCode: Int? = nil,
+        cpuPct: Double? = nil,
+        rssBytes: Int64? = nil,
+        ioReadBps: Double? = nil,
+        ioWriteBps: Double? = nil,
+        diskIoBps: Double? = nil,
+        elapsedSeconds: Int? = nil,
+        etaSeconds: Int? = nil,
+        params: JSONValue? = nil,
+        progress: JSONValue? = nil,
+        metrics: JSONValue? = nil,
+        expectedArtifacts: [ManagedJobArtifact] = [],
+        logPath: String? = nil,
+        logTail: String = "",
+        startedAt: String? = nil,
+        updatedAt: String? = nil,
+        completedAt: String? = nil
+    ) {
+        self.jobRef = jobRef
+        self.name = name
+        self.command = command
+        self.cwd = cwd
+        self.state = state
+        self.pid = pid
+        self.pgid = pgid
+        self.exitCode = exitCode
+        self.cpuPct = cpuPct
+        self.rssBytes = rssBytes
+        self.ioReadBps = ioReadBps
+        self.ioWriteBps = ioWriteBps
+        self.diskIoBps = diskIoBps
+        self.elapsedSeconds = elapsedSeconds
+        self.etaSeconds = etaSeconds
+        self.params = params
+        self.progress = progress
+        self.metrics = metrics
+        self.expectedArtifacts = expectedArtifacts
+        self.logPath = logPath
+        self.logTail = logTail
+        self.startedAt = startedAt
+        self.updatedAt = updatedAt
+        self.completedAt = completedAt
+    }
+
     private enum CodingKeys: String, CodingKey {
         case jobRef, name, command, cwd, state, pid, pgid, exitCode
         case cpuPct, rssBytes, ioReadBps, ioWriteBps, diskIoBps, elapsedSeconds, etaSeconds, params, progress, metrics
