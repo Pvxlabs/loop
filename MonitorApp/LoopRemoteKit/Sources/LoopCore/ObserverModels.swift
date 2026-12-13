@@ -63,6 +63,34 @@ private struct ReasoningEffortEnvelope: Decodable {
     let effort: String?
 }
 
+public struct WorkspaceIsolationInfo: Codable, Equatable, Sendable {
+    public let isolated: Bool
+    public let mode: String
+    public let requestedMode: String?
+    public let workspace: String?
+    public let sourceWorkspace: String?
+    public let worktreePath: String?
+    public let worktreeBranch: String?
+
+    public init(
+        isolated: Bool,
+        mode: String,
+        requestedMode: String? = nil,
+        workspace: String? = nil,
+        sourceWorkspace: String? = nil,
+        worktreePath: String? = nil,
+        worktreeBranch: String? = nil
+    ) {
+        self.isolated = isolated
+        self.mode = mode
+        self.requestedMode = requestedMode
+        self.workspace = workspace
+        self.sourceWorkspace = sourceWorkspace
+        self.worktreePath = worktreePath
+        self.worktreeBranch = worktreeBranch
+    }
+}
+
 public struct ObservedTask: Codable, Identifiable, Sendable {
     public var id: String { taskRef }
     public let schemaVersion: String
@@ -123,6 +151,8 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
     public var callbackChat: String? = nil
     /// Whether the task runs under kernel-enforced read-only audit isolation (`LOOP_READONLY=1`).
     public var readOnly: Bool? = nil
+    /// Structured workspace / Git worktree isolation state.
+    public var workspaceIsolation: WorkspaceIsolationInfo? = nil
 
     public init(
         schemaVersion: String,
@@ -171,7 +201,8 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         capsuleId: String? = nil,
         capsuleName: String? = nil,
         callbackChat: String? = nil,
-        readOnly: Bool? = nil
+        readOnly: Bool? = nil,
+        workspaceIsolation: WorkspaceIsolationInfo? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.taskRef = taskRef
@@ -220,6 +251,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         self.capsuleName = capsuleName
         self.callbackChat = callbackChat
         self.readOnly = readOnly
+        self.workspaceIsolation = workspaceIsolation
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -232,6 +264,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         case observationLivenessReason, observationLivenessValidUntil
         case executionMode, tmuxSession, attachCommand, attachNewCommand
         case parentTaskId, pendingQuestion, jobs, capsuleId, capsuleName, callbackChat, readOnly
+        case workspaceIsolation
     }
 
     public init(from decoder: Decoder) throws {
@@ -289,6 +322,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         capsuleName = try? c.decodeIfPresent(String.self, forKey: .capsuleName)
         callbackChat = try? c.decodeIfPresent(String.self, forKey: .callbackChat)
         readOnly = try? c.decodeIfPresent(Bool.self, forKey: .readOnly)
+        workspaceIsolation = try? c.decodeIfPresent(WorkspaceIsolationInfo.self, forKey: .workspaceIsolation)
     }
 }
 

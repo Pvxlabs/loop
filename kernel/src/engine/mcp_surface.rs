@@ -503,6 +503,20 @@ impl Surface {
             .as_ref()
             .is_some_and(|parent| tmux_runner::is_read_only_task(Some(&self.store), parent));
         let read_only = requested_read_only || (continue_session && parent_is_read_only);
+        let raw_isolation = optional_str(arguments, "isolation")?;
+        let worktree_flag = optional_bool(arguments, "worktree")?.unwrap_or(false);
+        let requested_isolation = if read_only {
+            model::ISOLATION_SHARED
+        } else if worktree_flag {
+            model::ISOLATION_WORKTREE
+        } else {
+            model::normalize_isolation_mode(raw_isolation.as_deref())?
+        };
+        if requested_isolation == model::ISOLATION_WORKTREE
+            && !crate::engine::campaigns::is_git_repo(Path::new(&resolution.workspace))
+        {
+            return Err("WORKTREE_REQUIRES_GIT_REPO".into());
+        }
         let mut raw_model = optional_str(arguments, "model")?;
         let mut raw_effort = optional_str(arguments, "effort")?;
         let routing_decision = if is_auto {
@@ -537,21 +551,52 @@ impl Surface {
             prompt.to_owned()
         };
         let callback_chat = optional_str(arguments, "callback_chat")?;
-        let task = self.store.submit(SubmitRequest {
-            provider,
-            workspace: resolution.workspace.clone(),
-            prompt: stored_prompt,
-            title: optional_str(arguments, "title")?,
-            project: explicit_project.or_else(|| Some(resolution.project.clone())),
-            model: encoded_model,
-            parent_task_id,
-            execution_mode,
-            tmux_tag,
-            continue_session,
-            capsule_id,
-            callback_chat,
-        })?;
-        workspace_memory::record_task_usage(&self.store, &task.workspace, &task.prompt);
+        let mut task = self.store.submit_with_isolation(
+            SubmitRequest {
+                provider,
+                workspace: resolution.workspace.clone(),
+                prompt: stored_prompt,
+                title: optional_str(arguments, "title")?,
+                project: explicit_project.or_else(|| Some(resolution.project.clone())),
+                model: encoded_model,
+                parent_task_id,
+                execution_mode,
+                tmux_tag,
+                continue_session,
+                capsule_id,
+                callback_chat,
+            },
+            crate::engine::store::TaskIsolationRequest {
+                isolation_mode: Some(requested_isolation.to_owned()),
+                ..Default::default()
+            },
+        )?;
+        if requested_isolation == model::ISOLATION_WORKTREE {
+            let origin = task.workspace.clone();
+            match crate::engine::campaigns::create_task_worktree(Path::new(&origin), &task.task_ref) {
+                Ok(allocation) => {
+                    let wt_path = allocation.path.to_string_lossy().into_owned();
+                    if let Err(error) = self.store.apply_task_worktree(
+                        &task.task_ref,
+                        &wt_path,
+                        &allocation.branch,
+                        &origin,
+                    ) {
+                        let _ = self.store.fail_queued(&task.task_ref, &error);
+                        return Err(error);
+                    }
+                    if let Ok(Some(reloaded)) = self.store.get_task(&task.task_ref) {
+                        task = reloaded;
+                    }
+                }
+                Err(error) => {
+                    let _ = self.store.fail_queued(&task.task_ref, &error);
+                    return Err(error);
+                }
+            }
+        }
+        let usage_workspace = task.source_workspace.as_deref().unwrap_or(&task.workspace);
+        workspace_memory::record_task_usage(&self.store, usage_workspace, &task.prompt);
         let (clean_model, clean_effort) = model::split_model_effort(task.model.as_deref());
         let parent = match task.parent_task_id.as_deref() {
             Some(reference) => self.store.get_task(reference)?,
@@ -691,6 +736,10 @@ impl Surface {
             "capsule_name": task.capsule_name,
             "callback_chat": task.callback_chat,
             "read_only": task_read_only,
+            "workspace_isolation": crate::engine::projection::workspace_isolation_json(
+                &task,
+                task_read_only,
+            ),
             "continue_session": task.continue_session,
             "session_reused": session_reused,
             "tmux_session": session,
@@ -729,6 +778,10 @@ impl Surface {
                     "stage": task.stage,
                     "queue_reason": task.queue_reason,
                     "execution_mode": task.execution_mode,
+                    "workspace_isolation": crate::engine::projection::workspace_isolation_json(
+                        task,
+                        tmux_runner::is_read_only_task(Some(&self.store), task),
+                    ),
                     "tmux_session": task.tmux_session,
                     "created_at": task.created_at,
                     "started_at": task.started_at,
@@ -891,6 +944,10 @@ impl Surface {
             "capsule_name": task.capsule_name,
             "callback_chat": task.callback_chat,
             "read_only": tmux_runner::is_read_only_task(Some(&self.store), &task),
+            "workspace_isolation": crate::engine::projection::workspace_isolation_json(
+                &task,
+                tmux_runner::is_read_only_task(Some(&self.store), &task),
+            ),
             "continue_session": task.continue_session,
             "tmux_session": task.tmux_session,
             "attach_command": task.tmux_session.as_deref().map(attach_command),

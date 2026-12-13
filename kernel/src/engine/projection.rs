@@ -236,6 +236,26 @@ pub fn task_detail(store: &Store, task: &TaskRow, observed_at: &str) -> Result<V
     Ok(value)
 }
 
+pub fn workspace_isolation_json(task: &TaskRow, read_only: bool) -> Value {
+    let isolated = task.is_worktree_isolated();
+    let mode = if isolated {
+        model::ISOLATION_WORKTREE
+    } else if read_only {
+        "read_only"
+    } else {
+        model::ISOLATION_SHARED
+    };
+    json!({
+        "isolated": isolated,
+        "mode": mode,
+        "requested_mode": task.isolation_mode,
+        "workspace": task.workspace,
+        "source_workspace": task.source_workspace,
+        "worktree_path": task.worktree_path,
+        "worktree_branch": task.worktree_branch,
+    })
+}
+
 pub fn task_json(
     task: &TaskRow,
     execution: Option<&ExecutionRow>,
@@ -304,6 +324,10 @@ pub fn task_json(
         "capsule_name": task.capsule_name,
         "callback_chat": task.callback_chat,
         "read_only": crate::engine::tmux_runner::task_has_readonly_marker(task),
+        "workspace_isolation": workspace_isolation_json(
+            task,
+            crate::engine::tmux_runner::task_has_readonly_marker(task),
+        ),
         "tmux_session": task.tmux_session,
         "attach_command": task.tmux_session.as_deref().map(attach_command),
         "attach_new_command": task.tmux_session.as_deref().map(attach_new_command),
@@ -2033,6 +2057,10 @@ mod tests {
             capsule_id: None,
             capsule_name: None,
             callback_chat: None,
+            isolation_mode: model::ISOLATION_AUTO.into(),
+            source_workspace: None,
+            worktree_path: None,
+            worktree_branch: None,
         }
     }
 

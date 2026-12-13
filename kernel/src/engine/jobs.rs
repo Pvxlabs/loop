@@ -1073,6 +1073,10 @@ mod tests {
             capsule_id: None,
             capsule_name: None,
             callback_chat: None,
+            isolation_mode: model::ISOLATION_AUTO.into(),
+            source_workspace: None,
+            worktree_path: None,
+            worktree_branch: None,
         };
         let block = summary_block(&task, &[row]);
         assert!(block.contains("[Managed Jobs Summary]"));

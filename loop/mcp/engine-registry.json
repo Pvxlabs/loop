@@ -62,7 +62,18 @@
           "read_only": {
             "type": "boolean",
             "default": false,
-            "description": "Enforce kernel read-only audit isolation: exports LOOP_READONLY=1 into the tmux pane and disables native mutating file tools (such as pi --exclude-tools write,edit)."
+            "description": "Enforce kernel read-only audit isolation: exports LOOP_READONLY=1 into the tmux pane, disables native mutating file tools (such as pi --exclude-tools write,edit), and exempts the task from exclusive workspace locking."
+          },
+          "isolation": {
+            "type": "string",
+            "enum": ["auto", "worktree", "shared"],
+            "default": "auto",
+            "description": "Workspace isolation policy: 'auto' (default) runs in the main workspace when free and automatically allocates a Git worktree on WORKSPACE_BUSY; 'worktree' always allocates a dedicated Git worktree upfront; 'shared' always queues for the main workspace."
+          },
+          "worktree": {
+            "type": "boolean",
+            "default": false,
+            "description": "Shorthand alias for isolation='worktree': forces immediate Git worktree isolation for this task."
           }
         },
         "required": ["prompt"],

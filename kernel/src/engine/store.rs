@@ -60,7 +60,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   parent_session_id TEXT,
   capsule_id      TEXT,
   capsule_name    TEXT,
-  callback_chat   TEXT
+  callback_chat   TEXT,
+  isolation_mode  TEXT NOT NULL DEFAULT 'auto',
+  source_workspace TEXT,
+  worktree_path   TEXT,
+  worktree_branch TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS executions (
@@ -385,7 +389,7 @@ const PROTECTED_MANAGED_EVENT_SQL: &str = "(kind LIKE 'task.%' OR kind LIKE 'exe
 /// Columns added after `engine-1`. `Store::open` replays these with
 /// `ALTER TABLE ... ADD COLUMN` inside an IMMEDIATE transaction so an existing
 /// database upgrades in place without a destructive migration.
-const ADDED_COLUMNS: [(&str, &str, &str); 17] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 21] = [
     ("tasks", "tmux_session", "TEXT"),
     ("tasks", "tmux_tag", "TEXT"),
     ("tasks", "execution_mode", "TEXT NOT NULL DEFAULT 'stdio'"),
@@ -409,6 +413,10 @@ const ADDED_COLUMNS: [(&str, &str, &str); 17] = [
     ("tasks", "capsule_id", "TEXT"),
     ("tasks", "capsule_name", "TEXT"),
     ("tasks", "callback_chat", "TEXT"),
+    ("tasks", "isolation_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+    ("tasks", "source_workspace", "TEXT"),
+    ("tasks", "worktree_path", "TEXT"),
+    ("tasks", "worktree_branch", "TEXT"),
     ("task_jobs", "io_read_bps", "REAL"),
     ("task_jobs", "io_write_bps", "REAL"),
     ("task_jobs", "disk_io_bps", "REAL"),
@@ -588,7 +596,11 @@ CREATE TABLE tasks_provider_pi (
   pending_answer  TEXT,
   capsule_id      TEXT,
   capsule_name    TEXT,
-  callback_chat   TEXT
+  callback_chat   TEXT,
+  isolation_mode  TEXT NOT NULL DEFAULT 'auto',
+  source_workspace TEXT,
+  worktree_path   TEXT,
+  worktree_branch TEXT
 ) STRICT;
 
 INSERT INTO tasks_provider_pi (
@@ -598,7 +610,8 @@ INSERT INTO tasks_provider_pi (
   cancel_requested_at, error_code, error_message, result_status, result_text,
   parent_task_id, tmux_session, tmux_tag, execution_mode, continue_session,
   parent_session_id, pending_question, jobs_resume, pending_answer,
-  capsule_id, capsule_name, callback_chat
+  capsule_id, capsule_name, callback_chat,
+  isolation_mode, source_workspace, worktree_path, worktree_branch
 )
 SELECT
   task_ref, workspace, project, title, host, provider, model, prompt,
@@ -607,7 +620,8 @@ SELECT
   cancel_requested_at, error_code, error_message, result_status, result_text,
   parent_task_id, tmux_session, tmux_tag, execution_mode, continue_session,
   parent_session_id, pending_question, jobs_resume, pending_answer,
-  capsule_id, capsule_name, callback_chat
+  capsule_id, capsule_name, callback_chat,
+  isolation_mode, source_workspace, worktree_path, worktree_branch
 FROM tasks;
 
 DROP TABLE tasks;
@@ -709,6 +723,14 @@ pub struct SubmitRequest {
     pub capsule_id: Option<String>,
     /// Optional originating Gemini Desktop conversation title for callback routing.
     pub callback_chat: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TaskIsolationRequest {
+    pub isolation_mode: Option<String>,
+    pub source_workspace: Option<String>,
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -923,7 +945,8 @@ pub struct ExternalSessionRow {
 const EXTERNAL_TASK_SELECT: &str = "task_ref, workspace, project, title, ?2, provider, \
      NULL, '', '', state, stage, NULL, 0, 0, created_at, updated_at, started_at, \
      last_progress_at, completed_at, NULL, error_code, NULL, result_status, result_text, \
-     NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL, NULL";
+     NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL, NULL, \
+     'shared', NULL, NULL, NULL";
 
 /// The recent page files an alive-but-idle session under `COMPLETED` so the
 /// client shows it in Recent. `stage` stays `IDLE` and `result_status` /
@@ -932,7 +955,8 @@ const EXTERNAL_TASK_SELECT: &str = "task_ref, workspace, project, title, ?2, pro
 const EXTERNAL_RECENT_TASK_SELECT: &str = "task_ref, workspace, project, title, ?2, provider, \
      NULL, '', '', CASE WHEN stage = 'IDLE' THEN 'COMPLETED' ELSE state END, stage, NULL, 0, 0, \
      created_at, updated_at, started_at, last_progress_at, completed_at, NULL, error_code, NULL, \
-     result_status, result_text, NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL, NULL";
+     result_status, result_text, NULL, tmux_session, NULL, 'external', 0, session_identity, NULL, NULL, NULL, NULL, \
+     'shared', NULL, NULL, NULL";
 
 const EXTERNAL_SESSION_COLUMNS: &str = "task_ref, execution_ref, provider, session_identity, \
      project, workspace, title, tmux_session, tty, pid, pid_start_ticks, boot_id, \
@@ -1055,6 +1079,15 @@ impl Store {
     }
 
     pub fn submit(&self, request: SubmitRequest) -> Result<TaskRow> {
+        self.submit_with_isolation(request, TaskIsolationRequest::default())
+    }
+
+    pub fn submit_with_isolation(
+        &self,
+        request: SubmitRequest,
+        isolation: TaskIsolationRequest,
+    ) -> Result<TaskRow> {
+        let isolation_mode = model::normalize_isolation_mode(isolation.isolation_mode.as_deref())?;
         if !model::provider_supported(&request.provider) {
             return Err("PROVIDER_UNSUPPORTED".into());
         }
@@ -1198,13 +1231,26 @@ impl Store {
             .or_else(|| parent.as_ref().and_then(|p| p.callback_chat.clone()));
         let now = model::now();
 
+        let source_workspace = isolation
+            .source_workspace
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let worktree_path = isolation
+            .worktree_path
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let worktree_branch = isolation
+            .worktree_branch
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let inserted = transaction.execute(
             &format!(
                 "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1,?2,?3,?4,?16,?5,?6,?7,?8,'QUEUED',\
                  'SUBMITTED',NULL,0,0,?9,?9,NULL,?9,NULL,NULL,NULL,NULL,NULL,NULL,?10,?11,?12,?13,\
-                 ?14,?15,NULL,?17,?18,?19)"
+                 ?14,?15,NULL,?17,?18,?19,?20,?21,?22,?23)"
             ),
             params![
                 task_ref,
@@ -1226,6 +1272,10 @@ impl Store {
                 resolved_capsule_id,
                 resolved_capsule_name,
                 resolved_callback_chat,
+                isolation_mode,
+                source_workspace,
+                worktree_path,
+                worktree_branch,
             ],
         );
         if let Err(error) = inserted {
@@ -1987,16 +2037,22 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         let mut out = HashSet::new();
         {
             let mut stmt = db(connection.prepare(
-                "SELECT DISTINCT workspace FROM tasks WHERE state IN ('RUNNING','QUEUED') \
-                 AND workspace IS NOT NULL AND workspace <> ''",
+                "SELECT workspace, worktree_path FROM tasks WHERE state IN ('RUNNING','QUEUED')",
             ))?;
-            let rows = db(stmt.query_map([], |row| row.get::<_, String>(0)))?;
-            for raw in rows.flatten() {
-                let p = PathBuf::from(raw);
-                if let Ok(canon) = fs::canonicalize(&p) {
-                    out.insert(canon);
+            let rows = db(stmt.query_map([], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            }))?;
+            for (ws, wt) in rows.flatten() {
+                for raw in [ws, wt].into_iter().flatten() {
+                    if raw.trim().is_empty() {
+                        continue;
+                    }
+                    let p = PathBuf::from(raw);
+                    if let Ok(canon) = fs::canonicalize(&p) {
+                        out.insert(canon);
+                    }
+                    out.insert(p);
                 }
-                out.insert(p);
             }
         }
         {
@@ -2182,15 +2238,137 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         Ok(count as usize)
     }
 
+    /// Workspaces currently occupied by writable `RUNNING` tasks.
+    /// Read-only tasks are exempt from exclusive workspace locking.
     pub fn running_workspaces(&self) -> Result<HashSet<String>> {
-        let connection = self.lock()?;
-        let mut statement =
-            db(connection.prepare("SELECT DISTINCT workspace FROM tasks WHERE state = 'RUNNING'"))?;
-        let rows = db(statement.query_map([], |row| row.get::<_, String>(0)))?;
-        let workspaces = rows
-            .collect::<rusqlite::Result<HashSet<_>>>()
-            .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
+        let tasks = {
+            let connection = self.lock()?;
+            let mut statement = db(connection.prepare(&format!(
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE state = 'RUNNING'"
+            )))?;
+            let rows = db(statement.query_map([], model::task_from_row))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
+        };
+        let workspaces = tasks
+            .into_iter()
+            .filter(|task| !crate::engine::tmux_runner::is_read_only_task(Some(self), task))
+            .map(|task| task.workspace)
+            .collect();
         Ok(workspaces)
+    }
+
+    /// Bind an allocated Git worktree to a `QUEUED` task before execution.
+    pub fn apply_task_worktree(
+        &self,
+        task_ref: &str,
+        worktree_path: &str,
+        worktree_branch: &str,
+        source_workspace: &str,
+    ) -> Result<bool> {
+        let now = model::now();
+        let mut connection = self.lock()?;
+        let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let changed = db(transaction.execute(
+            "UPDATE tasks SET workspace = ?1, source_workspace = ?2, worktree_path = ?1, \
+             worktree_branch = ?3, updated_at = ?4 WHERE task_ref = ?5 AND state = 'QUEUED'",
+            params![worktree_path, source_workspace, worktree_branch, now, task_ref],
+        ))?;
+        if changed > 0 {
+            insert_event(
+                &transaction,
+                task_ref,
+                None,
+                "task.worktree_isolated",
+                "exact",
+                Some(&now),
+                &json!({
+                    "worktree_path": worktree_path,
+                    "worktree_branch": worktree_branch,
+                    "source_workspace": source_workspace,
+                }),
+            )?;
+        }
+        db(transaction.commit())?;
+        Ok(changed > 0)
+    }
+
+    fn record_isolation_completion_footer(
+        &self,
+        task_ref: &str,
+        final_state: &str,
+        converge: Option<&crate::engine::repo_steward::ConvergeOutcome>,
+    ) {
+        let Ok(Some(task)) = self.get_task(task_ref) else {
+            return;
+        };
+        let read_only = crate::engine::tmux_runner::is_read_only_task(Some(self), &task);
+        let isolated = task.is_worktree_isolated();
+        let convergence_label = converge.map(|outcome| {
+            crate::engine::repo_steward::describe_convergence_action(
+                &outcome.task_worktree_action,
+                outcome.archive_dir.as_deref(),
+            )
+        });
+        let summary_line = if isolated {
+            let branch = task.worktree_branch.as_deref().unwrap_or("-");
+            let wt = task.worktree_path.as_deref().unwrap_or(&task.workspace);
+            let origin = task.source_workspace.as_deref().unwrap_or("-");
+            let conv = convergence_label.as_deref().unwrap_or("已记录隔离状态");
+            format!(
+                "[Workspace Isolation] 已启用 Git Worktree 隔离 | branch: {branch} | worktree: {wt} | origin: {origin} | convergence: {conv}"
+            )
+        } else if read_only {
+            format!(
+                "[Workspace Isolation] 只读免锁模式（未隔离工作区，禁止写入） | workspace: {}",
+                task.workspace
+            )
+        } else {
+            format!(
+                "[Workspace Isolation] 未启用隔离（共享主工作区） | workspace: {}",
+                task.workspace
+            )
+        };
+        let existing = task.result_text.unwrap_or_default();
+        let updated_text = if existing.contains("[Workspace Isolation]") {
+            existing
+        } else if existing.trim().is_empty() {
+            summary_line.clone()
+        } else {
+            format!("{}\n\n---\n{summary_line}", existing.trim_end())
+        };
+        let now = model::now();
+        if let Ok(mut connection) = self.lock()
+            && let Ok(transaction) =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            let _ = transaction.execute(
+                "UPDATE tasks SET result_text = ?1, updated_at = ?2 WHERE task_ref = ?3",
+                params![updated_text, now, task_ref],
+            );
+            let _ = insert_event(
+                &transaction,
+                task_ref,
+                None,
+                "task.isolation_report",
+                "exact",
+                Some(&now),
+                &json!({
+                    "final_state": final_state,
+                    "isolated": isolated,
+                    "mode": if isolated { "worktree" } else if read_only { "read_only" } else { "shared" },
+                    "requested_mode": task.isolation_mode,
+                    "workspace": task.workspace,
+                    "source_workspace": task.source_workspace,
+                    "worktree_path": task.worktree_path,
+                    "worktree_branch": task.worktree_branch,
+                    "convergence_action": converge.map(|c| c.task_worktree_action.as_str()),
+                    "convergence_label": convergence_label,
+                    "summary": summary_line,
+                }),
+            );
+            let _ = transaction.commit();
+        }
     }
 
     pub fn count_queued(&self) -> Result<usize> {
@@ -2983,12 +3161,13 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         let _ = connection.execute_batch("PRAGMA incremental_vacuum(64);");
         drop(connection);
         let _ = crate::engine::campaigns::on_task_finished(self, task_ref);
-        crate::engine::repo_steward::on_task_finished(
+        let converge = crate::engine::repo_steward::on_task_finished(
             self,
             task_ref,
             finish.state,
             finish.result_text.as_deref(),
         );
+        self.record_isolation_completion_footer(task_ref, finish.state, converge.as_ref());
         if finish.state == model::TASK_COMPLETED
             && let Some(result_text) = finish.result_text.as_deref().filter(|s| !s.trim().is_empty())
             && let Ok(Some(task)) = self.get_task(task_ref)
@@ -3221,11 +3400,16 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             for (_, pgid) in &active {
                 crate::engine::jobs::terminate_group(*pgid);
             }
-            crate::engine::repo_steward::on_task_finished(
+            let converge = crate::engine::repo_steward::on_task_finished(
                 self,
                 task_ref,
                 model::TASK_CANCELLED,
                 None,
+            );
+            self.record_isolation_completion_footer(
+                task_ref,
+                model::TASK_CANCELLED,
+                converge.as_ref(),
             );
             return Ok(CancelOutcome::Cancelled);
         }
@@ -5795,8 +5979,8 @@ mod tests {
             )
             .unwrap();
         // Protected early events (task.queued, task.started, provider.tmux.launch)
-        // survive even after older assistant messages are pruned below the cap.
-        assert!(total_left <= (MANAGED_EVENT_PER_TASK as i64) + 3);
+        // plus the post-finish task.isolation_report survive pruning.
+        assert!(total_left <= (MANAGED_EVENT_PER_TASK as i64) + 4);
         drop(conn);
         assert_eq!(
             store.native_session_id("claude", &task.task_ref).unwrap(),

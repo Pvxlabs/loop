@@ -1548,7 +1548,8 @@ enum DispatchClient {
         parentTaskID: String?,
         continueSession: Bool,
         capsuleID: String? = nil,
-        readOnly: Bool = false
+        readOnly: Bool = false,
+        isolation: String? = nil
     ) -> [String: Any] {
         var arguments: [String: Any] = [
             "provider": provider,
@@ -1574,6 +1575,10 @@ enum DispatchClient {
         if readOnly {
             arguments["read_only"] = true
         }
+        if let isolation = isolation?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !isolation.isEmpty {
+            arguments["isolation"] = isolation
+        }
         return arguments
     }
 
@@ -1589,7 +1594,8 @@ enum DispatchClient {
         parentTaskID: String?,
         continueSession: Bool,
         capsuleID: String? = nil,
-        readOnly: Bool = false
+        readOnly: Bool = false,
+        isolation: String? = nil
     ) async throws -> String {
         var resolvedWorkspace = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
         if !resolvedWorkspace.hasPrefix("/"),
@@ -1609,7 +1615,8 @@ enum DispatchClient {
             parentTaskID: parentTaskID,
             continueSession: continueSession,
             capsuleID: capsuleID,
-            readOnly: readOnly
+            readOnly: readOnly,
+            isolation: isolation
         )
 
         let rpc: [String: Any] = [
@@ -1919,6 +1926,22 @@ struct NewTaskSubmissionBinding: Equatable, Sendable {
     }
 }
 
+enum WorkspaceIsolationMode: String, CaseIterable, Identifiable, Equatable {
+    case auto = "auto"
+    case worktree = "worktree"
+    case shared = "shared"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "自动隔离"
+        case .worktree: return "Worktree"
+        case .shared: return "共享"
+        }
+    }
+}
+
 @MainActor
 final class DispatchStore: ObservableObject {
     private static let hostsKey = "monitor.dispatch.sshHosts.v1"
@@ -1960,6 +1983,8 @@ final class DispatchStore: ObservableObject {
     @Published var selectedEffortsByCLI: [String: String] = [:] {
         didSet { saveSelection() }
     }
+    @Published var readOnlyMode: Bool = false
+    @Published var isolationMode: WorkspaceIsolationMode = .auto
     /// Per-thread explicit overrides chosen in a conversation's follow-up composer.
     /// When absent for a thread, the composer reflects and inherits the task's actual model & effort.
     @Published var threadModelOverrides: [String: ThreadModelOverride] = [:]
@@ -2499,7 +2524,9 @@ final class DispatchStore: ObservableObject {
                 project: projectName,
                 parentTaskID: nil,
                 continueSession: false,
-                capsuleID: capsuleID
+                capsuleID: capsuleID,
+                readOnly: readOnlyMode,
+                isolation: readOnlyMode ? nil : isolationMode.rawValue
             )
             Task { await monitor.refreshCapsules() }
             ConversationTurnStore.shared.record(

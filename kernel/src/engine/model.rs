@@ -29,6 +29,22 @@ pub const STAGE_WAITING_INPUT: &str = "WAITING_INPUT";
 /// existing `CHECK` constraint keep working unchanged.
 pub const STAGE_WAITING_JOBS: &str = "WAITING_JOBS";
 
+pub const ISOLATION_AUTO: &str = "auto";
+pub const ISOLATION_WORKTREE: &str = "worktree";
+pub const ISOLATION_SHARED: &str = "shared";
+
+pub fn normalize_isolation_mode(raw: Option<&str>) -> Result<&'static str> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(ISOLATION_AUTO),
+        Some(v) if v.eq_ignore_ascii_case("auto") => Ok(ISOLATION_AUTO),
+        Some(v) if v.eq_ignore_ascii_case("worktree") => Ok(ISOLATION_WORKTREE),
+        Some(v) if v.eq_ignore_ascii_case("shared") || v.eq_ignore_ascii_case("none") => {
+            Ok(ISOLATION_SHARED)
+        }
+        _ => Err("ISOLATION_MODE_INVALID".into()),
+    }
+}
+
 pub const EXEC_STARTING: &str = "STARTING";
 pub const EXEC_RUNNING: &str = "RUNNING";
 
@@ -102,7 +118,8 @@ pub const TASK_COLUMNS: &str = "task_ref, workspace, project, title, host, provi
      effective_prompt, state, stage, queue_reason, priority, retry_required, created_at, \
      updated_at, started_at, last_progress_at, completed_at, cancel_requested_at, error_code, \
      error_message, result_status, result_text, parent_task_id, tmux_session, tmux_tag, \
-     execution_mode, continue_session, parent_session_id, pending_question, capsule_id, capsule_name, callback_chat";
+     execution_mode, continue_session, parent_session_id, pending_question, capsule_id, capsule_name, \
+     callback_chat, isolation_mode, source_workspace, worktree_path, worktree_branch";
 
 pub const EXEC_COLUMNS: &str = "execution_ref, task_ref, attempt, provider, provider_handle, \
      connection_generation, state, pid, started_at, completed_at, exit_code, cancel_requested, \
@@ -156,6 +173,22 @@ pub struct TaskRow {
     pub capsule_name: Option<String>,
     /// Optional originating Gemini Desktop conversation title for one-click/auto callback.
     pub callback_chat: Option<String>,
+    /// Requested workspace isolation mode: `auto`, `worktree`, or `shared`.
+    pub isolation_mode: String,
+    /// Original repository path before Git worktree isolation (if isolated).
+    pub source_workspace: Option<String>,
+    /// Allocated Git worktree directory path (if isolated).
+    pub worktree_path: Option<String>,
+    /// Allocated Git worktree branch name (if isolated).
+    pub worktree_branch: Option<String>,
+}
+
+impl TaskRow {
+    pub fn is_worktree_isolated(&self) -> bool {
+        self.worktree_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -341,6 +374,12 @@ pub fn task_from_row(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
         capsule_id: row.get(31)?,
         capsule_name: row.get(32)?,
         callback_chat: row.get(33)?,
+        isolation_mode: row
+            .get::<_, Option<String>>(34)?
+            .unwrap_or_else(|| ISOLATION_AUTO.to_owned()),
+        source_workspace: row.get(35)?,
+        worktree_path: row.get(36)?,
+        worktree_branch: row.get(37)?,
     })
 }
 
@@ -854,6 +893,10 @@ mod tests {
             capsule_id: None,
             capsule_name: None,
             callback_chat: None,
+            isolation_mode: ISOLATION_AUTO.into(),
+            source_workspace: None,
+            worktree_path: None,
+            worktree_branch: None,
         };
         let composed = compose_prompt("do work", Some(&parent));
         assert!(composed.starts_with("[Upstream Task Context: tsk_parent]"));

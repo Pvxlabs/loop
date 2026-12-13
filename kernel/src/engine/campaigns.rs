@@ -315,6 +315,60 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+/// Returns true when `workspace` is inside a Git working tree.
+pub fn is_git_repo(workspace: &Path) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(workspace)
+        .output()
+        .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
+/// Allocate an isolated git worktree for a standalone task under
+/// `<repo>/.loop/worktrees/tasks/<task_ref>` on branch `loop-task/<short_ref>`.
+pub fn create_task_worktree(repo_workspace: &Path, task_ref: &str) -> Result<WorktreeAllocation> {
+    if !is_git_repo(repo_workspace) {
+        return Err("WORKTREE_REQUIRES_GIT_REPO".into());
+    }
+    let slug = sanitize_slug(task_ref);
+    let short_ref: String = slug.chars().take(16).collect();
+    let branch = format!("loop-task/{short_ref}");
+    let root = repo_workspace.join(WORKTREE_SUBDIR).join("tasks");
+    fs::create_dir_all(&root).map_err(|_| "WORKTREE_DIR_CREATE_FAILED".to_owned())?;
+    let target = root.join(&slug);
+    if target.exists() {
+        if target.join(".git").exists() {
+            return Ok(WorktreeAllocation {
+                path: target,
+                branch,
+            });
+        }
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    let output = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-B",
+            &branch,
+            target.to_string_lossy().as_ref(),
+            "HEAD",
+        ])
+        .current_dir(repo_workspace)
+        .output()
+        .map_err(|e| format!("WORKTREE_GIT_EXEC_FAILED:{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!("WORKTREE_CREATE_FAILED:{stderr}"));
+    }
+    Ok(WorktreeAllocation {
+        path: target,
+        branch,
+    })
+}
+
 /// Allocate an isolated git worktree under `<repo>/.loop/worktrees/<cmp>/<arm>`
 /// on a dedicated branch `loop/<short_cmp>/<arm>`. Because each arm gets a
 /// distinct workspace directory, the scheduler's workspace exclusion lock

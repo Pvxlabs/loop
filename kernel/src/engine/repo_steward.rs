@@ -1877,24 +1877,42 @@ pub fn spawn_background_facts_sync(
     });
 }
 
+/// Human-readable Chinese description for a `repo_steward` convergence action.
+pub fn describe_convergence_action(action: &str, archive_dir: Option<&Path>) -> String {
+    match action {
+        "merged_and_removed" => "已自动合并至主分支并清理 worktree".into(),
+        "removed_empty" => "无代码变更，已清理空 worktree".into(),
+        "merge_conflict_kept" => "合并冲突，已中止合并并保留 worktree 供人工处理".into(),
+        "archived_and_removed" => match archive_dir {
+            Some(dir) => format!("已归档至冷盘 ({}) 并清理 worktree", dir.display()),
+            None => "已归档至冷盘并清理 worktree".into(),
+        },
+        "archive_failed_kept" => "归档失败，已保留 worktree".into(),
+        "protected_active" => "仍有活跃任务引用，暂保留 worktree".into(),
+        "not_git_repo" => "非 Git 仓库，跳过收敛".into(),
+        "not_task_worktree" => "主工作区，无需收敛".into(),
+        other => other.to_owned(),
+    }
+}
+
 /// Unified task completion hook invoked from `Store::finish` (and immediate cancel).
 pub fn on_task_finished(
     store: &Store,
     task_ref: &str,
     final_state: &str,
     result_text: Option<&str>,
-) {
+) -> Option<ConvergeOutcome> {
     let Ok(Some(task)) = store.get_task(task_ref) else {
-        return;
+        return None;
     };
     let options = StewardOptions {
         archive_root_override: None,
         allow_remote_sync: !cfg!(test),
     };
-    let converge = converge_and_sweep_worktrees(store, &task, final_state, &options);
+    let converge = converge_and_sweep_worktrees(store, &task, final_state, &options).ok();
     if final_state == model::TASK_COMPLETED
-        && let Ok(outcome) = converge
-        && let Some(main_root) = outcome.main_repo_root
+        && let Some(outcome) = converge.as_ref()
+        && let Some(main_root) = outcome.main_repo_root.clone()
     {
         spawn_background_facts_sync(
             main_root,
@@ -1905,6 +1923,7 @@ pub fn on_task_finished(
             result_text.unwrap_or("").to_owned(),
         );
     }
+    converge
 }
 
 // ---------------------------------------------------------------------------

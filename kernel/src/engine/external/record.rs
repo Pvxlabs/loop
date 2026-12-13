@@ -65,6 +65,10 @@ pub fn task_row(session: &ExternalSessionRow) -> TaskRow {
         capsule_id: None,
         capsule_name: None,
         callback_chat: None,
+        isolation_mode: model::ISOLATION_SHARED.into(),
+        source_workspace: None,
+        worktree_path: None,
+        worktree_branch: None,
     }
 }
 
