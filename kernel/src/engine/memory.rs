@@ -46,6 +46,14 @@ pub const DEFAULT_BACKFILL_DAYS: u32 = 14;
 pub const DEFAULT_BACKFILL_LIMIT: usize = 40;
 /// Minimum trimmed `result_text` character count eligible for historical backfill.
 pub const MIN_BACKFILL_RESULT_CHARS: usize = 200;
+/// Soft-decay threshold in days for `research` bucket entries during L2 consolidation.
+/// Active `research` entries (excluding `[FALSIFIED]` dead-end markers) whose `effective_updated_at`
+/// is strictly older than this threshold are annotated with `stale_research=true (>14d)`.
+pub const STALE_RESEARCH_DAYS: i64 = 14;
+/// Maximum characters of `FACTS.md` included in `[Project Reality Anchor]` during L2 consolidation.
+const MAX_CONSOLIDATE_REALITY_FACTS_CHARS: usize = 1800;
+/// Maximum recent commits included from `git log -n 20 --oneline` in `[Project Reality Anchor]`.
+const MAX_CONSOLIDATE_REALITY_GIT_COMMITS: usize = 20;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1425,6 +1433,271 @@ fn parse_consolidation_plan(raw: &str) -> ConsolidationPlan {
     ConsolidationPlan::default()
 }
 
+const CONSOLIDATE_GLOBAL_SYSTEM_PROMPT: &str =
+    "You consolidate Loop's `global` cross-project Iron Rules memory pool.\n\
+    `global` MUST stay ultra-compact (<= 1000 chars total, ~5-10 cross-project iron rules only: host topology, model routing, unified loop-job/loop-exp spine, universal coding/UI rules).\n\
+    Any entry mentioning a specific repository, file path, service unit, strategy/symbol, or project bug MUST be demoted to its concrete project.\n\
+    Return ONLY a valid JSON object:\n\
+    {\"demote\": [{\"id\": \"...\", \"target_project\": \"loop|orion-hft|orion-microfm|orion-research|...\", \"bucket\": \"decisions|research\"}], \"merge\": [{\"bucket\": \"decisions|research\", \"text\": \"极简简体中文铁律（<= 100字）\", \"replaces_ids\": [\"id1\", \"id2\"]}], \"archive_ids\": [\"obsolete_id\"], \"summary\": \"一句简短中文总结\"}\n\
+    Rules:\n\
+    - Language & Style: ALWAYS write `merge[].text` in concise Simplified Chinese (简体中文, <= 100 chars), preserving exact English paths, CLI commands, symbol names, and numbers verbatim. Every entry currently written mostly in English MUST be rewritten into concise Simplified Chinese via `merge` (using `replaces_ids: [id]` even for a single entry).\n\
+    - Only reference IDs that appear verbatim in the input.\n\
+    - Prefer known project names when demoting (e.g. `loop`, `orion-hft`, `orion-microfm`, `orion-research`, `orion-mkt-recorder`).\n\
+    - Never invent facts or lose concrete numbers/paths when merging.\n\
+    - Output valid JSON only.";
+
+pub const CONSOLIDATE_PROJECT_SYSTEM_PROMPT: &str =
+    "You consolidate a project's active Loop memory pool to remove bloat, merge fragmented findings, and archive superseded or reality-contradicted entries.\n\
+    Goal: keep active entries crisp, high-signal, reality-grounded, non-overlapping, and written in concise Simplified Chinese (ideally <= 25 entries, <= 3200 chars).\n\
+    Return ONLY a valid JSON object:\n\
+    {\"merge\": [{\"bucket\": \"decisions|research\", \"text\": \"极简简体中文结论（<= 100字）\", \"replaces_ids\": [\"id1\", \"id2\"]}], \"archive_ids\": [\"superseded_or_duplicate_id\"], \"promote_to_global\": [{\"bucket\": \"decisions\", \"text\": \"极简简体中文跨项目铁律（<= 90字）\", \"replaces_ids\": [\"id\"]}], \"summary\": \"一句简短中文总结\"}\n\
+    Rules:\n\
+    - Language & Style: ALWAYS write `merge[].text` and `promote_to_global[].text` in concise Simplified Chinese (简体中文, <= 100 chars), preserving exact English file paths, CLI commands, symbol/field names, error codes, and concrete numbers verbatim. MANDATORY: EVERY entry whose prose is in English (even if short, already concise, or standalone) MUST be rewritten into concise Simplified Chinese via `merge` (using `replaces_ids: [id]` for single-entry translation) or merged with related entries. Do NOT skip English entries.\n\
+    - Reality Alignment (HARD RULE): Cross-check every active entry against `[Project Reality Anchor]` (`FACTS.md` and recent `git log -n 20 --oneline`) whenever provided. Any entry that has already been fixed/resolved by recent commits, superseded or contradicted by `FACTS.md`, or describes a one-off transient fault, stale binary/build lag, or version drift MUST be added directly to `archive_ids` for tombstone eviction instead of being kept or rewritten.\n\
+    - Stale Research Soft-Decay (HARD RULE): Any entry tagged `stale_research=true` (older than 14 days in `research`) MUST be preferentially added to `archive_ids` for tombstone eviction, UNLESS it represents a durable long-term core law worth promoting/merging into `decisions` (`[FALSIFIED]` dead-end entries are never tagged stale and must be preserved).\n\
+    - Only reference IDs that appear verbatim in the input.\n\
+    - Only use `promote_to_global` for rare universal cross-project rules with ZERO repo/file/strategy specifics (usually []).\n\
+    - When newer entries supersede older ones on the same topic, archive the older IDs or merge them into one crisp current truth.\n\
+    - Never drop verified metrics, file paths, or hard constraints when merging.\n\
+    - Output valid JSON only.";
+
+fn load_known_workspaces_read_only(memory_root: &Path) -> Vec<workspace_memory::WorkspaceMemoryRow> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = memory_root.parent().filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(parent.join("engine.sqlite3"));
+    }
+    let default_db = default_engine_db_path();
+    if !candidates.iter().any(|p| p == &default_db) {
+        candidates.push(default_db);
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    for db_path in candidates {
+        if !db_path.is_file() {
+            continue;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+            continue;
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT workspace, name, git_remote, summary, keywords, use_count, \
+                    last_used_at, discovered_at, updated_at \
+             FROM workspace_memory \
+             ORDER BY use_count DESC, last_used_at DESC, updated_at DESC \
+             LIMIT 100",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok(workspace_memory::WorkspaceMemoryRow {
+                workspace: row.get(0)?,
+                name: row.get(1)?,
+                git_remote: row.get(2)?,
+                summary: row.get(3)?,
+                keywords: row.get(4)?,
+                use_count: row.get(5)?,
+                last_used_at: row.get(6)?,
+                discovered_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        }) else {
+            continue;
+        };
+        let collected: Vec<_> = rows.filter_map(|r| r.ok()).collect();
+        if !collected.is_empty() {
+            return collected;
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_project_git_root(
+    project: &str,
+    known_workspaces: &[workspace_memory::WorkspaceMemoryRow],
+    scan_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let trimmed = project.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("global") {
+        return None;
+    }
+    let sanitized = sanitize_project(trimmed);
+
+    let as_path = Path::new(trimmed);
+    if as_path.is_absolute() && as_path.is_dir() {
+        return workspace_memory::enclosing_git_root(as_path);
+    }
+
+    for row in known_workspaces {
+        if row.name.eq_ignore_ascii_case(trimmed)
+            || sanitize_project(&row.name).eq_ignore_ascii_case(&sanitized)
+        {
+            let p = PathBuf::from(&row.workspace);
+            if p.is_dir()
+                && let Some(git_root) = workspace_memory::enclosing_git_root(&p)
+            {
+                return Some(git_root);
+            }
+        }
+    }
+
+    for root in scan_roots {
+        let direct = root.join(trimmed);
+        if direct.is_dir() && direct.join(".git").exists() {
+            return Some(direct);
+        }
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.join(".git").exists()
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.eq_ignore_ascii_case(trimmed)
+                            || sanitize_project(n).eq_ignore_ascii_case(&sanitized)
+                    })
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn read_recent_git_log_oneline(repo_root: &Path, limit: usize) -> Option<Vec<String>> {
+    if limit == 0 || !repo_root.is_dir() {
+        return None;
+    }
+    let output = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["log", "-n", &limit.to_string(), "--oneline"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let commits: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if line.chars().count() > 160 {
+                line.chars().take(160).collect()
+            } else {
+                line.to_owned()
+            }
+        })
+        .take(limit)
+        .collect();
+    (!commits.is_empty()).then_some(commits)
+}
+
+fn collect_project_reality_context_from_repo(repo_path: &Path) -> Option<String> {
+    if !repo_path.is_dir() {
+        return None;
+    }
+    let git_root = workspace_memory::enclosing_git_root(repo_path)?;
+    let facts = crate::engine::repo_steward::read_live_repo_facts(&git_root).and_then(|raw| {
+        crate::engine::repo_steward::clamp_facts_for_prompt(
+            &raw,
+            60,
+            MAX_CONSOLIDATE_REALITY_FACTS_CHARS,
+        )
+    });
+    let commits = read_recent_git_log_oneline(&git_root, MAX_CONSOLIDATE_REALITY_GIT_COMMITS);
+    if facts.is_none() && commits.is_none() {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    sections.push(format!("repo_root: {}", git_root.display()));
+    if let Some(facts_text) = facts {
+        sections.push(format!("[FACTS.md]\n{facts_text}"));
+    }
+    if let Some(commit_lines) = commits {
+        let joined = commit_lines
+            .into_iter()
+            .map(|c| format!("- {c}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!(
+            "[Recent Git Log (-n {MAX_CONSOLIDATE_REALITY_GIT_COMMITS})]\n{joined}"
+        ));
+    }
+    Some(sections.join("\n"))
+}
+
+/// Collect a read-only reality anchor (`FACTS.md` <= 1800 chars + `git log -n 20 --oneline`) for a
+/// non-`global` project scope during L2 consolidation. Silently returns `None` when the scope is
+/// `global`, no matching local repository exists, or the directory is not a git repository.
+pub fn collect_project_reality_context(memory_root: &Path, project: &str) -> Option<String> {
+    let trimmed = project.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("global") {
+        return None;
+    }
+    let known_workspaces = load_known_workspaces_read_only(memory_root);
+    let scan_roots = workspace_memory::default_scan_roots();
+    let repo_root = resolve_project_git_root(trimmed, &known_workspaces, &scan_roots)?;
+    collect_project_reality_context_from_repo(&repo_root)
+}
+
+fn is_stale_research_entry(entry: &MemoryEntry, now: DateTime<Utc>) -> bool {
+    if entry.bucket != "research" {
+        return false;
+    }
+    if entry.text.to_ascii_uppercase().contains("[FALSIFIED]") {
+        return false;
+    }
+    let Ok(updated) = DateTime::parse_from_rfc3339(entry.effective_updated_at()) else {
+        return false;
+    };
+    now.signed_duration_since(updated.with_timezone(&Utc))
+        > ChronoDuration::days(STALE_RESEARCH_DAYS)
+}
+
+fn format_consolidation_entry_line(entry: &MemoryEntry, now: DateTime<Utc>) -> String {
+    let day = entry.timestamp.get(..10).unwrap_or("unknown");
+    if is_stale_research_entry(entry, now) {
+        format!(
+            "- id={} day={} host={} bucket={} stale_research=true (>{}d) text={}",
+            entry.id, day, entry.host, entry.bucket, STALE_RESEARCH_DAYS, entry.text
+        )
+    } else {
+        format!(
+            "- id={} day={} host={} bucket={} text={}",
+            entry.id, day, entry.host, entry.bucket, entry.text
+        )
+    }
+}
+
+fn format_consolidation_chunk_user_prompt(
+    scope: &str,
+    known_projects: &[String],
+    reality_anchor: Option<&str>,
+    chunk: &[MemoryEntry],
+    now: DateTime<Utc>,
+) -> String {
+    let mut lines = Vec::with_capacity(chunk.len() + 5);
+    lines.push(format!("scope: {scope}"));
+    if !known_projects.is_empty() {
+        lines.push(format!("known_projects: {}", known_projects.join(", ")));
+    }
+    if let Some(anchor) = reality_anchor.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push("[Project Reality Anchor]".to_owned());
+        lines.push(anchor.to_owned());
+    }
+    lines.push("[Active Entries]".to_owned());
+    for entry in chunk {
+        lines.push(format_consolidation_entry_line(entry, now));
+    }
+    lines.join("\n")
+}
+
 /// Run L2 memory consolidation using System 2 (OpenCode Go DeepSeek Flash, zero AGY quota).
 pub fn consolidate_memory(
     config: &SupervisorConfig,
@@ -1443,30 +1716,16 @@ pub fn consolidate_memory(
     consolidate_memory_with_planner(opts, |scope, known_projects, entries| {
         let is_global = scope == "global";
         let sys = if is_global {
-            "You consolidate Loop's `global` cross-project Iron Rules memory pool.\n\
-            `global` MUST stay ultra-compact (<= 1000 chars total, ~5-10 cross-project iron rules only: host topology, model routing, unified loop-job/loop-exp spine, universal coding/UI rules).\n\
-            Any entry mentioning a specific repository, file path, service unit, strategy/symbol, or project bug MUST be demoted to its concrete project.\n\
-            Return ONLY a valid JSON object:\n\
-            {\"demote\": [{\"id\": \"...\", \"target_project\": \"loop|orion-hft|orion-microfm|orion-research|...\", \"bucket\": \"decisions|research\"}], \"merge\": [{\"bucket\": \"decisions|research\", \"text\": \"极简简体中文铁律（<= 100字）\", \"replaces_ids\": [\"id1\", \"id2\"]}], \"archive_ids\": [\"obsolete_id\"], \"summary\": \"一句简短中文总结\"}\n\
-            Rules:\n\
-            - Language & Style: ALWAYS write `merge[].text` in concise Simplified Chinese (简体中文, <= 100 chars), preserving exact English paths, CLI commands, symbol names, and numbers verbatim. Every entry currently written mostly in English MUST be rewritten into concise Simplified Chinese via `merge` (using `replaces_ids: [id]` even for a single entry).\n\
-            - Only reference IDs that appear verbatim in the input.\n\
-            - Prefer known project names when demoting (e.g. `loop`, `orion-hft`, `orion-microfm`, `orion-research`, `orion-mkt-recorder`).\n\
-            - Never invent facts or lose concrete numbers/paths when merging.\n\
-            - Output valid JSON only."
+            CONSOLIDATE_GLOBAL_SYSTEM_PROMPT
         } else {
-            "You consolidate a project's active Loop memory pool to remove bloat, merge fragmented findings, and archive superseded decisions.\n\
-            Goal: keep active entries crisp, high-signal, non-overlapping, and written in concise Simplified Chinese (ideally <= 25 entries, <= 3200 chars).\n\
-            Return ONLY a valid JSON object:\n\
-            {\"merge\": [{\"bucket\": \"decisions|research\", \"text\": \"极简简体中文结论（<= 100字）\", \"replaces_ids\": [\"id1\", \"id2\"]}], \"archive_ids\": [\"superseded_or_duplicate_id\"], \"promote_to_global\": [{\"bucket\": \"decisions\", \"text\": \"极简简体中文跨项目铁律（<= 90字）\", \"replaces_ids\": [\"id\"]}], \"summary\": \"一句简短中文总结\"}\n\
-            Rules:\n\
-            - Language & Style: ALWAYS write `merge[].text` and `promote_to_global[].text` in concise Simplified Chinese (简体中文, <= 100 chars), preserving exact English file paths, CLI commands, symbol/field names, error codes, and concrete numbers verbatim. MANDATORY: EVERY entry whose prose is in English (even if short, already concise, or standalone) MUST be rewritten into concise Simplified Chinese via `merge` (using `replaces_ids: [id]` for single-entry translation) or merged with related entries. Do NOT skip English entries.\n\
-            - Only reference IDs that appear verbatim in the input.\n\
-            - Only use `promote_to_global` for rare universal cross-project rules with ZERO repo/file/strategy specifics (usually []).\n\
-            - When newer entries supersede older ones on the same topic, archive the older IDs or merge them into one crisp current truth.\n\
-            - Never drop verified metrics, file paths, or hard constraints when merging.\n\
-            - Output valid JSON only."
+            CONSOLIDATE_PROJECT_SYSTEM_PROMPT
         };
+        let reality_anchor = if is_global {
+            None
+        } else {
+            collect_project_reality_context(&opts.memory_root, scope)
+        };
+        let now = DateTime::<Utc>::from(std::time::SystemTime::now());
 
         // Process sequentially in batches of 6 entries with 4096 max_tokens so reasoning models
         // (deepseek-v4.1-flash) reliably finish JSON output without truncating or timing out.
@@ -1474,20 +1733,13 @@ pub fn consolidate_memory(
         let mut combined = ConsolidationPlan::default();
         let mut summaries = Vec::new();
         for (chunk_idx, chunk) in entries.chunks(CHUNK_SIZE).enumerate() {
-            let mut lines = Vec::with_capacity(chunk.len() + 3);
-            lines.push(format!("scope: {scope}"));
-            if !known_projects.is_empty() {
-                lines.push(format!("known_projects: {}", known_projects.join(", ")));
-            }
-            lines.push("[Active Entries]".to_owned());
-            for entry in chunk {
-                let day = entry.timestamp.get(..10).unwrap_or("unknown");
-                lines.push(format!(
-                    "- id={} day={} host={} bucket={} text={}",
-                    entry.id, day, entry.host, entry.bucket, entry.text
-                ));
-            }
-            let user = lines.join("\n");
+            let user = format_consolidation_chunk_user_prompt(
+                scope,
+                known_projects,
+                reality_anchor.as_deref(),
+                chunk,
+                now,
+            );
             let session_id = format!("loop-mem-consolidate-{scope}-{chunk_idx}-{}", model::now());
             let completion = client.chat(
                 &session_id,
@@ -4498,5 +4750,270 @@ mod tests {
         assert!(prompt.contains("待核对现状"));
         assert!(prompt.contains("single-incident transient race/error/log snapshots"));
         assert!(prompt.contains("Return []"));
+    }
+
+    #[test]
+    fn collect_project_reality_context_reads_facts_and_git_log_and_degrades_for_non_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_repo = dir.path().join("reality-demo-repo");
+        fs::create_dir_all(&git_repo).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .arg("-C")
+                .arg(&git_repo)
+                .args(args)
+                .output()
+                .expect("git invocation");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Loop Test"]);
+        run_git(&["config", "user.email", "loop-test@example.com"]);
+
+        // Write a FACTS.md exceeding 1800 chars to verify clamping to <= 1800 chars.
+        let mut long_facts = String::from("# Reality Demo Facts\n- core_marker: engine-v2\n");
+        for i in 0..45 {
+            long_facts.push_str(&format!(
+                "- detail_{i:02}: deterministic-check-payload-0123456789abcdef0123456789\n"
+            ));
+        }
+        assert!(long_facts.chars().count() > MAX_CONSOLIDATE_REALITY_FACTS_CHARS);
+        fs::write(git_repo.join("FACTS.md"), &long_facts).unwrap();
+
+        // Create 22 commits to verify `git log -n 20 --oneline` caps output at 20 commits.
+        let log_file = git_repo.join("history.txt");
+        for i in 1..=22 {
+            fs::write(&log_file, format!("step {i}\n")).unwrap();
+            run_git(&["add", "history.txt"]);
+            run_git(&["commit", "-q", "-m", &format!("chore: commit #{i:02}")]);
+        }
+
+        // 1. Direct repo collection returns FACTS.md (<= 1800 chars) + latest 20 commits.
+        let ctx = collect_project_reality_context_from_repo(&git_repo)
+            .expect("git repo should produce reality context");
+        assert!(ctx.contains("[FACTS.md]"));
+        assert!(ctx.contains("core_marker: engine-v2"));
+        assert!(ctx.contains("[Recent Git Log (-n 20)]"));
+        assert!(ctx.contains("chore: commit #22"));
+        assert!(ctx.contains("chore: commit #03"));
+        assert!(!ctx.contains("chore: commit #02"));
+        assert!(!ctx.contains("chore: commit #01"));
+
+        let facts_start = ctx.find("[FACTS.md]\n").unwrap() + "[FACTS.md]\n".len();
+        let facts_end = ctx.find("\n[Recent Git Log").unwrap();
+        let facts_slice = &ctx[facts_start..facts_end];
+        assert!(
+            facts_slice.chars().count() <= MAX_CONSOLIDATE_REALITY_FACTS_CHARS,
+            "FACTS slice len {} exceeded {}",
+            facts_slice.chars().count(),
+            MAX_CONSOLIDATE_REALITY_FACTS_CHARS
+        );
+
+        let commit_lines: Vec<&str> = ctx[facts_end..]
+            .lines()
+            .filter(|l| l.starts_with("- "))
+            .collect();
+        assert_eq!(commit_lines.len(), MAX_CONSOLIDATE_REALITY_GIT_COMMITS);
+
+        // 2. Colocated engine.sqlite3 `workspace_memory` resolves project scope cleanly.
+        let data_root = dir.path().join("loop-data");
+        let mem_root = data_root.join("memory");
+        fs::create_dir_all(&mem_root).unwrap();
+        let store = crate::engine::Store::open(&data_root.join("engine.sqlite3")).unwrap();
+        store
+            .upsert_workspace_memory(
+                &git_repo.to_string_lossy(),
+                "reality-demo-repo",
+                None,
+                Some("demo"),
+            )
+            .unwrap();
+        let via_db = collect_project_reality_context(&mem_root, "reality-demo-repo")
+            .expect("workspace_memory lookup should resolve git repo");
+        assert!(via_db.contains("chore: commit #22"));
+        assert!(collect_project_reality_context(&mem_root, "global").is_none());
+
+        // 3. Non-git directory silently degrades to None even if FACTS.md is present.
+        let non_git_dir = dir.path().join("non-git-research-dir");
+        fs::create_dir_all(&non_git_dir).unwrap();
+        fs::write(non_git_dir.join("FACTS.md"), "# Non-Git Facts\n- orphan\n").unwrap();
+        assert!(collect_project_reality_context_from_repo(&non_git_dir).is_none());
+        store
+            .upsert_workspace_memory(
+                &non_git_dir.to_string_lossy(),
+                "non-git-research-dir",
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(collect_project_reality_context(&mem_root, "non-git-research-dir").is_none());
+        assert!(
+            resolve_project_git_root("non-git-research-dir", &[], &[dir.path().to_path_buf()])
+                .is_none()
+        );
+
+        // 4. Chunk user prompt injects `[Project Reality Anchor]` before `[Active Entries]`.
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sample_entry = MemoryEntry {
+            id: "e1".to_owned(),
+            timestamp: "2026-12-19T00:00:00Z".to_owned(),
+            updated_at: "2026-12-19T00:00:00Z".to_owned(),
+            host: "p620".to_owned(),
+            project: "reality-demo-repo".to_owned(),
+            bucket: "decisions".to_owned(),
+            task_ref: None,
+            text: "legacy decision".to_owned(),
+            deleted: false,
+        };
+        let prompt = format_consolidation_chunk_user_prompt(
+            "reality-demo-repo",
+            &["reality-demo-repo".to_owned()],
+            Some(&ctx),
+            &[sample_entry],
+            now,
+        );
+        let anchor_pos = prompt.find("[Project Reality Anchor]").unwrap();
+        let entries_pos = prompt.find("[Active Entries]").unwrap();
+        assert!(anchor_pos < entries_pos);
+        assert!(prompt.contains("chore: commit #22"));
+    }
+
+    #[test]
+    fn format_consolidation_entry_line_marks_only_stale_non_falsified_research() {
+        assert_eq!(STALE_RESEARCH_DAYS, 14);
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let make_entry = |id: &str, bucket: &str, ts: &str, updated_at: &str, text: &str| {
+            MemoryEntry {
+                id: id.to_owned(),
+                timestamp: ts.to_owned(),
+                updated_at: updated_at.to_owned(),
+                host: "p620".to_owned(),
+                project: "loop".to_owned(),
+                bucket: bucket.to_owned(),
+                task_ref: None,
+                text: text.to_owned(),
+                deleted: false,
+            }
+        };
+
+        // >14d research (14d + 1s ago) -> marked stale_research=true (>14d).
+        let stale_research = make_entry(
+            "r_stale",
+            "research",
+            "2026-12-01T00:00:00Z",
+            "2026-12-06T11:59:59Z",
+            "exploratory latency hypothesis",
+        );
+        let stale_line = format_consolidation_entry_line(&stale_research, now);
+        assert!(stale_line.contains("stale_research=true (>14d)"));
+
+        // >14d research with empty updated_at falls back to timestamp -> marked stale.
+        let stale_fallback = make_entry(
+            "r_fallback",
+            "research",
+            "2026-12-01T00:00:00Z",
+            "",
+            "old unedited research note",
+        );
+        assert!(
+            format_consolidation_entry_line(&stale_fallback, now)
+                .contains("stale_research=true (>14d)")
+        );
+
+        // Exactly 14d research (<= 14d) -> NOT marked stale.
+        let boundary_research = make_entry(
+            "r_boundary",
+            "research",
+            "2026-12-01T00:00:00Z",
+            "2026-12-06T12:00:00Z",
+            "boundary 14d research note",
+        );
+        assert!(
+            !format_consolidation_entry_line(&boundary_research, now)
+                .contains("stale_research=true")
+        );
+
+        // Old timestamp but recently edited updated_at (<= 14d) -> NOT marked stale.
+        let refreshed_research = make_entry(
+            "r_fresh",
+            "research",
+            "2026-11-01T00:00:00Z",
+            "2026-12-18T12:00:00Z",
+            "recently refreshed research note",
+        );
+        assert!(
+            !format_consolidation_entry_line(&refreshed_research, now)
+                .contains("stale_research=true")
+        );
+
+        // >14d decisions entry -> NOT marked stale.
+        let old_decision = make_entry(
+            "d_old",
+            "decisions",
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:00:00Z",
+            "durable architecture decision",
+        );
+        assert!(
+            !format_consolidation_entry_line(&old_decision, now).contains("stale_research=true")
+        );
+
+        // >14d [FALSIFIED] research entry -> NOT marked stale (case-insensitive).
+        let falsified_upper = make_entry(
+            "r_falsified_u",
+            "research",
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:00:00Z",
+            "[FALSIFIED] dead-end feature hypothesis",
+        );
+        let falsified_lower = make_entry(
+            "r_falsified_l",
+            "research",
+            "2026-11-01T00:00:00Z",
+            "2026-11-01T00:00:00Z",
+            "[falsified] lowercase dead-end marker",
+        );
+        assert!(
+            !format_consolidation_entry_line(&falsified_upper, now)
+                .contains("stale_research=true")
+        );
+        assert!(
+            !format_consolidation_entry_line(&falsified_lower, now)
+                .contains("stale_research=true")
+        );
+    }
+
+    #[test]
+    fn consolidate_project_system_prompt_enforces_reality_alignment_and_stale_decay() {
+        let prompt = CONSOLIDATE_PROJECT_SYSTEM_PROMPT;
+        // Reality alignment rules against FACTS.md and recent git commits.
+        assert!(prompt.contains("[Project Reality Anchor]"));
+        assert!(prompt.contains("FACTS.md"));
+        assert!(prompt.contains("git log -n 20 --oneline"));
+        assert!(prompt.contains("fixed/resolved by recent commits"));
+        assert!(prompt.contains("transient fault"));
+        assert!(prompt.contains("version drift"));
+        assert!(prompt.contains("archive_ids"));
+        assert!(prompt.contains("tombstone"));
+        // Stale research 14-day soft-decay rule with promotion exception and [FALSIFIED] preservation.
+        assert!(prompt.contains("stale_research=true"));
+        assert!(prompt.contains("14 days"));
+        assert!(prompt.contains("decisions"));
+        assert!(prompt.contains("[FALSIFIED]"));
     }
 }
