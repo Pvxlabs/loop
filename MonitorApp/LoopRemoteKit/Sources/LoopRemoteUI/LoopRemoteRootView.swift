@@ -18,18 +18,35 @@ private struct NavigatedRemoteTask: Identifiable, Hashable {
 }
 
 /// Pure native iOS 26 / 27 root shell for `LoopRemote` preserving Loop's signature Linear layout:
-/// - System `TabView` (`Tab`) with genuine GPU Liquid Glass tab bar and `.tabBarMinimizeBehavior(.onScrollDown)`
-/// - Standalone bottom-right floating `+ Loop` Liquid Glass capsule button with the Loop bold circle ring glyph
+/// - Compact `50pt` **3 + 1** Liquid Glass floating bottom dock (`Inbox` / `Tasks` / `Nodes` in a single capsule + standalone `Loop` circle button with `LoopRingGlyph`) via `.safeAreaBar(edge: .bottom)`
+/// - Persistent 3-tab `NavigationStack` shell preserving scroll position and navigation paths across tab switches
 /// - `Inbox`: native UIKit `List` (`.plain`) with native `.swipeActions` + `.contextMenu`
 /// - `Tasks`: original pure-canvas Linear layout (`All | p620 | imac | air` Liquid Glass filter strip, flat section headers with `+`, 1-line clean rows) backed by native 120Hz `List` with long-press `.contextMenu` and zero horizontal swipe conflict.
 public struct LoopRemoteRootView: View {
-    private enum RemoteTab: String, Hashable {
+    private enum RemoteTab: String, Hashable, CaseIterable {
         case inbox
         case tasks
         case nodes
+
+        var label: String {
+            switch self {
+            case .inbox: return "Inbox"
+            case .tasks: return "Tasks"
+            case .nodes: return "Nodes"
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .inbox: return "tray"
+            case .tasks: return "checklist"
+            case .nodes: return "server.rack"
+            }
+        }
     }
 
     @Bindable var store: RemoteHubStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var activeTab: RemoteTab = .tasks
     @State private var inboxPath: [NavigatedRemoteTask] = []
     @State private var tasksPath: [NavigatedRemoteTask] = []
@@ -45,6 +62,7 @@ public struct LoopRemoteRootView: View {
     @State private var showPairing = false
 
     @Namespace private var filterNamespace
+    @Namespace private var tabNamespace
 
     public init(store: RemoteHubStore) {
         self.store = store
@@ -52,6 +70,14 @@ public struct LoopRemoteRootView: View {
 
     private var activeDefaultNode: String {
         store.selectedNode == "all" ? "auto" : store.selectedNode
+    }
+
+    private var isShowingTaskDetail: Bool {
+        switch activeTab {
+        case .inbox: return !inboxPath.isEmpty
+        case .tasks: return !tasksPath.isEmpty
+        case .nodes: return false
+        }
     }
 
     public var body: some View {
@@ -101,96 +127,144 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Native iOS 27 Liquid Glass TabView
+    // MARK: - Persistent 3-Tab Shell + Compact 3 + 1 Liquid Glass Bottom Dock
 
     private var pairedTabView: some View {
-        TabView(selection: $activeTab) {
-            Tab("Inbox", systemImage: "tray", value: RemoteTab.inbox) {
-                NavigationStack(path: $inboxPath) {
-                    inboxListView
-                        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-                            floatingPlusLoopButton
-                        }
-                        .navigationTitle("Inbox")
-                        #if os(iOS)
-                        .navigationBarTitleDisplayMode(.large)
-                        #endif
-                        .toolbar { inboxToolbar }
-                        .navigationDestination(for: NavigatedRemoteTask.self) { target in
-                            RemoteTaskDetailView(store: store, initialTask: target.task)
-                                .onAppear {
-                                    store.markInboxRead(target.task)
-                                }
-                        }
-                }
+        ZStack {
+            NavigationStack(path: $inboxPath) {
+                inboxListView
+                    .navigationTitle("Inbox")
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.large)
+                    #endif
+                    .toolbar { inboxToolbar }
+                    .navigationDestination(for: NavigatedRemoteTask.self) { target in
+                        RemoteTaskDetailView(store: store, initialTask: target.task)
+                            .onAppear {
+                                store.markInboxRead(target.task)
+                            }
+                    }
             }
-            .badge(store.inboxUnreadCount)
+            .opacity(activeTab == .inbox ? 1 : 0)
+            .allowsHitTesting(activeTab == .inbox)
+            .zIndex(activeTab == .inbox ? 1 : 0)
 
-            Tab("Tasks", systemImage: "checklist", value: RemoteTab.tasks) {
-                NavigationStack(path: $tasksPath) {
-                    tasksListView
-                        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-                            floatingPlusLoopButton
-                        }
-                        .navigationTitle("Tasks")
-                        #if os(iOS)
-                        .navigationBarTitleDisplayMode(.large)
-                        #endif
-                        .toolbar { tasksToolbar }
-                        .navigationDestination(for: NavigatedRemoteTask.self) { target in
-                            RemoteTaskDetailView(store: store, initialTask: target.task)
-                                .onAppear {
-                                    store.markInboxRead(target.task)
-                                }
-                        }
-                }
+            NavigationStack(path: $tasksPath) {
+                tasksListView
+                    .navigationTitle("Tasks")
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.large)
+                    #endif
+                    .toolbar { tasksToolbar }
+                    .navigationDestination(for: NavigatedRemoteTask.self) { target in
+                        RemoteTaskDetailView(store: store, initialTask: target.task)
+                            .onAppear {
+                                store.markInboxRead(target.task)
+                            }
+                    }
             }
+            .opacity(activeTab == .tasks ? 1 : 0)
+            .allowsHitTesting(activeTab == .tasks)
+            .zIndex(activeTab == .tasks ? 1 : 0)
 
-            Tab("Nodes", systemImage: "server.rack", value: RemoteTab.nodes) {
-                NavigationStack {
-                    nodesListView
-                        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-                            floatingPlusLoopButton
-                        }
-                        .navigationTitle("Nodes")
-                        #if os(iOS)
-                        .navigationBarTitleDisplayMode(.large)
-                        #endif
-                        .toolbar { nodesToolbar }
-                }
+            NavigationStack {
+                nodesListView
+                    .navigationTitle("Nodes")
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.large)
+                    #endif
+                    .toolbar { nodesToolbar }
+            }
+            .opacity(activeTab == .nodes ? 1 : 0)
+            .allowsHitTesting(activeTab == .nodes)
+            .zIndex(activeTab == .nodes ? 1 : 0)
+        }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            if !isShowingTaskDetail {
+                compactThreePlusOneDock
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        #if os(iOS)
-        .tabBarMinimizeBehavior(.onScrollDown)
-        #endif
+        .animation(.spring(duration: 0.28, bounce: 0.1), value: isShowingTaskDetail)
     }
 
-    // MARK: - Standalone Bottom-Right `+ Loop` Liquid Glass Capsule Button
+    // MARK: - Compact 3 + 1 Liquid Glass Bottom Dock (Inbox / Tasks / Nodes + Loop)
 
-    private var floatingPlusLoopButton: some View {
-        GlassEffectContainer {
-            Button {
-                RemoteHaptics.lightImpact()
-                composerDefaultNode = activeDefaultNode
-                showComposer = true
-            } label: {
-                HStack(spacing: 7) {
-                    LoopRingGlyph(size: 15, color: .primary)
-
-                    Text("+ Loop")
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .tracking(-0.2)
-                        .foregroundStyle(.primary)
+    private var compactThreePlusOneDock: some View {
+        GlassEffectContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                // Left capsule: 3 icon-only tabs (Inbox, Tasks, Nodes)
+                HStack(spacing: 0) {
+                    ForEach(RemoteTab.allCases, id: \.self) { tab in
+                        bottomDockTabButton(tab)
+                    }
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 46)
-                .contentShape(Capsule())
+                .padding(4)
+                .frame(height: 50)
+                .glassEffect(.regular.interactive(), in: .capsule)
+
+                // Right standalone circle: Loop composer trigger
+                Button {
+                    RemoteHaptics.lightImpact()
+                    composerDefaultNode = activeDefaultNode
+                    showComposer = true
+                } label: {
+                    LoopRingGlyph(size: 19, color: .primary)
+                        .frame(width: 50, height: 50)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("New Loop")
             }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .capsule)
         }
-        .padding(.trailing, 18)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 18)
+        .padding(.bottom, 2)
+    }
+
+    private func bottomDockTabButton(_ tab: RemoteTab) -> some View {
+        let isSelected = activeTab == tab
+        let hasUnreadDot = tab == .inbox && store.inboxUnreadCount > 0
+
+        return Button {
+            RemoteHaptics.lightImpact()
+            if activeTab == tab {
+                switch tab {
+                case .inbox: inboxPath.removeAll()
+                case .tasks: tasksPath.removeAll()
+                case .nodes: break
+                }
+            } else {
+                withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
+                    activeTab = tab
+                }
+            }
+        } label: {
+            ZStack {
+                if isSelected {
+                    Capsule()
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.15 : 0.065))
+                        .matchedGeometryEffect(id: "activeBottomTabPill", in: tabNamespace)
+                }
+
+                Image(systemName: tab.systemImage)
+                    .font(.system(size: tab == .nodes ? 17.5 : 18.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.68))
+                    .overlay(alignment: .topTrailing) {
+                        if hasUnreadDot {
+                            Circle()
+                                .fill(Color(red: 0.30, green: 0.40, blue: 0.92))
+                                .frame(width: 6.5, height: 6.5)
+                                .offset(x: 4, y: -3)
+                        }
+                    }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hasUnreadDot ? "\(tab.label), \(store.inboxUnreadCount) unread" : tab.label)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Inbox Tab (Pure Canvas + Native UIKit List Swipe Actions + Context Menu)
