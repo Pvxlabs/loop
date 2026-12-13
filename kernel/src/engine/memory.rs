@@ -1228,6 +1228,18 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
     serde_json::to_string(&merged).map_err(|e| format!("MEMORY_MERGE_STDIN_ENCODE:{e}"))
 }
 
+const DISTILL_TASK_COMPLETION_SYSTEM_PROMPT: &str = "You distill completed engineering or quant research tasks into durable cross-host memory.\n\
+Return ONLY a JSON array of 0 to 3 items. Each item MUST have:\n\
+{\"bucket\": \"decisions\"|\"research\", \"scope\": \"project\"|\"global\", \"text\": \"一条极简简体中文事实结论（<= 100字）\"}\n\
+Rules:\n\
+- Language & Style: ALWAYS write `text` in concise Simplified Chinese (简体中文), <= 100 chars per item, zero filler. Keep exact English file paths, CLI commands, symbol/function/field names, error codes, and concrete numbers verbatim.\n\
+- Record ONLY durable, cross-session facts: architectural constraints, verified engineering decisions, reusable contracts/laws, root-cause bug pitfalls, canonical data/file/service paths, or validated/disproven strategy/backtest hypotheses with concrete numbers.\n\
+- EXPLICITLY SKIP transient point-in-time snapshots: one-off version lag or stale binary/build drift (e.g. host behind HEAD or awaiting rebuild/restart), temporary workspace/runtime state drift, pending-verification/to-be-checked status snapshots (待核对现状), or single-incident transient race/error/log snapshots that do not establish a reusable rule.\n\
+- Default to \"scope\": \"project\". Never put repo-specific, file-specific, service-specific, or experiment-specific findings into \"global\".\n\
+- Return [] for routine status checks, read-only progress/log polling, simple git push/sync ops, ephemeral E2E smoke tests, one-off version/binary drift or transient fault snapshots, or vague summaries.\n\
+- Prefer concrete identifiers, metrics, parameters, and paths; never write generic fluff.\n\
+- Never wrap JSON in markdown fences if avoidable; output valid JSON array only.";
+
 /// Distill 0–3 durable takeaways from a completed task using System 2 (OpenCode Go DeepSeek Flash).
 /// Spends zero AGY quota and skips trivial tasks automatically.
 pub fn distill_task_completion(
@@ -1260,16 +1272,7 @@ pub fn distill_task_completion(
         OpenCodeGoClient::new(api_key.to_owned()).with_model(config.opencode_model.clone());
     let proj_label = project.unwrap_or("global");
     let clean_prompt = strip_injected_memory_prefix(prompt);
-    let sys = "You distill completed engineering or quant research tasks into durable cross-host memory.\n\
-        Return ONLY a JSON array of 0 to 3 items. Each item MUST have:\n\
-        {\"bucket\": \"decisions\"|\"research\", \"scope\": \"project\"|\"global\", \"text\": \"一条极简简体中文事实结论（<= 100字）\"}\n\
-        Rules:\n\
-        - Language & Style: ALWAYS write `text` in concise Simplified Chinese (简体中文), <= 100 chars per item, zero filler. Keep exact English file paths, CLI commands, symbol/function/field names, error codes, and concrete numbers verbatim.\n\
-        - Record ONLY durable architectural/engineering decisions, root-cause bug pitfalls, verified data/file/service paths, or validated/disproven strategy/backtest hypotheses with concrete numbers.\n\
-        - Default to \"scope\": \"project\". Never put repo-specific, file-specific, service-specific, or experiment-specific findings into \"global\".\n\
-        - Return [] for routine status checks, read-only progress/log polling, simple git push/sync ops, ephemeral E2E smoke tests, or vague summaries.\n\
-        - Prefer concrete identifiers, metrics, parameters, and paths; never write generic fluff.\n\
-        - Never wrap JSON in markdown fences if avoidable; output valid JSON array only.";
+    let sys = DISTILL_TASK_COMPLETION_SYSTEM_PROMPT;
 
     let user = format!(
         "host: {host_label}\nproject: {proj_label}\ntask_ref: {task_ref}\n\n[Prompt]\n{}\n\n[Result]\n{}",
@@ -4480,5 +4483,20 @@ mod tests {
         assert_eq!(report.skills[0].created_at, "2026-12-01T00:00:00Z");
         assert_eq!(report.skills[0].source_hint.as_deref(), Some("guide.md"));
         assert!(report.skills[0].body.contains("busy_timeout=5000ms"));
+    }
+
+    #[test]
+    fn distill_task_completion_prompt_excludes_transient_drift_and_fault_snapshots() {
+        let prompt = DISTILL_TASK_COMPLETION_SYSTEM_PROMPT;
+        // Must explicitly keep durable cross-session architectural constraints, decisions & reusable laws.
+        assert!(prompt.contains("architectural constraints"));
+        assert!(prompt.contains("verified engineering decisions"));
+        assert!(prompt.contains("reusable contracts/laws"));
+        // Must explicitly skip one-off version/binary drift, temporary state drift, pending checks & transient race/error snapshots.
+        assert!(prompt.contains("one-off version lag or stale binary/build drift"));
+        assert!(prompt.contains("temporary workspace/runtime state drift"));
+        assert!(prompt.contains("待核对现状"));
+        assert!(prompt.contains("single-incident transient race/error/log snapshots"));
+        assert!(prompt.contains("Return []"));
     }
 }

@@ -30,6 +30,7 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -43,6 +44,8 @@ pub const ALLOWED_IDLE_THRESHOLDS: [u32; 4] = [15, 30, 60, 120];
 pub const MAX_PROPOSALS_CAP: u8 = 2;
 pub const MAX_PENDING_PER_CAPSULE: usize = 15;
 pub const NO_HIGH_VALUE_SUMMARY: &str = "暂无高价值演进建议";
+const MAX_RECENT_GIT_COMMITS: usize = 10;
+const MAX_DECIDED_TITLES_IN_PROMPT: usize = 10;
 const MAX_STORED_DECIDED_PROPOSALS: usize = 120;
 const MAX_SEEN_EXTERNAL_URLS: usize = 400;
 const EXTERNAL_FETCH_TIMEOUT_SECS: u64 = 15;
@@ -674,8 +677,9 @@ pub fn run_cruise_for_capsule_with_deps(
         &existing_file.last_runs,
     )?;
 
-    // Strictly read-only context assembly: repo FACTS.md + capsule-scoped whitelist memory.
+    // Strictly read-only context assembly: repo FACTS.md + recent git log + capsule-scoped whitelist memory.
     let facts_blocks = collect_capsule_facts(&capsule, known_workspaces);
+    let git_log_blocks = collect_capsule_recent_git_logs(&capsule, known_workspaces);
     let primary_proj = capsule.memory_projects.first().map(String::as_str);
     let memory_entries = memory::read_whitelist_entries(
         memory_root,
@@ -702,6 +706,8 @@ pub fn run_cruise_for_capsule_with_deps(
         .collect();
     let prompt_pending_titles =
         recent_pending_titles_for_prompt(&existing_file.proposals, &capsule.id);
+    let prompt_decided_titles =
+        recent_decided_titles_for_prompt(&existing_file.proposals, &capsule.id);
 
     // Outer Loop: problem-driven external signal pull (only when LLM is active).
     let external_signals = if llm.is_some() {
@@ -725,9 +731,11 @@ pub fn run_cruise_for_capsule_with_deps(
             let (sys, usr) = build_cruise_prompts(
                 &capsule,
                 &facts_blocks,
+                &git_log_blocks,
                 &recent_entries,
                 &falsified_entries,
                 &prompt_pending_titles,
+                &prompt_decided_titles,
                 &external_signals,
                 config.max_proposals_per_run.clamp(1, MAX_PROPOSALS_CAP),
             );
@@ -1058,6 +1066,56 @@ fn recent_pending_titles_for_prompt(proposals: &[CruiseProposal], capsule_id: &s
     out
 }
 
+fn decided_indices_newest_first(proposals: &[CruiseProposal], capsule_id: &str) -> Vec<usize> {
+    let mut indices: Vec<usize> = proposals
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.capsule_id == capsule_id
+                && matches!(
+                    p.status,
+                    CruiseProposalStatus::Adopted | CruiseProposalStatus::Dismissed
+                )
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    indices.sort_by(|&a, &b| {
+        let ta = proposals[a]
+            .decided_at
+            .as_deref()
+            .unwrap_or(proposals[a].created_at.as_str());
+        let tb = proposals[b]
+            .decided_at
+            .as_deref()
+            .unwrap_or(proposals[b].created_at.as_str());
+        tb.cmp(ta)
+            .then_with(|| proposals[b].created_at.cmp(&proposals[a].created_at))
+            .then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
+fn recent_decided_titles_for_prompt(proposals: &[CruiseProposal], capsule_id: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for idx in decided_indices_newest_first(proposals, capsule_id) {
+        let clean = collapse_ws(&proposals[idx].title);
+        let key = normalize_title_key(&clean);
+        if !clean.is_empty() && !key.is_empty() && seen.insert(key) {
+            let status_label = match proposals[idx].status {
+                CruiseProposalStatus::Adopted => "Adopted",
+                CruiseProposalStatus::Dismissed => "Dismissed",
+                CruiseProposalStatus::Pending => continue,
+            };
+            out.push(format!("[{status_label}] {clean}"));
+            if out.len() >= MAX_DECIDED_TITLES_IN_PROMPT {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn archive_excess_pending(proposals: &mut [CruiseProposal], now: &str) {
     let capsule_ids: BTreeSet<String> = proposals
         .iter()
@@ -1120,6 +1178,47 @@ fn collect_capsule_facts(
     out
 }
 
+fn read_repo_recent_git_log(repo_path: &Path, limit: usize) -> Option<Vec<String>> {
+    if limit == 0 || !repo_path.is_dir() {
+        return None;
+    }
+    let output = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["log", "-n", &limit.to_string(), "--oneline"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let commits: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(collapse_ws)
+        .filter(|line| !line.is_empty())
+        .map(|line| clip_chars(&line, 160))
+        .take(limit)
+        .collect();
+    (!commits.is_empty()).then_some(commits)
+}
+
+fn collect_capsule_recent_git_logs(
+    capsule: &MemoryCapsule,
+    known_workspaces: &[WorkspaceMemoryRow],
+) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for repo in &capsule.repos {
+        if let Some(path) = capsules::resolve_repo_path(repo, None, known_workspaces)
+            && let Some(commits) = read_repo_recent_git_log(&path, MAX_RECENT_GIT_COMMITS)
+        {
+            out.push((repo.clone(), commits));
+        }
+    }
+    out
+}
+
 fn taste_redlines_for_capsule(capsule: &MemoryCapsule) -> String {
     match capsule.id.as_str() {
         "strategy-dev" => "品味红线（策略研发）：\n\
@@ -1150,9 +1249,11 @@ fn taste_redlines_for_capsule(capsule: &MemoryCapsule) -> String {
 fn build_cruise_prompts(
     capsule: &MemoryCapsule,
     facts_blocks: &[(String, String)],
+    git_log_blocks: &[(String, Vec<String>)],
     recent_entries: &[String],
     falsified_entries: &[String],
     existing_pending_titles: &[String],
+    recent_decided_titles: &[String],
     external_signals: &[ExternalSignal],
     max_proposals: u8,
 ) -> (String, String) {
@@ -1163,10 +1264,10 @@ fn build_cruise_prompts(
     };
     let system_prompt = format!(
         "你是 LOOP 后台巡航（Proactive Cruise）的克制演进顾问。\n\
-        你严格只读仓库事实、白名单记忆与本轮拉取的外部信号，绝不提议泛泛的新闻资讯或无根据的大重构。\n\
+        你严格只读仓库事实、近期 git 提交记录、白名单记忆与本轮拉取的外部信号，绝不提议泛泛的新闻资讯或无根据的大重构。\n\
         必须通过以下把关：\n\
-        1. 锚定当下卡点：只围绕该记忆体当前的未决目标、实验瓶颈或工程缺口提出演进建议或轻量 Demo。\n\
-        2. 品味对齐 + 死路拦截：严格遵守领域品味红线与用户偏好，绝不触碰任何 [FALSIFIED] 证伪方向，也不重复已存在的 pending 提案。\n\
+        1. 锚定当下卡点（先核对实时 git log）：只围绕该记忆体当前仍未解决的目标、实验瓶颈或工程缺口提出演进建议或轻量 Demo；若某项修复/功能/优化已出现在近期 git log 提交中，说明已经落地，严禁复读旧记忆再提。\n\
+        2. 品味对齐 + 死路与重复拦截：严格遵守领域品味红线与用户偏好，绝不触碰任何 [FALSIFIED] 证伪方向；严禁重复或换皮重提任何已存在的 pending 提案，以及近期已决策（Adopted / Dismissed）的议题。\n\
         3. 宁缺毋滥：最多返回 {max_proposals} 条提案；若当下没有真正高价值、可立即验证的建议，必须返回空数组 `\"proposals\": []`，绝不凑数。{external_clause}\n\
         输出严格 JSON：\n\
         {{\"summary\":\"一句话概括本轮判断\",\"proposals\":[{{\"title\":\"6-18字标题\",\"proposal_type\":\"2-4字类型（缺陷修复/性能优化/策略验证/架构演进/体验打磨/运维巡检/前沿启发/外部预警）\",\"impact\":\"1-2句具体说明预期影响、收益与风险范围，供人决策判断（不要写成提示词）\",\"why_now\":\"一句话说明为何现在值得做\",\"action_prompt\":\"可直接发给 +Loop 执行的清晰只读分析/Demo提示词\",\"demo_hint\":\"可选轻量Demo验证思路或null\",\"source_url\":\"若源自外部信号则原样填写对应URL，否则null\",\"source_label\":\"若源自外部信号则填写来源标签，否则null\"}}]}}"
@@ -1183,6 +1284,18 @@ fn build_cruise_prompts(
             section.push_str(&format!("--- {repo} ---\n{}\n", clip_chars(content, 1800)));
         }
         user_sections.push(section);
+    }
+
+    if !git_log_blocks.is_empty() {
+        let mut section =
+            String::from("[关联仓库近期提交（git log -n 10 --oneline，已落地项严禁再提）]\n");
+        for (repo, commits) in git_log_blocks {
+            section.push_str(&format!("--- {repo} ---\n"));
+            for commit in commits.iter().take(MAX_RECENT_GIT_COMMITS) {
+                section.push_str(&format!("- {commit}\n"));
+            }
+        }
+        user_sections.push(section.trim_end().to_owned());
     }
 
     if !recent_entries.is_empty() {
@@ -1253,6 +1366,17 @@ fn build_cruise_prompts(
                 .disliked
                 .iter()
                 .map(|s| format!("- {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !recent_decided_titles.is_empty() {
+        user_sections.push(format!(
+            "[近期已决策提案（Adopted/Dismissed，严禁换皮重提）]\n{}",
+            recent_decided_titles
+                .iter()
+                .take(MAX_DECIDED_TITLES_IN_PROMPT)
+                .map(|t| format!("- {t}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         ));
@@ -3297,5 +3421,239 @@ mod tests {
         .unwrap();
         assert!(out.new_proposals.is_empty());
         assert_eq!(out.run_status.status, "empty");
+    }
+
+    #[test]
+    fn git_log_anchor_injects_recent_ten_commits_and_skips_non_git_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cruise_root = dir.path().join("cruise");
+        let capsules_root = dir.path().join("capsules");
+        let memory_root = dir.path().join("memory");
+        let git_repo = dir.path().join("demo-git-repo");
+        let non_git_dir = dir.path().join("plain-non-git-dir");
+        let empty_git_dir = dir.path().join("empty-git-repo");
+        fs::create_dir_all(&git_repo).unwrap();
+        fs::create_dir_all(&non_git_dir).unwrap();
+        fs::create_dir_all(&empty_git_dir).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+        };
+
+        run_git(&git_repo, &["init", "-q"]);
+        run_git(&empty_git_dir, &["init", "-q"]);
+        for idx in 1..=12 {
+            run_git(
+                &git_repo,
+                &[
+                    "-c",
+                    "user.name=Loop Test",
+                    "-c",
+                    "user.email=test@loop.local",
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    &format!("feat(demo): landing commit-{idx:02}"),
+                ],
+            );
+        }
+
+        // Direct helper checks: git repo capped to 10 newest commits; non-git & empty git degrade to None.
+        let direct = read_repo_recent_git_log(&git_repo, MAX_RECENT_GIT_COMMITS).unwrap();
+        assert_eq!(direct.len(), MAX_RECENT_GIT_COMMITS);
+        assert!(direct[0].contains("commit-12"));
+        assert!(direct[9].contains("commit-03"));
+        assert!(!direct.iter().any(|l| l.contains("commit-02")));
+        assert!(!direct.iter().any(|l| l.contains("commit-01")));
+        assert!(read_repo_recent_git_log(&non_git_dir, MAX_RECENT_GIT_COMMITS).is_none());
+        assert!(read_repo_recent_git_log(&empty_git_dir, MAX_RECENT_GIT_COMMITS).is_none());
+        assert!(read_repo_recent_git_log(&git_repo, 0).is_none());
+
+        // End-to-end prompt injection via capsule containing git repo, non-git dir, empty git repo, and missing path.
+        capsules::ensure_builtin_capsules(&capsules_root).unwrap();
+        let mut cap = capsules::load_capsule(&capsules_root, "loop-dev")
+            .unwrap()
+            .unwrap();
+        cap.repos = vec![
+            git_repo.to_string_lossy().into_owned(),
+            non_git_dir.to_string_lossy().into_owned(),
+            empty_git_dir.to_string_lossy().into_owned(),
+            dir.path()
+                .join("missing-repo")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        capsules::save_capsule(&capsules_root, &cap).unwrap();
+
+        let llm = CapturingLlm {
+            captured: Mutex::new(Vec::new()),
+            response: r#"{"summary":"近期已全部落地","proposals":[]}"#.into(),
+        };
+        let out = run_cruise_for_capsule_with_llm(
+            &cruise_root,
+            &capsules_root,
+            &memory_root,
+            "loop-dev",
+            &[],
+            Some(&llm),
+        )
+        .unwrap();
+        assert_eq!(out.run_status.status, "empty");
+
+        let captured = llm.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let (sys_prompt, user_prompt) = (&captured[0].0, &captured[0].1);
+        assert!(sys_prompt.contains("git log"));
+        assert!(sys_prompt.contains("Adopted / Dismissed"));
+        assert!(user_prompt.contains("[关联仓库近期提交（git log -n 10 --oneline，已落地项严禁再提）]"));
+        assert!(user_prompt.contains("commit-12"));
+        assert!(user_prompt.contains("commit-03"));
+        assert!(!user_prompt.contains("commit-02"));
+        assert!(!user_prompt.contains("commit-01"));
+        assert!(!user_prompt.contains("plain-non-git-dir"));
+        assert!(!user_prompt.contains("empty-git-repo"));
+    }
+
+    #[test]
+    fn recent_decided_titles_injects_latest_ten_with_status_and_excludes_other_capsules() {
+        let dir = tempfile::tempdir().unwrap();
+        let cruise_root = dir.path();
+        let capsules_root = dir.path().join("capsules");
+        let memory_root = dir.path().join("memory");
+        capsules::ensure_builtin_capsules(&capsules_root).unwrap();
+
+        let mut seeded = CruiseProposalsFile::default();
+        for idx in 1..=12 {
+            let status = if idx % 2 == 0 {
+                CruiseProposalStatus::Adopted
+            } else {
+                CruiseProposalStatus::Dismissed
+            };
+            seeded.proposals.push(CruiseProposal {
+                id: format!("crp_decided_{idx:02}"),
+                capsule_id: "loop-dev".into(),
+                capsule_name: "Loop 开发".into(),
+                title: format!("已处理议题 {idx:02}"),
+                proposal_type: None,
+                impact: None,
+                why_now: "历史决策".into(),
+                action_prompt: "只读".into(),
+                demo_hint: None,
+                source_url: None,
+                source_label: None,
+                status,
+                created_at: format!("2026-12-10T01:{idx:02}:00Z"),
+                decided_at: Some(format!("2026-12-11T02:{idx:02}:00Z")),
+                dismiss_reason: None,
+            });
+        }
+        // Duplicate older entry with same normalized title as item 12 should be deduplicated.
+        seeded.proposals.push(CruiseProposal {
+            id: "crp_decided_dup_old".into(),
+            capsule_id: "loop-dev".into(),
+            capsule_name: "Loop 开发".into(),
+            title: "  已处理议题 12  ".into(),
+            proposal_type: None,
+            impact: None,
+            why_now: "重复旧决策".into(),
+            action_prompt: "只读".into(),
+            demo_hint: None,
+            source_url: None,
+            source_label: None,
+            status: CruiseProposalStatus::Dismissed,
+            created_at: "2026-12-09T01:00:00Z".into(),
+            decided_at: Some("2026-12-09T02:00:00Z".into()),
+            dismiss_reason: None,
+        });
+        // Active Pending proposal belongs in pending section, not decided section.
+        seeded.proposals.push(CruiseProposal {
+            id: "crp_pending_active".into(),
+            capsule_id: "loop-dev".into(),
+            capsule_name: "Loop 开发".into(),
+            title: "当前活跃待决提案".into(),
+            proposal_type: None,
+            impact: None,
+            why_now: "待决".into(),
+            action_prompt: "只读".into(),
+            demo_hint: None,
+            source_url: None,
+            source_label: None,
+            status: CruiseProposalStatus::Pending,
+            created_at: "2026-12-11T05:00:00Z".into(),
+            decided_at: None,
+            dismiss_reason: None,
+        });
+        // Decided proposal from another capsule must not bleed into loop-dev.
+        seeded.proposals.push(CruiseProposal {
+            id: "crp_other_capsule_decided".into(),
+            capsule_id: "strategy-dev".into(),
+            capsule_name: "策略研发".into(),
+            title: "策略研发已采纳议题".into(),
+            proposal_type: None,
+            impact: None,
+            why_now: "跨胶囊".into(),
+            action_prompt: "只读".into(),
+            demo_hint: None,
+            source_url: None,
+            source_label: None,
+            status: CruiseProposalStatus::Adopted,
+            created_at: "2026-12-11T04:00:00Z".into(),
+            decided_at: Some("2026-12-11T06:00:00Z".into()),
+            dismiss_reason: None,
+        });
+
+        // Direct helper verification.
+        let decided_list = recent_decided_titles_for_prompt(&seeded.proposals, "loop-dev");
+        assert_eq!(decided_list.len(), MAX_DECIDED_TITLES_IN_PROMPT);
+        assert_eq!(decided_list[0], "[Adopted] 已处理议题 12");
+        assert_eq!(decided_list[1], "[Dismissed] 已处理议题 11");
+        assert_eq!(decided_list[9], "[Dismissed] 已处理议题 03");
+        assert!(!decided_list.iter().any(|t| t.contains("已处理议题 02")));
+        assert!(!decided_list.iter().any(|t| t.contains("已处理议题 01")));
+        assert!(!decided_list.iter().any(|t| t.contains("当前活跃待决提案")));
+        assert!(!decided_list.iter().any(|t| t.contains("策略研发已采纳议题")));
+
+        save_proposals_file(cruise_root, &seeded).unwrap();
+        let llm = CapturingLlm {
+            captured: Mutex::new(Vec::new()),
+            response: r#"{"summary":"无新提案","proposals":[]}"#.into(),
+        };
+        let _out = run_cruise_for_capsule_with_llm(
+            cruise_root,
+            &capsules_root,
+            &memory_root,
+            "loop-dev",
+            &[],
+            Some(&llm),
+        )
+        .unwrap();
+
+        let captured = llm.captured.lock().unwrap();
+        let user_prompt = &captured[0].1;
+        let decided_section = user_prompt
+            .split("[近期已决策提案（Adopted/Dismissed，严禁换皮重提）]\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap();
+        let decided_lines: Vec<&str> = decided_section.lines().collect();
+        assert_eq!(decided_lines.len(), MAX_DECIDED_TITLES_IN_PROMPT);
+        assert_eq!(decided_lines[0], "- [Adopted] 已处理议题 12");
+        assert_eq!(decided_lines[1], "- [Dismissed] 已处理议题 11");
+        assert_eq!(decided_lines[9], "- [Dismissed] 已处理议题 03");
+        assert!(!decided_section.contains("已处理议题 02"));
+        assert!(!decided_section.contains("策略研发已采纳议题"));
+        assert!(user_prompt.contains("[已存在的 pending 提案标题（避免重复）]\n- 当前活跃待决提案"));
     }
 }
