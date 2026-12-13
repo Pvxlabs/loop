@@ -18,7 +18,8 @@ private struct NavigatedRemoteTask: Identifiable, Hashable {
 }
 
 /// Pure native iOS 26 / 27 root shell for `LoopRemote` preserving Loop's signature Linear layout:
-/// - Compact `50pt` **3 + 1** Liquid Glass floating bottom dock (`Inbox` / `Tasks` / `Nodes` in a single capsule + standalone `Loop` circle button with `LoopRingGlyph`) via `.safeAreaBar(edge: .bottom)`
+/// - Compact `52pt` **3 + 1** Liquid Glass floating bottom dock (`Inbox` / `Tasks` / `Nodes` in a single capsule + standalone `Loop` circle button with `LoopRingGlyph`) via `.safeAreaBar(edge: .bottom)`
+/// - Genuine iOS 27 Liquid Glass lens physics: 120Hz thumb-scrubbing horizontal drag with elastic lens magnification + selection haptics, and scroll-down auto-minimize morphing (`GlassEffectContainer` + `glassEffectID`)
 /// - Persistent 3-tab `NavigationStack` shell preserving scroll position and navigation paths across tab switches
 /// - `Inbox`: native UIKit `List` (`.plain`) with native `.swipeActions` + `.contextMenu`
 /// - `Tasks`: original pure-canvas Linear layout (`All | p620 | imac | air` Liquid Glass filter strip, flat section headers with `+`, 1-line clean rows) backed by native 120Hz `List` with long-press `.contextMenu` and zero horizontal swipe conflict.
@@ -50,6 +51,15 @@ public struct LoopRemoteRootView: View {
     @State private var activeTab: RemoteTab = .tasks
     @State private var inboxPath: [NavigatedRemoteTask] = []
     @State private var tasksPath: [NavigatedRemoteTask] = []
+
+    // Bottom Liquid Glass dock interaction state (thumb scrubbing + scroll-down minimize)
+    @State private var tabTrackWidth: CGFloat = 0
+    @State private var isScrubbingTabs = false
+    @State private var scrubFingerX: CGFloat? = nil
+    @State private var dragStartTab: RemoteTab? = nil
+    @State private var isDockMinimized = false
+    @State private var scrollAnchorY: [RemoteTab: CGFloat] = [:]
+    @State private var lastScrollDirectionDown: [RemoteTab: Bool] = [:]
 
     @State private var quickPaneTask: NavigatedRemoteTask?
     @State private var quickPaneSnapshot: RemotePaneSnapshot?
@@ -186,22 +196,45 @@ public struct LoopRemoteRootView: View {
             }
         }
         .animation(.spring(duration: 0.28, bounce: 0.1), value: isShowingTaskDetail)
+        .onChange(of: isShowingTaskDetail) { _, showingDetail in
+            if !showingDetail && isDockMinimized {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    isDockMinimized = false
+                }
+            }
+        }
     }
 
-    // MARK: - Compact 3 + 1 Liquid Glass Bottom Dock (Inbox / Tasks / Nodes + Loop)
+    // MARK: - Compact 52pt 3 + 1 Liquid Glass Lens Dock (Thumb Scrubbing + Scroll Minimize)
 
     private var compactThreePlusOneDock: some View {
-        GlassEffectContainer(spacing: 12) {
+        let dockHeight: CGFloat = isDockMinimized ? 44 : 52
+
+        return GlassEffectContainer(spacing: 12) {
             HStack(spacing: 12) {
-                // Left capsule: 3 icon-only tabs (Inbox, Tasks, Nodes)
-                HStack(spacing: 0) {
-                    ForEach(RemoteTab.allCases, id: \.self) { tab in
-                        bottomDockTabButton(tab)
+                if isDockMinimized {
+                    // Minimized scroll-down state: active tab morphs into a compact Liquid Glass circle
+                    Button {
+                        RemoteHaptics.lightImpact()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                            isDockMinimized = false
+                        }
+                    } label: {
+                        tabGlyph(for: activeTab, isSelected: true)
+                            .frame(width: dockHeight, height: dockHeight)
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .glassEffectID("tabDockBar", in: tabNamespace)
+                    .accessibilityLabel("Expand navigation bar")
+
+                    Spacer(minLength: 0)
+                } else {
+                    // Expanded 3-tab Liquid Glass capsule with 120Hz thumb scrubbing lens
+                    liquidLensTabCapsule(height: dockHeight)
+                        .glassEffectID("tabDockBar", in: tabNamespace)
                 }
-                .padding(4)
-                .frame(height: 50)
-                .glassEffect(.regular.interactive(), in: .capsule)
 
                 // Right standalone circle: Loop composer trigger
                 Button {
@@ -209,62 +242,255 @@ public struct LoopRemoteRootView: View {
                     composerDefaultNode = activeDefaultNode
                     showComposer = true
                 } label: {
-                    LoopRingGlyph(size: 19, color: .primary)
-                        .frame(width: 50, height: 50)
+                    LoopRingGlyph(size: isDockMinimized ? 17 : 19.5, color: .primary)
+                        .frame(width: dockHeight, height: dockHeight)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .circle)
+                .glassEffectID("loopComposeButton", in: tabNamespace)
                 .accessibilityLabel("New Loop")
             }
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 2)
+        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: isDockMinimized)
     }
 
-    private func bottomDockTabButton(_ tab: RemoteTab) -> some View {
-        let isSelected = activeTab == tab
-        let hasUnreadDot = tab == .inbox && store.inboxUnreadCount > 0
+    private func liquidLensTabCapsule(height: CGFloat) -> some View {
+        let tabs = RemoteTab.allCases
+        let tabCount = CGFloat(tabs.count)
+        let activeIndex = tabs.firstIndex(of: activeTab) ?? 0
+        let slotWidth = tabTrackWidth > 0 ? tabTrackWidth / tabCount : 0
+        let lensOffsetX = computedLensOffsetX(activeIndex: activeIndex, slotWidth: slotWidth, trackWidth: tabTrackWidth)
 
-        return Button {
-            RemoteHaptics.lightImpact()
-            if activeTab == tab {
-                switch tab {
-                case .inbox: inboxPath.removeAll()
-                case .tasks: tasksPath.removeAll()
-                case .nodes: break
-                }
-            } else {
-                withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
-                    activeTab = tab
+        return ZStack(alignment: .leading) {
+            // Sliding Liquid Glass lens pill — inflates & tracks thumb at 120Hz while scrubbing
+            if slotWidth > 0 {
+                liquidLensPill(width: slotWidth, trackHeight: height - 8)
+                    .offset(x: lensOffsetX)
+                    .animation(
+                        isScrubbingTabs
+                            ? .interactiveSpring(response: 0.16, dampingFraction: 0.84)
+                            : .spring(response: 0.34, dampingFraction: 0.68),
+                        value: lensOffsetX
+                    )
+                    .animation(.spring(response: 0.28, dampingFraction: 0.66), value: isScrubbingTabs)
+            }
+
+            // 3 icon-only tab slots
+            HStack(spacing: 0) {
+                ForEach(tabs, id: \.self) { tab in
+                    let isSelected = activeTab == tab
+                    tabGlyph(for: tab, isSelected: isSelected)
+                        .scaleEffect(isScrubbingTabs && isSelected ? 1.16 : 1.0)
+                        .animation(.spring(response: 0.24, dampingFraction: 0.65), value: isScrubbingTabs && isSelected)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Capsule())
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(
+                            tab == .inbox && store.inboxUnreadCount > 0
+                                ? "\(tab.label), \(store.inboxUnreadCount) unread"
+                                : tab.label
+                        )
+                        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
                 }
             }
-        } label: {
-            ZStack {
-                if isSelected {
-                    Capsule()
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.15 : 0.065))
-                        .matchedGeometryEffect(id: "activeBottomTabPill", in: tabNamespace)
-                }
-
-                Image(systemName: tab.systemImage)
-                    .font(.system(size: tab == .nodes ? 17.5 : 18.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.68))
-                    .overlay(alignment: .topTrailing) {
-                        if hasUnreadDot {
-                            Circle()
-                                .fill(Color(red: 0.30, green: 0.40, blue: 0.92))
-                                .frame(width: 6.5, height: 6.5)
-                                .offset(x: 4, y: -3)
-                        }
-                    }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(hasUnreadDot ? "\(tab.label), \(store.inboxUnreadCount) unread" : tab.label)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            tabTrackWidth = newWidth
+        }
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    handleTabScrubChanged(value, tabs: tabs, slotWidth: slotWidth)
+                }
+                .onEnded { value in
+                    handleTabScrubEnded(value, tabs: tabs, slotWidth: slotWidth)
+                }
+        )
+        .padding(4)
+        .frame(height: height)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .scaleEffect(isScrubbingTabs ? 1.02 : 1.0)
+        .animation(.spring(response: 0.28, dampingFraction: 0.68), value: isScrubbingTabs)
+    }
+
+    private func liquidLensPill(width: CGFloat, trackHeight: CGFloat) -> some View {
+        ZStack {
+            if isScrubbingTabs {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(colorScheme == .dark ? 0.24 : 0.72),
+                                        Color.white.opacity(colorScheme == .dark ? 0.05 : 0.16)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(colorScheme == .dark ? 0.45 : 0.92),
+                                        Color.white.opacity(colorScheme == .dark ? 0.10 : 0.28)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1.0
+                            )
+                    )
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 10, x: 0, y: 4)
+            } else {
+                Capsule()
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.07))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                Color.white.opacity(colorScheme == .dark ? 0.14 : 0.55),
+                                lineWidth: 0.6
+                            )
+                    )
+            }
+        }
+        .frame(width: width, height: trackHeight)
+        .scaleEffect(x: isScrubbingTabs ? 1.12 : 1.0, y: isScrubbingTabs ? 1.24 : 1.0)
+    }
+
+    private func tabGlyph(for tab: RemoteTab, isSelected: Bool) -> some View {
+        let hasUnreadDot = tab == .inbox && store.inboxUnreadCount > 0
+        return Image(systemName: tab.systemImage)
+            .font(.system(size: tab == .nodes ? 18 : 19, weight: isSelected ? .semibold : .medium))
+            .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.68))
+            .overlay(alignment: .topTrailing) {
+                if hasUnreadDot {
+                    Circle()
+                        .fill(Color(red: 0.30, green: 0.40, blue: 0.92))
+                        .frame(width: 6.5, height: 6.5)
+                        .offset(x: 4, y: -3)
+                }
+            }
+    }
+
+    private func computedLensOffsetX(activeIndex: Int, slotWidth: CGFloat, trackWidth: CGFloat) -> CGFloat {
+        guard slotWidth > 0 else { return 0 }
+        if isScrubbingTabs, let fingerX = scrubFingerX {
+            let maxOffset = max(0, trackWidth - slotWidth)
+            let rawOffset = fingerX - slotWidth / 2
+            if rawOffset < 0 {
+                return rawOffset * 0.22
+            } else if rawOffset > maxOffset {
+                return maxOffset + (rawOffset - maxOffset) * 0.22
+            }
+            return rawOffset
+        }
+        return CGFloat(activeIndex) * slotWidth
+    }
+
+    private func handleTabScrubChanged(_ value: DragGesture.Value, tabs: [RemoteTab], slotWidth: CGFloat) {
+        guard slotWidth > 0 else { return }
+        if dragStartTab == nil {
+            dragStartTab = activeTab
+        }
+        let dragDistance = abs(value.translation.width)
+        if !isScrubbingTabs && dragDistance >= 4 {
+            isScrubbingTabs = true
+            triggerSelectionHaptic()
+        }
+        scrubFingerX = value.location.x
+
+        let index = min(max(Int(value.location.x / slotWidth), 0), tabs.count - 1)
+        let targetTab = tabs[index]
+        if targetTab != activeTab {
+            triggerSelectionHaptic()
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                activeTab = targetTab
+            }
+        }
+    }
+
+    private func handleTabScrubEnded(_ value: DragGesture.Value, tabs: [RemoteTab], slotWidth: CGFloat) {
+        defer {
+            isScrubbingTabs = false
+            scrubFingerX = nil
+            dragStartTab = nil
+        }
+        guard slotWidth > 0 else { return }
+        let index = min(max(Int(value.location.x / slotWidth), 0), tabs.count - 1)
+        let targetTab = tabs[index]
+        let isTap = hypot(value.translation.width, value.translation.height) < 8
+
+        if isTap, let started = dragStartTab, started == targetTab {
+            RemoteHaptics.lightImpact()
+            switch targetTab {
+            case .inbox: inboxPath.removeAll()
+            case .tasks: tasksPath.removeAll()
+            case .nodes: break
+            }
+        } else if targetTab != activeTab {
+            RemoteHaptics.lightImpact()
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.76)) {
+                activeTab = targetTab
+            }
+        }
+    }
+
+    private func triggerSelectionHaptic() {
+        #if os(iOS)
+        UISelectionFeedbackGenerator().selectionChanged()
+        #endif
+    }
+
+    private func handleScrollOffset(tab: RemoteTab, oldY: CGFloat, newY: CGFloat) {
+        guard activeTab == tab, !isShowingTaskDetail else { return }
+        let delta = newY - oldY
+        guard abs(delta) > 0.25 else { return }
+
+        if newY <= 8 {
+            scrollAnchorY[tab] = newY
+            lastScrollDirectionDown[tab] = false
+            if isDockMinimized {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    isDockMinimized = false
+                }
+            }
+            return
+        }
+
+        let scrollingDown = delta > 0
+        if lastScrollDirectionDown[tab] != scrollingDown {
+            lastScrollDirectionDown[tab] = scrollingDown
+            scrollAnchorY[tab] = oldY
+        }
+        let anchor = scrollAnchorY[tab] ?? oldY
+
+        if scrollingDown, newY - anchor > 28, newY > 36 {
+            scrollAnchorY[tab] = newY
+            if !isDockMinimized {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+                    isDockMinimized = true
+                }
+            }
+        } else if !scrollingDown, anchor - newY > 16 {
+            scrollAnchorY[tab] = newY
+            if isDockMinimized {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    isDockMinimized = false
+                }
+            }
+        }
     }
 
     // MARK: - Inbox Tab (Pure Canvas + Native UIKit List Swipe Actions + Context Menu)
@@ -332,6 +558,11 @@ public struct LoopRemoteRootView: View {
                     description: Text(store.showReadInInbox ? "All recent task updates are archived." : "Pull down to refresh or enable Show Read in the menu.")
                 )
             }
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y + geo.contentInsets.top
+        } action: { oldY, newY in
+            handleScrollOffset(tab: .inbox, oldY: oldY, newY: newY)
         }
         .refreshable {
             await store.refreshNow()
@@ -416,6 +647,11 @@ public struct LoopRemoteRootView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(RemoteSemanticSurface.canvas.ignoresSafeArea())
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y + geo.contentInsets.top
+        } action: { oldY, newY in
+            handleScrollOffset(tab: .tasks, oldY: oldY, newY: newY)
+        }
         .refreshable {
             await store.refreshNow()
         }
@@ -602,6 +838,11 @@ public struct LoopRemoteRootView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(RemoteSemanticSurface.canvas.ignoresSafeArea())
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y + geo.contentInsets.top
+        } action: { oldY, newY in
+            handleScrollOffset(tab: .nodes, oldY: oldY, newY: newY)
+        }
         .refreshable {
             await store.refreshNow()
         }
