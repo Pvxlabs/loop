@@ -13,6 +13,28 @@ public struct ObserverHealth: Codable, Sendable {
     public let eventsTransport: String
     public var authority: String? = nil
     public var observationSource: String? = nil
+
+    public init(
+        schemaVersion: String,
+        status: String,
+        readOnly: Bool,
+        observedAt: String,
+        authorityLiveness: String,
+        authMode: String,
+        eventsTransport: String,
+        authority: String? = nil,
+        observationSource: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.status = status
+        self.readOnly = readOnly
+        self.observedAt = observedAt
+        self.authorityLiveness = authorityLiveness
+        self.authMode = authMode
+        self.eventsTransport = eventsTransport
+        self.authority = authority
+        self.observationSource = observationSource
+    }
 }
 
 public struct TaskPage: Codable, Sendable {
@@ -21,6 +43,20 @@ public struct TaskPage: Codable, Sendable {
     public let items: [ObservedTask]
     public let nextOffset: Int?
     public let hasMore: Bool
+
+    public init(
+        schemaVersion: String,
+        observedAt: String,
+        items: [ObservedTask],
+        nextOffset: Int?,
+        hasMore: Bool
+    ) {
+        self.schemaVersion = schemaVersion
+        self.observedAt = observedAt
+        self.items = items
+        self.nextOffset = nextOffset
+        self.hasMore = hasMore
+    }
 }
 
 private struct ReasoningEffortEnvelope: Decodable {
@@ -351,21 +387,46 @@ public struct NativeConversation: Codable, Sendable {
     public let nodeId: String
     public let provider: String
     public let threadId: String
+
+    public init(nodeId: String, provider: String, threadId: String) {
+        self.nodeId = nodeId
+        self.provider = provider
+        self.threadId = threadId
+    }
 }
 
 public struct ModelIdentity: Codable, Sendable {
     public let logical: String?
     public let resolved: String?
+
+    public init(logical: String?, resolved: String?) {
+        self.logical = logical
+        self.resolved = resolved
+    }
 }
+
 public struct CurrentActivity: Codable, Sendable {
     public let kind: String
     public let label: String
     public let observedAt: String?
+
+    public init(kind: String, label: String, observedAt: String?) {
+        self.kind = kind
+        self.label = label
+        self.observedAt = observedAt
+    }
 }
+
 public struct Blocker: Codable, Sendable {
     public let code: String
     public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
 }
+
 public struct TaskTimestamps: Codable, Sendable {
     public let createdAt: String?
     public let updatedAt: String?
@@ -373,24 +434,75 @@ public struct TaskTimestamps: Codable, Sendable {
     public let startedAt: String?
     public let completedAt: String?
     public let observedAt: String
+
+    public init(
+        createdAt: String?,
+        updatedAt: String?,
+        lastProgressAt: String?,
+        startedAt: String?,
+        completedAt: String?,
+        observedAt: String
+    ) {
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.lastProgressAt = lastProgressAt
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.observedAt = observedAt
+    }
 }
+
 public struct MutationBoundary: Codable, Sendable {
     public let observerReadOnly: Bool
     public let allowedActions: [String]
     public let executionOperationClasses: [String]?
     public let executionSurface: String?
     public let authorityStatus: String
+
+    public init(
+        observerReadOnly: Bool,
+        allowedActions: [String],
+        executionOperationClasses: [String]?,
+        executionSurface: String?,
+        authorityStatus: String
+    ) {
+        self.observerReadOnly = observerReadOnly
+        self.allowedActions = allowedActions
+        self.executionOperationClasses = executionOperationClasses
+        self.executionSurface = executionSurface
+        self.authorityStatus = authorityStatus
+    }
 }
+
 public struct RouteComponent: Codable, Sendable {
     public let identifier: String?
     public let status: String
+
+    public init(identifier: String?, status: String) {
+        self.identifier = identifier
+        self.status = status
+    }
 }
+
 public struct Routing: Codable, Sendable {
     public let host: RouteComponent
     public let surface: RouteComponent
     public let provider: RouteComponent
     public let transport: RouteComponent
+
+    public init(
+        host: RouteComponent,
+        surface: RouteComponent,
+        provider: RouteComponent,
+        transport: RouteComponent
+    ) {
+        self.host = host
+        self.surface = surface
+        self.provider = provider
+        self.transport = transport
+    }
 }
+
 public struct Phase: Codable, Identifiable, Sendable {
     public var id: String { phaseRef }
     public let phaseRef: String
@@ -401,7 +513,28 @@ public struct Phase: Codable, Identifiable, Sendable {
     public let unit: String?
     public let evidenceRef: String
     public let progressPercent: Double?
+
+    public init(
+        phaseRef: String,
+        title: String,
+        state: String,
+        completedUnits: Int?,
+        totalUnits: Int?,
+        unit: String?,
+        evidenceRef: String,
+        progressPercent: Double?
+    ) {
+        self.phaseRef = phaseRef
+        self.title = title
+        self.state = state
+        self.completedUnits = completedUnits
+        self.totalUnits = totalUnits
+        self.unit = unit
+        self.evidenceRef = evidenceRef
+        self.progressPercent = progressPercent
+    }
 }
+
 public struct EventPage: Codable, Sendable {
     public let schemaVersion: String? // present on endpoint, omitted on nested recent_events
     public let taskRef: String?
@@ -410,7 +543,26 @@ public struct EventPage: Codable, Sendable {
     public let nextCursor: String
     public let hasMore: Bool
     public let coverage: String
+
+    public init(
+        schemaVersion: String?,
+        taskRef: String?,
+        observedAt: String?,
+        items: [ObserverEvent],
+        nextCursor: String,
+        hasMore: Bool,
+        coverage: String
+    ) {
+        self.schemaVersion = schemaVersion
+        self.taskRef = taskRef
+        self.observedAt = observedAt
+        self.items = items
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.coverage = coverage
+    }
 }
+
 public struct ObserverEvent: Codable, Identifiable, Sendable, Equatable {
     public var id: String { eventRef }
     public let cursor: String
@@ -419,7 +571,24 @@ public struct ObserverEvent: Codable, Identifiable, Sendable, Equatable {
     public let executionRef: String?
     public let occurredAt: String?
     public let recordedAt: String?
+
+    public init(
+        cursor: String,
+        eventRef: String,
+        kind: String,
+        executionRef: String?,
+        occurredAt: String?,
+        recordedAt: String?
+    ) {
+        self.cursor = cursor
+        self.eventRef = eventRef
+        self.kind = kind
+        self.executionRef = executionRef
+        self.occurredAt = occurredAt
+        self.recordedAt = recordedAt
+    }
 }
+
 public struct HostOperation: Codable, Identifiable, Sendable, Equatable {
     public var id: String { hostExecutionRef }
     public let hostExecutionRef: String
@@ -435,6 +604,36 @@ public struct HostOperation: Codable, Identifiable, Sendable, Equatable {
     public let exitCode: Int?
     public let resultState: String
     public let timedOut: Bool
+
+    public init(
+        hostExecutionRef: String,
+        executionRef: String,
+        host: String,
+        surface: String,
+        operationClass: String,
+        capability: String,
+        operation: String,
+        startedAt: String?,
+        completedAt: String?,
+        durationMs: Int?,
+        exitCode: Int?,
+        resultState: String,
+        timedOut: Bool
+    ) {
+        self.hostExecutionRef = hostExecutionRef
+        self.executionRef = executionRef
+        self.host = host
+        self.surface = surface
+        self.operationClass = operationClass
+        self.capability = capability
+        self.operation = operation
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.durationMs = durationMs
+        self.exitCode = exitCode
+        self.resultState = resultState
+        self.timedOut = timedOut
+    }
 }
 public struct FinalResult: Codable, Sendable, Equatable {
     public let executionRef: String?
@@ -483,10 +682,36 @@ public struct ArtifactMetadata: Codable, Identifiable, Sendable {
     public let executionRef: String
     public let classification: String
     // No file path, file URL, signed download URL or arbitrary open action.
+
+    public init(
+        artifactRef: String,
+        displayName: String,
+        mediaType: String,
+        byteSize: Int,
+        sha256: String,
+        createdAt: String,
+        executionRef: String,
+        classification: String
+    ) {
+        self.artifactRef = artifactRef
+        self.displayName = displayName
+        self.mediaType = mediaType
+        self.byteSize = byteSize
+        self.sha256 = sha256
+        self.createdAt = createdAt
+        self.executionRef = executionRef
+        self.classification = classification
+    }
 }
+
 public struct ObserverError: Codable, Sendable {
     public let schemaVersion: String
     public let error: String
+
+    public init(schemaVersion: String, error: String) {
+        self.schemaVersion = schemaVersion
+        self.error = error
+    }
 }
 
 /// Server-side archive entry. The archive is a presentation preference owned by
@@ -518,8 +743,11 @@ public struct ArchiveListPage: Codable, Sendable {
 }
 
 /// `POST /v1/archives` request body.
-struct ArchiveWriteRequest: Encodable, Sendable {
-    let items: [RemoteArchiveEntry]
+public struct ArchiveWriteRequest: Encodable, Sendable {
+    public let items: [RemoteArchiveEntry]
+    public init(items: [RemoteArchiveEntry]) {
+        self.items = items
+    }
 }
 
 // MARK: - Memory Capsules (`GET /v1/capsules`)
@@ -1059,13 +1287,20 @@ public struct CruiseStateSnapshot: Codable, Sendable, Equatable {
     }
 }
 
-struct CruiseRunRequest: Encodable, Sendable {
-    let capsuleId: String
+public struct CruiseRunRequest: Encodable, Sendable {
+    public let capsuleId: String
+    public init(capsuleId: String) {
+        self.capsuleId = capsuleId
+    }
 }
 
-struct CruiseDecideRequest: Encodable, Sendable {
-    let decision: String
-    let reason: String?
+public struct CruiseDecideRequest: Encodable, Sendable {
+    public let decision: String
+    public let reason: String?
+    public init(decision: String, reason: String?) {
+        self.decision = decision
+        self.reason = reason
+    }
 }
 
 /// `GET /v1/app/latest` — the server-published app release manifest.

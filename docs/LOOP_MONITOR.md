@@ -73,7 +73,7 @@ export/snapshot guarantee across multiple requests.
 
 Machine contract: [observer-v1.schema.json](monitor/observer-v1.schema.json).
 Wire examples: [api-examples.json](monitor/api-examples.json), explicitly synthetic.
-Swift: [ObserverModels.swift](../MonitorApp/Sources/Loop/ObserverModels.swift) and
+Swift: [ObserverModels.swift](../MonitorApp/Sources/LoopCore/ObserverModels.swift) and
 [ObserverClient.swift](../MonitorApp/Sources/Loop/ObserverClient.swift).
 
 | Field | Source / interpretation |
