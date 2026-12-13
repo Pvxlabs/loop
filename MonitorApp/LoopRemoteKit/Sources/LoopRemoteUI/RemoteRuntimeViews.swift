@@ -27,11 +27,11 @@ enum RemoteRuntimeTitleHelper {
     }
 }
 
-// MARK: - Inline RUNTIME Summary Strip (Quiet Semantic Content Surface)
+// MARK: - Floating macOS-Style RUNTIME Master Bar (Native iOS 27 Liquid Glass)
 
-/// Compact inline RUNTIME summary card modeled on Loop macOS `ManagedJobsPanelView`,
-/// expanding smoothly inline into the 3-card CPU / 内存 / 磁盘 IO telemetry strip without
-/// stacking Liquid Glass onto content cards.
+/// Floating `36pt` native Liquid Glass RUNTIME bar modeled on Loop macOS `ManagedJobsPanelView`,
+/// hosted inside the detail top `GlassEffectContainer` and expanding into the 3-card
+/// CPU / 内存 / 磁盘 IO telemetry drawer.
 struct RemoteRuntimeBarView: View {
     let task: ObservedTask
     @Binding var isExpanded: Bool
@@ -57,9 +57,9 @@ struct RemoteRuntimeBarView: View {
 
     private var shortTitle: String {
         if let job = primaryJob {
-            return RemoteRuntimeTitleHelper.compactTitle(from: job.name, limit: 24)
+            return RemoteRuntimeTitleHelper.compactTitle(from: job.name, limit: 20)
         }
-        return RemoteRuntimeTitleHelper.compactTitle(from: task.remoteDisplayTitle, limit: 24)
+        return RemoteRuntimeTitleHelper.compactTitle(from: task.remoteDisplayTitle, limit: 20)
     }
 
     private var elapsedLabel: String {
@@ -75,12 +75,12 @@ struct RemoteRuntimeBarView: View {
     var body: some View {
         Button {
             RemoteHaptics.lightImpact()
-            withAnimation(RemoteMotion.snappy) {
+            withAnimation(RemoteMotion.smooth) {
                 isExpanded.toggle()
             }
         } label: {
-            HStack(spacing: 8) {
-                LinearStatusGlyph(status: task.remoteStatus, size: 14)
+            HStack(spacing: 7) {
+                LinearStatusGlyph(status: task.remoteStatus, size: 13)
 
                 if !experimentJobs.isEmpty {
                     Text("EXP")
@@ -88,70 +88,36 @@ struct RemoteRuntimeBarView: View {
                         .foregroundStyle(LoopPalette.accent)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(LoopPalette.accent.opacity(0.12)))
+                        .background(Capsule().fill(LoopPalette.accent.opacity(0.14)))
                 }
 
                 Text(shortTitle)
-                    .font(.footnote.weight(.semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 Text(elapsedLabel)
-                    .font(.caption.weight(.medium).monospaced().monospacedDigit())
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
                     .foregroundStyle(.secondary)
 
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(isExpanded ? 180 : 0))
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(RemoteSemanticSurface.elevatedCard)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
-            )
+            .frame(height: 36)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .capsule)
     }
 }
 
-// MARK: - Expanded RUNTIME Telemetry Card & Native Sheet
-
-struct RemoteRuntimeTelemetrySheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let task: ObservedTask
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    RemoteRuntimeDrawerView(task: task, alwaysShowOps: true)
-                }
-                .padding(18)
-            }
-            .background(RemoteSemanticSurface.groupedCanvas.ignoresSafeArea())
-            .navigationTitle("Runtime Telemetry")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(role: .close) {
-                        dismiss()
-                    }
-                }
-            }
-        }
-    }
-}
+// MARK: - Expanded RUNTIME Telemetry Drawer (Native Liquid Glass Floating Card)
 
 struct RemoteRuntimeDrawerView: View {
     let task: ObservedTask
@@ -174,7 +140,7 @@ struct RemoteRuntimeDrawerView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Text("RUNTIME")
-                    .font(.caption2.weight(.bold).monospaced())
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .tracking(0.6)
 
@@ -182,14 +148,14 @@ struct RemoteRuntimeDrawerView: View {
                     .foregroundStyle(.tertiary)
 
                 Text(task.normalizedNodeID)
-                    .font(.caption.weight(.medium).monospaced())
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.primary)
 
                 Text("·")
                     .foregroundStyle(.tertiary)
 
                 Text(ProviderDisplay.name(for: task.routing.provider.identifier ?? task.routing.surface.identifier))
-                    .font(.caption.weight(.medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
 
                 Spacer()
@@ -202,14 +168,14 @@ struct RemoteRuntimeDrawerView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Text("Ops · \(opsJobs.count)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
                             Image(systemName: showOps ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
                         }
                         .foregroundStyle(showOps ? LoopPalette.accent : Color.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
                     }
                     .buttonStyle(.plain)
                 }
@@ -247,14 +213,7 @@ struct RemoteRuntimeDrawerView: View {
             }
         }
         .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(RemoteSemanticSurface.elevatedCard)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
-        )
+        .glassEffect(.regular, in: .rect(cornerRadius: 22, style: .continuous))
     }
 
     private func telemetryCard(title: String, value: String, detail: String, accent: Color) -> some View {
@@ -264,11 +223,11 @@ struct RemoteRuntimeDrawerView: View {
                     .fill(accent.opacity(0.8))
                     .frame(width: 5, height: 5)
                 Text(title)
-                    .font(.caption2.weight(.semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
             Text(value)
-                .font(.subheadline.weight(.bold).monospaced().monospacedDigit())
+                .font(.system(size: 14.5, weight: .bold, design: .monospaced).monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -282,7 +241,11 @@ struct RemoteRuntimeDrawerView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(RemoteSemanticSurface.subtleFill)
+                .fill(Color.primary.opacity(0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
         )
     }
 }

@@ -4,12 +4,11 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Pure native iOS 26 / 27 live task detail screen:
-/// - Standard `NavigationStack` push bar (restores 120Hz interactive left-edge swipe-back gesture + Liquid Glass back chevron)
-/// - Native `.toolbar` + `ToolbarSpacer(.fixed)` + morphing Liquid Glass `Menu`
-/// - Zero scroll-offset `PreferenceKey` or `DragGesture` hooks — pure 120Hz ProMotion scrolling
-/// - Native `.safeAreaBar(edge: .bottom)` Liquid Glass input bar (`GlassEffectContainer` + `.glassEffect(.regular.interactive())`)
-/// - Real-time SSE (`/v1/tasks/{ref}/activity/stream`) + 2s detail/job telemetry sync + `RemoteTranscriptBuilder`.
+/// Restored Loop macOS-inspired task detail layout powered by native iOS 26 / 27 Liquid Glass:
+/// - Floating top bar (`<` + `RUNTIME` master capsule + `terminal` + native morphing `...` `Menu`) inside `.safeAreaBar(edge: .top)` + `GlassEffectContainer`
+/// - Full 120Hz native iOS interactive left-edge swipe-back gesture preserved via `InteractivePopGestureEnabler`
+/// - Pure `systemBackground` Linear content canvas & subtle semantic content cards (`PROMPT`, `LOOP-EXP`, `PLAN`, `EXECUTION`, `OUTPUT`)
+/// - Unified single-capsule Gemini-style bottom Liquid Glass input bar inside `.safeAreaBar(edge: .bottom)` with zero scroll-offset `PreferenceKey` jank.
 public struct RemoteTaskDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: RemoteHubStore
@@ -22,12 +21,11 @@ public struct RemoteTaskDetailView: View {
     @State private var liveInlinePane: String? = nil
     @State private var expandPrompt = false
     @State private var expandAllSteps = false
-    @State private var expandRuntimeInline = false
 
     @State private var customReply: String = ""
     @State private var isSubmittingAction = false
     @State private var actionFeedback: String?
-    @State private var showRuntimeSheet = false
+    @State private var showRuntimeDrawer = false
     @State private var showPaneSheet = false
     @State private var showCancelConfirm = false
     @State private var paneSnapshot: RemotePaneSnapshot?
@@ -67,127 +65,135 @@ public struct RemoteTaskDetailView: View {
     public var body: some View {
         let snap = transcript
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                headerSection
+        ZStack(alignment: .top) {
+            RemoteSemanticSurface.canvas.ignoresSafeArea()
 
-                // Compact inline Runtime Summary Strip (quiet semantic surface, expands smoothly inline)
-                RemoteRuntimeBarView(task: task, isExpanded: $expandRuntimeInline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerSection
 
-                if expandRuntimeInline {
-                    RemoteRuntimeDrawerView(task: task)
+                    if let feedback = actionFeedback {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                            Text(feedback)
+                                .font(.footnote.weight(.medium))
+                        }
+                        .foregroundStyle(LoopPalette.accent)
                         .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                if let feedback = actionFeedback {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption)
-                        Text(feedback)
-                            .font(.footnote.weight(.medium))
                     }
-                    .foregroundStyle(LoopPalette.accent)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
 
-                // 1. User Prompt (cleanly unwrapped, collapsible when long)
-                if let firstPrompt = snap.userPrompts.last {
-                    promptCard(firstPrompt)
-                }
+                    // 1. User Prompt (cleanly unwrapped, collapsible when long)
+                    if let firstPrompt = snap.userPrompts.last {
+                        promptCard(firstPrompt)
+                    }
 
-                // 2. Inline Loop macOS `loop-exp` Experiment Board / `loop-job` Cards
-                if !experimentJobs.isEmpty {
-                    RemoteExperimentCardView(experiments: experimentJobs)
-                } else if !opsJobs.isEmpty {
-                    VStack(spacing: 10) {
-                        ForEach(opsJobs) { job in
-                            RemoteManagedJobCardView(job: job)
+                    // 2. Inline Loop macOS `loop-exp` Experiment Board / `loop-job` Cards
+                    if !experimentJobs.isEmpty {
+                        RemoteExperimentCardView(experiments: experimentJobs)
+                    } else if !opsJobs.isEmpty {
+                        VStack(spacing: 10) {
+                            ForEach(opsJobs) { job in
+                                RemoteManagedJobCardView(job: job)
+                            }
+                        }
+                    }
+
+                    // 3. Blocker alert banner (if present)
+                    if let blocker = task.blocker {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(blocker.code.replacingOccurrences(of: "_", with: " "))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(LoopPalette.warning)
+                            RemoteMarkdownView(markdown: blocker.message)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(LoopPalette.warning.opacity(0.08))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(LoopPalette.warning.opacity(0.24), lineWidth: 0.75)
+                        )
+                    }
+
+                    // 4. Structured WAITING_INPUT decision options
+                    if let pending = task.effectivePendingQuestion {
+                        decisionSection(pending)
+                    }
+
+                    // 5. Live Step Plan Checklist (`Plan · X/Y`)
+                    if !snap.planSteps.isEmpty {
+                        planSection(snap.planSteps)
+                    }
+
+                    // 6. Coalesced Live Execution Feed (`Explored 3 files`, `Ran 2 commands`, zero raw `Tool result`)
+                    if !snap.executionFeed.isEmpty {
+                        executionFeedSection(snap.executionFeed)
+                    }
+
+                    // 7. Live pulse status bar while running
+                    if task.remoteStatus.isLive,
+                       let liveStatus = snap.liveHeadline ?? task.cleanLiveActivityLabel {
+                        liveActivityPill(liveStatus)
+                    }
+
+                    // 8. Federated remote terminal stream fallback when native activity lives on a peer node
+                    if activityUnavailableOnHub,
+                       let paneText = liveInlinePane?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !paneText.isEmpty {
+                        inlineTerminalCard(paneText)
+                    }
+
+                    // 9. Streaming / Final Assistant Output (Markdown + Tables)
+                    let outputMarkdown: String? = {
+                        if !snap.assistantEntries.isEmpty {
+                            return snap.assistantEntries.map(\.markdown).joined(separator: "\n\n")
+                        }
+                        if let summary = task.finalResult?.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !summary.isEmpty {
+                            return summary
+                        }
+                        return nil
+                    }()
+
+                    if let outputMarkdown {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("OUTPUT")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .tracking(0.4)
+                            RemoteMarkdownView(markdown: outputMarkdown)
                         }
                     }
                 }
-
-                // 3. Blocker alert banner (if present)
-                if let blocker = task.blocker {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(blocker.code.replacingOccurrences(of: "_", with: " "))
-                            .font(.caption.weight(.bold).monospaced())
-                            .foregroundStyle(LoopPalette.warning)
-                        RemoteMarkdownView(markdown: blocker.message)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(LoopPalette.warning.opacity(0.08))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(LoopPalette.warning.opacity(0.24), lineWidth: 0.75)
-                    )
-                }
-
-                // 4. Structured WAITING_INPUT decision options
-                if let pending = task.effectivePendingQuestion {
-                    decisionSection(pending)
-                }
-
-                // 5. Live Step Plan Checklist (`Plan · X/Y`)
-                if !snap.planSteps.isEmpty {
-                    planSection(snap.planSteps)
-                }
-
-                // 6. Coalesced Live Execution Feed (`Explored 3 files`, `Ran 2 commands`, zero raw `Tool result`)
-                if !snap.executionFeed.isEmpty {
-                    executionFeedSection(snap.executionFeed)
-                }
-
-                // 7. Live pulse status bar while running
-                if task.remoteStatus.isLive,
-                   let liveStatus = snap.liveHeadline ?? task.cleanLiveActivityLabel {
-                    liveActivityPill(liveStatus)
-                }
-
-                // 8. Federated remote terminal stream fallback when native activity lives on a peer node
-                if activityUnavailableOnHub,
-                   let paneText = liveInlinePane?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !paneText.isEmpty {
-                    inlineTerminalCard(paneText)
-                }
-
-                // 9. Streaming / Final Assistant Output (Markdown + Tables)
-                let outputMarkdown: String? = {
-                    if !snap.assistantEntries.isEmpty {
-                        return snap.assistantEntries.map(\.markdown).joined(separator: "\n\n")
-                    }
-                    if let summary = task.finalResult?.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !summary.isEmpty {
-                        return summary
-                    }
-                    return nil
-                }()
-
-                if let outputMarkdown {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("OUTPUT")
-                            .font(.caption2.weight(.bold).monospaced())
-                            .foregroundStyle(.secondary)
-                            .tracking(0.4)
-                        RemoteMarkdownView(markdown: outputMarkdown)
-                    }
-                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 8)
-            .padding(.bottom, 24)
+            .scrollDismissesKeyboard(.interactively)
+
+            // Tap-outside dismiss layer when floating RUNTIME telemetry drawer is expanded
+            if showRuntimeDrawer {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(RemoteMotion.smooth) {
+                            showRuntimeDrawer = false
+                        }
+                    }
+            }
         }
-        .background(RemoteSemanticSurface.canvas.ignoresSafeArea())
-        .scrollDismissesKeyboard(.interactively)
-        .navigationTitle(task.normalizedNodeID)
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        .background(InteractivePopGestureEnabler())
         #endif
-        .toolbar { detailToolbar }
+        .safeAreaBar(edge: .top) {
+            floatingTopMasterBar
+        }
         .safeAreaBar(edge: .bottom) {
             if canSendReply {
                 RemoteNativeGlassInputBar(
@@ -195,6 +201,10 @@ public struct RemoteTaskDetailView: View {
                     text: $customReply,
                     isFocused: $replyFocused,
                     isSubmitting: isSubmittingAction,
+                    leadingIcon: "plus",
+                    leadingMenu: {
+                        detailMenuItems
+                    },
                     onSend: {
                         let trimmed = customReply.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
@@ -205,11 +215,6 @@ public struct RemoteTaskDetailView: View {
                     }
                 )
             }
-        }
-        .sheet(isPresented: $showRuntimeSheet) {
-            RemoteRuntimeTelemetrySheet(task: task)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showPaneSheet) {
             paneSheet
@@ -232,121 +237,153 @@ public struct RemoteTaskDetailView: View {
         }
     }
 
-    // MARK: - Native iOS 27 Liquid Glass Detail Toolbar
+    // MARK: - Restored Loop macOS-Style Floating Top Bar (Genuine iOS 27 Liquid Glass)
 
-    @ToolbarContentBuilder
-    private var detailToolbar: some ToolbarContent {
-        #if os(iOS)
-        ToolbarItemGroup(placement: .topBarTrailing) {
+    private var floatingTopMasterBar: some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        RemoteHaptics.lightImpact()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .accessibilityLabel("Back")
+
+                    RemoteRuntimeBarView(task: task, isExpanded: $showRuntimeDrawer)
+
+                    Button {
+                        RemoteHaptics.lightImpact()
+                        showRuntimeDrawer = false
+                        showPaneSheet = true
+                        Task { await loadPane() }
+                    } label: {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .accessibilityLabel("Terminal Pane")
+
+                    Menu {
+                        detailMenuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
+                    }
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .accessibilityLabel("Actions")
+                }
+
+                if showRuntimeDrawer {
+                    RemoteRuntimeDrawerView(task: task)
+                        .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)).combined(with: .move(edge: .top)))
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private var detailMenuItems: some View {
+        Section("\(task.taskRef) · \(task.normalizedNodeID)") {
             Button {
-                showRuntimeSheet = true
+                withAnimation(RemoteMotion.smooth) {
+                    showRuntimeDrawer.toggle()
+                }
             } label: {
-                Label("Runtime Telemetry", systemImage: "gauge.with.dots.needle.67percent")
+                Label(
+                    showRuntimeDrawer ? "Hide Runtime Telemetry" : "Runtime Telemetry",
+                    systemImage: "gauge.with.dots.needle.67percent"
+                )
             }
 
             Button {
                 showPaneSheet = true
                 Task { await loadPane() }
             } label: {
-                Label("Terminal Pane", systemImage: "terminal")
+                Label("Peek Terminal Pane", systemImage: "terminal")
             }
-        }
 
-        ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-        ToolbarItem(placement: .topBarTrailing) {
-            detailOverflowMenu
-        }
-        #else
-        ToolbarItem(placement: .primaryAction) {
-            detailOverflowMenu
-        }
-        #endif
-    }
-
-    private var detailOverflowMenu: some View {
-        Menu {
-            Section("\(task.taskRef) · \(task.normalizedNodeID)") {
-                Button {
-                    showRuntimeSheet = true
-                } label: {
-                    Label("Runtime Telemetry", systemImage: "gauge.with.dots.needle.67percent")
-                }
-
-                Button {
-                    showPaneSheet = true
-                    Task { await loadPane() }
-                } label: {
-                    Label("Peek Terminal Pane", systemImage: "terminal")
-                }
-
-                Button {
-                    Task {
-                        if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-                            withAnimation(RemoteMotion.rowAction) { task = fresh }
-                        }
-                        if let execRef = task.executionRef, !execRef.isEmpty,
-                           let page = try? await store.fetchActivity(taskRef: task.taskRef, executionRef: execRef, after: activityCursor) {
-                            acceptActivityPage(page)
-                        }
+            Button {
+                Task {
+                    if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
+                        withAnimation(RemoteMotion.rowAction) { task = fresh }
                     }
-                } label: {
-                    Label("Refresh Task", systemImage: "arrow.clockwise")
+                    if let execRef = task.executionRef, !execRef.isEmpty,
+                       let page = try? await store.fetchActivity(taskRef: task.taskRef, executionRef: execRef, after: activityCursor) {
+                        acceptActivityPage(page)
+                    }
                 }
+            } label: {
+                Label("Refresh Task", systemImage: "arrow.clockwise")
+            }
+        }
+
+        Section {
+            Button {
+                copyToPasteboard(task.taskRef)
+            } label: {
+                Label("Copy Task ID", systemImage: "doc.on.doc")
             }
 
+            if let attach = task.attachNewCommand ?? task.attachCommand ?? task.tmuxSession.map({ "tmux new -As \($0)" }),
+               !attach.isEmpty {
+                Button {
+                    copyToPasteboard(attach)
+                } label: {
+                    Label("Copy tmux Command", systemImage: "apple.terminal")
+                }
+            }
+        }
+
+        if task.canRemoteArchive {
             Section {
+                let archived = store.isArchived(task)
                 Button {
-                    copyToPasteboard(task.taskRef)
+                    if archived {
+                        store.unarchiveTask(task)
+                        actionFeedback = "Restored from archive"
+                    } else {
+                        store.archiveTask(task)
+                        dismiss()
+                    }
                 } label: {
-                    Label("Copy Task ID", systemImage: "doc.on.doc")
-                }
-
-                if let attach = task.attachNewCommand ?? task.attachCommand ?? task.tmuxSession.map({ "tmux new -As \($0)" }),
-                   !attach.isEmpty {
-                    Button {
-                        copyToPasteboard(attach)
-                    } label: {
-                        Label("Copy tmux Command", systemImage: "apple.terminal")
-                    }
+                    Label(
+                        archived ? "Unarchive Task" : "Archive Task",
+                        systemImage: archived ? "tray.and.arrow.up" : "archivebox"
+                    )
                 }
             }
+        }
 
-            if task.canRemoteArchive {
-                Section {
-                    let archived = store.isArchived(task)
-                    Button {
-                        if archived {
-                            store.unarchiveTask(task)
-                            actionFeedback = "Restored from archive"
-                        } else {
-                            store.archiveTask(task)
-                            dismiss()
-                        }
-                    } label: {
-                        Label(
-                            archived ? "Restore from Archive" : "Archive Task",
-                            systemImage: archived ? "tray.and.arrow.up" : "archivebox"
-                        )
-                    }
+        if task.remoteStatus.isLive {
+            Section {
+                Button(role: .destructive) {
+                    showCancelConfirm = true
+                } label: {
+                    Label("Cancel Task", systemImage: "stop.circle")
                 }
             }
-
-            if task.remoteStatus.isLive {
-                Section {
-                    Button(role: .destructive) {
-                        showCancelConfirm = true
-                    } label: {
-                        Label("Cancel Task", systemImage: "stop.circle")
-                    }
-                }
-            }
-        } label: {
-            Label("Actions", systemImage: "ellipsis")
         }
     }
 
-    // MARK: - Header & Live Transcript Sections
+    // MARK: - Header & Live Transcript Sections (Restored Original Linear Card Styling)
 
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -363,31 +400,35 @@ public struct RemoteTaskDetailView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(LoopPalette.success.opacity(0.12)))
-                } else {
-                    LinearStatusGlyph(status: task.remoteStatus, size: 14)
                 }
 
+                Text(task.normalizedNodeID)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text("·")
+                    .foregroundStyle(.tertiary)
                 Text(ProviderDisplay.name(for: task.routing.provider.identifier ?? task.routing.surface.identifier))
-                    .font(.caption.weight(.medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
 
                 if let progress = task.progressPercent, progress > 0, task.remoteStatus != .completed {
                     Text("·")
                         .foregroundStyle(.tertiary)
                     Text("\(Int(progress.rounded()))%")
-                        .font(.caption.weight(.semibold).monospaced().monospacedDigit())
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced).monospacedDigit())
                         .foregroundStyle(LoopPalette.accent)
                 }
 
                 if store.isArchived(task) {
                     Text("· Archived")
-                        .font(.caption.weight(.medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }
 
             Text(task.remoteDisplayTitle)
-                .font(.title3.weight(.bold))
+                .font(.system(size: 20, weight: .bold))
+                .tracking(-0.2)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -398,7 +439,7 @@ public struct RemoteTaskDetailView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("PROMPT")
-                    .font(.caption2.weight(.bold).monospaced())
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .tracking(0.4)
                 Spacer()
@@ -409,7 +450,7 @@ public struct RemoteTaskDetailView: View {
                         }
                     } label: {
                         Text(expandPrompt ? "Collapse" : "More")
-                            .font(.caption.weight(.medium))
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(LoopPalette.accent)
                     }
                     .buttonStyle(.plain)
@@ -417,8 +458,8 @@ public struct RemoteTaskDetailView: View {
             }
 
             Text(prompt)
-                .font(.subheadline)
-                .foregroundStyle(.primary.opacity(0.9))
+                .font(.system(size: 14))
+                .foregroundStyle(.primary.opacity(0.88))
                 .lineSpacing(3)
                 .lineLimit(isLong && !expandPrompt ? 4 : nil)
                 .textSelection(.enabled)
@@ -427,11 +468,11 @@ public struct RemoteTaskDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(RemoteSemanticSurface.elevatedCard)
+                .fill(Color.primary.opacity(0.035))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.75)
         )
     }
 
@@ -440,12 +481,12 @@ public struct RemoteTaskDetailView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("PLAN")
-                    .font(.caption2.weight(.bold).monospaced())
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .tracking(0.4)
                 Spacer()
                 Text("\(doneCount)/\(steps.count)")
-                    .font(.caption.weight(.semibold).monospaced().monospacedDigit())
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced).monospacedDigit())
                     .foregroundStyle(LoopPalette.accent)
             }
 
@@ -465,10 +506,10 @@ public struct RemoteTaskDetailView: View {
                                     .foregroundStyle(Color.secondary.opacity(0.45))
                             }
                         }
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13.5, weight: .medium))
 
                         Text(step.title)
-                            .font(.subheadline.weight(step.state == .inProgress ? .semibold : .regular))
+                            .font(.system(size: 13.5, weight: step.state == .inProgress ? .semibold : .regular))
                             .foregroundStyle(step.state == .completed ? .secondary : .primary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -478,11 +519,11 @@ public struct RemoteTaskDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(RemoteSemanticSurface.elevatedCard)
+                    .fill(Color.primary.opacity(0.03))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
             )
         }
     }
@@ -497,7 +538,7 @@ public struct RemoteTaskDetailView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("EXECUTION")
-                    .font(.caption2.weight(.bold).monospaced())
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .tracking(0.4)
                 Spacer()
@@ -508,7 +549,7 @@ public struct RemoteTaskDetailView: View {
                         }
                     } label: {
                         Text(expandAllSteps ? "Fold" : "\(items.count) steps")
-                            .font(.caption.weight(.medium).monospacedDigit())
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(LoopPalette.accent)
                     }
                     .buttonStyle(.plain)
@@ -524,7 +565,7 @@ public struct RemoteTaskDetailView: View {
                             }
                         } label: {
                             Text("… \(hiddenCount) earlier steps …")
-                                .font(.caption.weight(.medium).monospaced().monospacedDigit())
+                                .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .padding(.leading, 22)
                                 .padding(.vertical, 2)
@@ -534,17 +575,17 @@ public struct RemoteTaskDetailView: View {
 
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: item.kind.symbolName)
-                            .font(.caption.weight(.medium))
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(item.kind == .error ? LoopPalette.error : .secondary)
                             .frame(width: 14)
 
                         Text(item.label)
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(item.kind == .error ? LoopPalette.error : .primary)
 
                         if let detail = item.detail, !detail.isEmpty {
                             Text(detail)
-                                .font(item.kind == .thinking ? .caption : .caption.monospaced())
+                                .font(.system(size: 12.5, design: item.kind == .thinking ? .default : .monospaced))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -556,11 +597,11 @@ public struct RemoteTaskDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(RemoteSemanticSurface.elevatedCard)
+                    .fill(Color.primary.opacity(0.025))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
             )
         }
     }
@@ -570,7 +611,7 @@ public struct RemoteTaskDetailView: View {
             ProgressView()
                 .controlSize(.small)
             Text(statusText)
-                .font(.footnote.weight(.medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 0)
@@ -579,7 +620,7 @@ public struct RemoteTaskDetailView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(LoopPalette.accent.opacity(0.08))
+                .fill(LoopPalette.accent.opacity(0.06))
         )
     }
 
@@ -594,7 +635,7 @@ public struct RemoteTaskDetailView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("LIVE TERMINAL")
-                    .font(.caption2.weight(.bold).monospaced())
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .tracking(0.4)
                 Spacer()
@@ -603,7 +644,7 @@ public struct RemoteTaskDetailView: View {
                     Task { await loadPane() }
                 } label: {
                     Text("Full Pane")
-                        .font(.caption.weight(.medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(LoopPalette.accent)
                 }
                 .buttonStyle(.plain)
@@ -619,7 +660,7 @@ public struct RemoteTaskDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(RemoteSemanticSurface.elevatedCard)
+                    .fill(Color.primary.opacity(0.04))
             )
         }
     }
@@ -806,16 +847,16 @@ public struct RemoteTaskDetailView: View {
             ForEach(pending.effectiveQuestions) { item in
                 VStack(alignment: .leading, spacing: 8) {
                     Text(item.header?.isEmpty == false ? item.header!.uppercased() : "DECISION")
-                        .font(.caption2.weight(.bold).monospaced())
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(LoopPalette.accent)
                         .tracking(0.4)
 
                     Text(item.question)
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineSpacing(3)
 
-                    VStack(spacing: 8) {
+                    VStack(spacing: 7) {
                         ForEach(item.options) { option in
                             let recommended = StructuredOptionParser.isRecommended(option)
                             Button {
@@ -824,26 +865,26 @@ public struct RemoteTaskDetailView: View {
                                 HStack(alignment: .center, spacing: 10) {
                                     VStack(alignment: .leading, spacing: 2.5) {
                                         Text(option.label)
-                                            .font(.subheadline.weight(recommended ? .semibold : .medium))
+                                            .font(.system(size: 14.5, weight: recommended ? .semibold : .medium))
                                             .foregroundStyle(.primary)
                                             .multilineTextAlignment(.leading)
                                         if let desc = option.description, !desc.isEmpty {
                                             Text(desc)
-                                                .font(.caption)
+                                                .font(.system(size: 12.5))
                                                 .foregroundStyle(.secondary)
                                                 .multilineTextAlignment(.leading)
                                         }
                                     }
                                     Spacer(minLength: 8)
                                     Image(systemName: "arrow.up.circle.fill")
-                                        .font(.system(size: 20))
+                                        .font(.system(size: 19))
                                         .foregroundStyle(recommended ? LoopPalette.accent : Color.secondary.opacity(0.45))
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
                                 .background(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(recommended ? LoopPalette.accent.opacity(0.08) : RemoteSemanticSurface.elevatedCard)
+                                        .fill(recommended ? LoopPalette.accent.opacity(0.08) : Color.primary.opacity(0.035))
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -956,3 +997,45 @@ public struct RemoteTaskDetailView: View {
         }
     }
 }
+
+#if os(iOS)
+/// Preserves UIKit's native 120Hz interactive left-edge swipe-to-pop parallax gesture
+/// while `.toolbar(.hidden, for: .navigationBar)` is active on `RemoteTaskDetailView`.
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> PopGestureHostController {
+        PopGestureHostController()
+    }
+
+    func updateUIViewController(_ uiViewController: PopGestureHostController, context: Context) {}
+
+    final class PopGestureHostController: UIViewController, UIGestureRecognizerDelegate {
+        private weak var previousDelegate: UIGestureRecognizerDelegate?
+        private weak var attachedNavigationController: UINavigationController?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard let nav = navigationController,
+                  let pop = nav.interactivePopGestureRecognizer else { return }
+            attachedNavigationController = nav
+            if pop.delegate !== self {
+                previousDelegate = pop.delegate
+                pop.delegate = self
+            }
+            pop.isEnabled = true
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if let nav = attachedNavigationController,
+               let pop = nav.interactivePopGestureRecognizer,
+               pop.delegate === self {
+                pop.delegate = previousDelegate
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            (attachedNavigationController?.viewControllers.count ?? 0) > 1
+        }
+    }
+}
+#endif

@@ -17,12 +17,11 @@ private struct NavigatedRemoteTask: Identifiable, Hashable {
     }
 }
 
-/// Pure native iOS 26 / 27 root shell for `LoopRemote`:
-/// - System `TabView` (`Tab`) with native GPU Liquid Glass tab bar, thumb-drag scrubbing, and `.tabBarMinimizeBehavior(.onScrollDown)`
-/// - Independent per-tab `NavigationStack` preserving scroll position, large-title collapse, and 120Hz interactive edge-swipe back
-/// - System `.toolbar` + `ToolbarSpacer` + morphing Liquid Glass `Menu` (zero fake popover backdrops)
-/// - System `List` on `Inbox` with native `.swipeActions` + `.contextMenu` (zero custom pan gesture conflicts)
-/// - System `List` (`.insetGrouped`) on `Tasks` with native Liquid Glass segmented node filter, **no horizontal swipe**, and rich `.contextMenu` long-press actions.
+/// Pure native iOS 26 / 27 root shell for `LoopRemote` preserving Loop's signature Linear layout:
+/// - System `TabView` (`Tab`) with genuine GPU Liquid Glass tab bar and `.tabBarMinimizeBehavior(.onScrollDown)`
+/// - Standalone bottom-right floating `+ Loop` Liquid Glass capsule button with the Loop bold circle ring glyph
+/// - `Inbox`: native UIKit `List` (`.plain`) with native `.swipeActions` + `.contextMenu`
+/// - `Tasks`: original pure-canvas Linear layout (`All | p620 | imac | air` Liquid Glass filter strip, flat section headers with `+`, 1-line clean rows) backed by native 120Hz `List` with long-press `.contextMenu` and zero horizontal swipe conflict.
 public struct LoopRemoteRootView: View {
     private enum RemoteTab: String, Hashable {
         case inbox
@@ -45,8 +44,14 @@ public struct LoopRemoteRootView: View {
     @State private var composerDefaultNode = "auto"
     @State private var showPairing = false
 
+    @Namespace private var filterNamespace
+
     public init(store: RemoteHubStore) {
         self.store = store
+    }
+
+    private var activeDefaultNode: String {
+        store.selectedNode == "all" ? "auto" : store.selectedNode
     }
 
     public var body: some View {
@@ -103,6 +108,9 @@ public struct LoopRemoteRootView: View {
             Tab("Inbox", systemImage: "tray", value: RemoteTab.inbox) {
                 NavigationStack(path: $inboxPath) {
                     inboxListView
+                        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+                            floatingPlusLoopButton
+                        }
                         .navigationTitle("Inbox")
                         #if os(iOS)
                         .navigationBarTitleDisplayMode(.large)
@@ -121,6 +129,9 @@ public struct LoopRemoteRootView: View {
             Tab("Tasks", systemImage: "checklist", value: RemoteTab.tasks) {
                 NavigationStack(path: $tasksPath) {
                     tasksListView
+                        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+                            floatingPlusLoopButton
+                        }
                         .navigationTitle("Tasks")
                         #if os(iOS)
                         .navigationBarTitleDisplayMode(.large)
@@ -138,6 +149,9 @@ public struct LoopRemoteRootView: View {
             Tab("Nodes", systemImage: "server.rack", value: RemoteTab.nodes) {
                 NavigationStack {
                     nodesListView
+                        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+                            floatingPlusLoopButton
+                        }
                         .navigationTitle("Nodes")
                         #if os(iOS)
                         .navigationBarTitleDisplayMode(.large)
@@ -151,22 +165,57 @@ public struct LoopRemoteRootView: View {
         #endif
     }
 
-    // MARK: - Inbox Tab (Native UIKit List + Native Swipe Actions + Context Menu)
+    // MARK: - Standalone Bottom-Right `+ Loop` Liquid Glass Capsule Button
+
+    private var floatingPlusLoopButton: some View {
+        GlassEffectContainer {
+            Button {
+                RemoteHaptics.lightImpact()
+                composerDefaultNode = activeDefaultNode
+                showComposer = true
+            } label: {
+                HStack(spacing: 7) {
+                    LoopRingGlyph(size: 15, color: .primary)
+
+                    Text("+ Loop")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .tracking(-0.2)
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 46)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
+        }
+        .padding(.trailing, 18)
+        .padding(.bottom, 10)
+    }
+
+    // MARK: - Inbox Tab (Pure Canvas + Native UIKit List Swipe Actions + Context Menu)
 
     private var inboxListView: some View {
         let items = store.inboxTasks
         return List {
             if case .degraded = store.connectionState {
                 degradedConnectionRow
+                    .listRowBackground(RemoteSemanticSurface.canvas)
             }
 
             ForEach(items) { task in
                 let unread = store.isInboxUnread(task)
                 let canArchive = task.canRemoteArchive
 
-                NavigationLink(value: NavigatedRemoteTask(task: task)) {
+                Button {
+                    store.markInboxRead(task)
+                    inboxPath.append(NavigatedRemoteTask(task: task))
+                } label: {
                     NativeInboxRowView(task: task, isUnread: unread)
                 }
+                .tint(.primary)
+                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                .listRowBackground(RemoteSemanticSurface.canvas)
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                     Button {
                         withAnimation(RemoteMotion.rowAction) {
@@ -194,17 +243,19 @@ public struct LoopRemoteRootView: View {
                     .tint(canArchive ? .red : .secondary)
                 }
                 .contextMenu {
-                    taskContextMenuItems(for: task)
+                    taskContextMenuItems(for: task, tab: .inbox)
                 }
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(RemoteSemanticSurface.canvas.ignoresSafeArea())
         .overlay {
             if items.isEmpty {
                 ContentUnavailableView(
                     store.showReadInInbox ? "Inbox Clear" : "No Unread Updates",
                     systemImage: "tray",
-                    description: Text(store.showReadInInbox ? "All recent task updates are archived." : "Swipe down to refresh or enable Show Read in the menu.")
+                    description: Text(store.showReadInInbox ? "All recent task updates are archived." : "Pull down to refresh or enable Show Read in the menu.")
                 )
             }
         }
@@ -213,204 +264,280 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Tasks Tab (Native Inset-Grouped List + Segmented Liquid Glass Filter + Long-Press Context Menu Only)
+    // MARK: - Tasks Tab (Restored Original Pure-Canvas Linear Layout + Native 120Hz List Feel)
 
     private var tasksListView: some View {
         let attention = store.attentionTasks
         let live = store.liveTasks
         let completed = Array(store.completedTasks.prefix(40))
         let archived = store.showArchivedInTasks ? Array(store.archivedTasksForNode.prefix(40)) : []
-        let allEmpty = attention.isEmpty && live.isEmpty && completed.isEmpty && archived.isEmpty
 
         return List {
             if case .degraded = store.connectionState {
-                Section {
-                    degradedConnectionRow
-                }
+                degradedConnectionRow
+                    .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(RemoteSemanticSurface.canvas)
             }
 
-            Section {
-                Picker("Node", selection: $store.selectedNode) {
-                    Text("All").tag("all")
-                    ForEach(store.nodesSnapshot?.nodes ?? []) { node in
-                        Text(node.displayName).tag(node.displayName)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                .listRowBackground(Color.clear)
+            // Original horizontal node filter pill strip (`All | ≡   p620   imac   air`)
+            // powered by native iOS 27 `.glassEffect` so there is zero shadow box clipping.
+            nodeFilterStripRow
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 8, trailing: 0))
                 .listRowSeparator(.hidden)
-            }
+                .listRowBackground(RemoteSemanticSurface.canvas)
 
             if !attention.isEmpty {
-                Section("Needs Input") {
-                    ForEach(attention) { task in
-                        taskNavigationRow(for: task, isArchived: false)
-                    }
+                linearSectionHeaderRow("Needs Input", defaultNode: activeDefaultNode)
+                ForEach(attention) { task in
+                    linearTaskListRow(for: task, isArchived: false)
                 }
+                linearSectionDividerRow
             }
 
             if !live.isEmpty {
-                Section("In Progress") {
-                    ForEach(live) { task in
-                        taskNavigationRow(for: task, isArchived: false)
-                    }
+                linearSectionHeaderRow("In Progress", defaultNode: activeDefaultNode)
+                ForEach(live) { task in
+                    linearTaskListRow(for: task, isArchived: false)
                 }
+                linearSectionDividerRow
             }
 
-            if !completed.isEmpty {
-                Section("Completed") {
-                    ForEach(completed) { task in
-                        taskNavigationRow(for: task, isArchived: false)
-                    }
+            linearSectionHeaderRow("Completed", defaultNode: activeDefaultNode)
+            if completed.isEmpty {
+                Text("No unarchived completed tasks")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(RemoteSemanticSurface.canvas)
+            } else {
+                ForEach(completed) { task in
+                    linearTaskListRow(for: task, isArchived: false)
                 }
             }
 
             if !archived.isEmpty {
-                Section("Archived · \(store.archivedTasksForNode.count)") {
-                    ForEach(archived) { task in
-                        taskNavigationRow(for: task, isArchived: true)
-                    }
+                linearSectionDividerRow
+                HStack {
+                    Text("Archived · \(store.archivedTasksForNode.count)")
+                        .font(.system(size: 14, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(RemoteSemanticSurface.canvas)
+
+                ForEach(archived) { task in
+                    linearTaskListRow(for: task, isArchived: true)
                 }
             }
         }
-        #if os(iOS)
-        .listStyle(.insetGrouped)
-        #endif
-        .overlay {
-            if allEmpty {
-                ContentUnavailableView(
-                    "No Tasks",
-                    systemImage: "checklist",
-                    description: Text(store.selectedNode == "all" ? "Tap + to dispatch a new task." : "No active or unarchived tasks on \(store.selectedNode).")
-                )
-            }
-        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(RemoteSemanticSurface.canvas.ignoresSafeArea())
         .refreshable {
             await store.refreshNow()
         }
     }
 
-    /// Tasks row: tap navigates cleanly, long-press exposes full `.contextMenu` actions,
-    /// and horizontal swipe is intentionally omitted per operator workflow preference.
-    private func taskNavigationRow(for task: ObservedTask, isArchived: Bool) -> some View {
-        NavigationLink(value: NavigatedRemoteTask(task: task)) {
-            NativeTaskRowView(
-                task: task,
-                showNodeBadge: store.selectedNode == "all",
-                isArchived: isArchived
-            )
+    private var nodeFilterStripRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            GlassEffectContainer(spacing: 12) {
+                HStack(spacing: 12) {
+                    filterPillButton(id: "all", label: "All")
+                    ForEach(store.nodesSnapshot?.nodes ?? []) { node in
+                        filterPillButton(id: node.displayName, label: node.displayName)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 4)
+            }
         }
-        .contextMenu {
-            taskContextMenuItems(for: task)
+        .scrollClipDisabled()
+    }
+
+    @ViewBuilder
+    private func filterPillButton(id: String, label: String) -> some View {
+        let selected = store.selectedNode == id
+        if selected {
+            Button {
+                RemoteHaptics.lightImpact()
+            } label: {
+                HStack(spacing: 8) {
+                    Text(label)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.16))
+                        .frame(width: 0.75, height: 12)
+
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7.5)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .glassEffectID("activeFilterPill", in: filterNamespace)
+        } else {
+            Button {
+                RemoteHaptics.lightImpact()
+                withAnimation(RemoteMotion.snappy) {
+                    store.selectedNode = id
+                }
+            } label: {
+                Text(label)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7.5)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
         }
     }
 
-    // MARK: - Nodes Tab (Native Inset-Grouped List)
+    private func linearSectionHeaderRow(_ title: String, defaultNode: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button {
+                RemoteHaptics.lightImpact()
+                composerDefaultNode = defaultNode
+                showComposer = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+        .listRowInsets(EdgeInsets())
+        .listRowSeparator(.hidden)
+        .listRowBackground(RemoteSemanticSurface.canvas)
+    }
+
+    private var linearSectionDividerRow: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.07))
+            .frame(height: 0.5)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .listRowBackground(RemoteSemanticSurface.canvas)
+    }
+
+    /// Tasks row: original pure-canvas 1-line Linear row inside native `List`,
+    /// with native touch highlight, long-press `.contextMenu`, and NO horizontal swipe.
+    private func linearTaskListRow(for task: ObservedTask, isArchived: Bool) -> some View {
+        Button {
+            store.markInboxRead(task)
+            tasksPath.append(NavigatedRemoteTask(task: task))
+        } label: {
+            LinearTaskRow(task: task, isArchived: isArchived)
+        }
+        .tint(.primary)
+        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+        .listRowSeparator(.hidden)
+        .listRowBackground(RemoteSemanticSurface.canvas)
+        .contextMenu {
+            taskContextMenuItems(for: task, tab: .tasks)
+        }
+    }
+
+    // MARK: - Nodes Tab (Pure Canvas Linear Layout + Native List Feel)
 
     private var nodesListView: some View {
         List {
             if case .degraded = store.connectionState {
-                Section {
-                    degradedConnectionRow
-                }
+                degradedConnectionRow
+                    .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                    .listRowBackground(RemoteSemanticSurface.canvas)
             }
 
-            Section("Cluster Nodes") {
-                ForEach(store.nodesSnapshot?.nodes ?? []) { node in
-                    Button {
-                        RemoteHaptics.lightImpact()
-                        store.selectedNode = node.displayName
-                        activeTab = .tasks
-                    } label: {
-                        HStack(spacing: 14) {
-                            ZStack(alignment: .bottomTrailing) {
-                                Image(systemName: nodeSymbol(for: node.displayName))
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 36, height: 36)
-                                    .background(Circle().fill(RemoteSemanticSurface.subtleFill))
-
-                                Circle()
-                                    .fill(node.online ? LoopPalette.success : LoopPalette.unknown)
-                                    .frame(width: 10, height: 10)
-                                    .overlay(Circle().stroke(RemoteSemanticSurface.elevatedCard, lineWidth: 2))
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(node.displayName)
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Text(node.online ? "\(node.activeCount) active · \(node.queuedCount) queued" : (node.error ?? "Offline"))
-                                    .font(.subheadline.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Spacer()
-
-                            if node.activeCount > 0 {
-                                Text("\(node.activeCount)")
-                                    .font(.footnote.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(LoopPalette.accent)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(LoopPalette.accent.opacity(0.12)))
-                            }
-
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    .tint(.primary)
-                }
-            }
-
-            Section("Hub") {
-                LabeledContent("Status", value: connectionSummaryText)
-                    .font(.subheadline.monospacedDigit())
-
-                if !store.hubEndpoint.isEmpty {
-                    LabeledContent("Endpoint") {
-                        Text(store.hubEndpoint.replacingOccurrences(of: "https://", with: ""))
-                            .font(.footnote.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-
+            ForEach(store.nodesSnapshot?.nodes ?? []) { node in
                 Button {
-                    showPairing = true
+                    RemoteHaptics.lightImpact()
+                    store.selectedNode = node.displayName
+                    activeTab = .tasks
                 } label: {
-                    Label("Hub Pairing", systemImage: "link")
-                }
+                    HStack(spacing: 14) {
+                        ZStack(alignment: .bottomTrailing) {
+                            Circle()
+                                .fill(Color.primary.opacity(0.06))
+                                .frame(width: 38, height: 38)
+                                .overlay(
+                                    Image(systemName: nodeSymbol(for: node.displayName))
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                )
+                            Circle()
+                                .fill(node.online ? LoopPalette.success : LoopPalette.unknown)
+                                .frame(width: 10, height: 10)
+                                .overlay(Circle().stroke(RemoteSemanticSurface.canvas, lineWidth: 2))
+                        }
 
-                if store.isDemoMode {
-                    Button(role: .destructive) {
-                        store.unpair()
-                    } label: {
-                        Label("Exit Demo Preview", systemImage: "rectangle.portrait.and.arrow.right")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(node.displayName)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Text(node.online ? "\(node.activeCount) active · \(node.queuedCount) queued" : (node.error ?? "Offline"))
+                                .font(.system(size: 13.5).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        if node.activeCount > 0 {
+                            Text("\(node.activeCount)")
+                                .font(.system(size: 13, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.primary.opacity(0.05)))
+                        }
                     }
+                    .padding(.vertical, 7)
                 }
+                .tint(.primary)
+                .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+                .listRowBackground(RemoteSemanticSurface.canvas)
             }
         }
-        #if os(iOS)
-        .listStyle(.insetGrouped)
-        #endif
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(RemoteSemanticSurface.canvas.ignoresSafeArea())
         .refreshable {
             await store.refreshNow()
         }
     }
 
-    // MARK: - Native iOS 27 Liquid Glass Toolbars & Morphing Menus
+    // MARK: - Native iOS 27 Top-Right Morphing Menu Toolbars (No Top-Right `+`)
 
     @ToolbarContentBuilder
     private var inboxToolbar: some ToolbarContent {
-        #if os(iOS)
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItem(placement: .primaryAction) {
             Menu {
                 Section("Inbox") {
                     Toggle(isOn: $store.showReadInInbox) {
@@ -444,23 +571,11 @@ public struct LoopRemoteRootView: View {
                 Label("More", systemImage: "ellipsis")
             }
         }
-
-        ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-        ToolbarItem(placement: .topBarTrailing) {
-            newTaskToolbarButton
-        }
-        #else
-        ToolbarItem(placement: .primaryAction) {
-            newTaskToolbarButton
-        }
-        #endif
     }
 
     @ToolbarContentBuilder
     private var tasksToolbar: some ToolbarContent {
-        #if os(iOS)
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItem(placement: .primaryAction) {
             Menu {
                 Section("Tasks") {
                     let archivedCount = store.archivedTasksForNode.count
@@ -478,48 +593,16 @@ public struct LoopRemoteRootView: View {
                 Label("More", systemImage: "ellipsis")
             }
         }
-
-        ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-        ToolbarItem(placement: .topBarTrailing) {
-            newTaskToolbarButton
-        }
-        #else
-        ToolbarItem(placement: .primaryAction) {
-            newTaskToolbarButton
-        }
-        #endif
     }
 
     @ToolbarContentBuilder
     private var nodesToolbar: some ToolbarContent {
-        #if os(iOS)
-        ToolbarItem(placement: .topBarTrailing) {
-            Button {
-                Task { await store.refreshNow() }
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
-            }
-        }
-
-        ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-        ToolbarItem(placement: .topBarTrailing) {
-            newTaskToolbarButton
-        }
-        #else
         ToolbarItem(placement: .primaryAction) {
-            newTaskToolbarButton
-        }
-        #endif
-    }
-
-    private var newTaskToolbarButton: some View {
-        Button {
-            composerDefaultNode = store.selectedNode == "all" ? "auto" : store.selectedNode
-            showComposer = true
-        } label: {
-            Label("New Task", systemImage: "plus")
+            Menu {
+                hubSystemMenuSection
+            } label: {
+                Label("More", systemImage: "ellipsis")
+            }
         }
     }
 
@@ -564,7 +647,19 @@ public struct LoopRemoteRootView: View {
     // MARK: - Shared Row Context Menu & Status Banner
 
     @ViewBuilder
-    private func taskContextMenuItems(for task: ObservedTask) -> some View {
+    private func taskContextMenuItems(for task: ObservedTask, tab: RemoteTab) -> some View {
+        Button {
+            store.markInboxRead(task)
+            switch tab {
+            case .inbox:
+                inboxPath.append(NavigatedRemoteTask(task: task))
+            case .tasks, .nodes:
+                tasksPath.append(NavigatedRemoteTask(task: task))
+            }
+        } label: {
+            Label("Open Task", systemImage: "arrow.up.right.square")
+        }
+
         Button {
             openQuickPane(task)
         } label: {
@@ -631,8 +726,9 @@ public struct LoopRemoteRootView: View {
 
     private var degradedConnectionRow: some View {
         HStack(spacing: 10) {
-            Image(systemName: "wifi.exclamationmark")
-                .foregroundStyle(LoopPalette.warning)
+            Circle()
+                .fill(LoopPalette.warning)
+                .frame(width: 7, height: 7)
 
             Text("Hub unreachable")
                 .font(.subheadline.weight(.medium))
@@ -712,7 +808,7 @@ public struct LoopRemoteRootView: View {
         }
     }
 
-    // MARK: - Unpaired Onboarding View (Native Glass Prominent Controls)
+    // MARK: - Unpaired Onboarding View
 
     private var unpairedView: some View {
         VStack(spacing: 26) {
@@ -749,7 +845,7 @@ public struct LoopRemoteRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(RemoteSemanticSurface.groupedCanvas.ignoresSafeArea())
+        .background(RemoteSemanticSurface.canvas.ignoresSafeArea())
     }
 
     private var connectionSummaryText: String {
@@ -780,7 +876,7 @@ public struct LoopRemoteRootView: View {
     }
 }
 
-// MARK: - Native Row Views & Status Glyph
+// MARK: - Linear Row Views & Status Glyph
 
 /// Crisp Linear-style status glyph.
 struct LinearStatusGlyph: View {
@@ -829,34 +925,33 @@ struct LinearStatusGlyph: View {
     }
 }
 
-/// Native `Tasks` row inside `.insetGrouped` `List`.
-private struct NativeTaskRowView: View {
+/// Original clean 1-line Linear task row (`[StatusGlyph]  Title...          node`).
+private struct LinearTaskRow: View {
     let task: ObservedTask
-    let showNodeBadge: Bool
-    let isArchived: Bool
+    var isArchived: Bool = false
 
     var body: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 10) {
             LinearStatusGlyph(status: task.remoteStatus, size: 16)
 
             Text(task.remoteDisplayTitle)
-                .font(.body)
+                .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(isArchived ? Color.secondary : Color.primary)
                 .lineLimit(1)
+                .truncationMode(.tail)
 
             Spacer(minLength: 6)
 
-            if showNodeBadge {
-                Text(task.normalizedNodeID)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-            }
+            Text(task.normalizedNodeID)
+                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 12.5)
+        .contentShape(Rectangle())
     }
 }
 
-/// Native `Inbox` row inside `.plain` `List`.
+/// Clean Linear `Inbox` row inside `.plain` `List` (no disclosure chevron).
 private struct NativeInboxRowView: View {
     let task: ObservedTask
     let isUnread: Bool
@@ -870,15 +965,15 @@ private struct NativeInboxRowView: View {
             return status.label
         }()
 
-        HStack(alignment: .center, spacing: 13) {
+        HStack(alignment: .center, spacing: 14) {
             ZStack(alignment: .bottomTrailing) {
                 Circle()
-                    .fill(isUnread ? Color.primary.opacity(0.88) : RemoteSemanticSurface.subtleFill)
+                    .fill(isUnread ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.primary.opacity(0.08))
                     .frame(width: 38, height: 38)
                     .overlay(
                         Text(nodeMonogram(task.normalizedNodeID))
                             .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(isUnread ? RemoteSemanticSurface.canvas : Color.primary.opacity(0.72))
+                            .foregroundStyle(isUnread ? Color.white : Color.primary.opacity(0.72))
                     )
 
                 Circle()
@@ -888,10 +983,10 @@ private struct NativeInboxRowView: View {
                     .offset(x: 2, y: 2)
             }
 
-            VStack(alignment: .leading, spacing: 2.5) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(task.remoteDisplayTitle)
-                    .font(.body.weight(isUnread ? .medium : .regular))
-                    .foregroundStyle(isUnread ? Color.primary : Color.secondary)
+                    .font(.system(size: 15.5, weight: isUnread ? .medium : .regular))
+                    .foregroundStyle(isUnread ? Color.primary : Color.primary.opacity(0.62))
                     .lineLimit(1)
 
                 HStack(spacing: 4) {
@@ -902,7 +997,7 @@ private struct NativeInboxRowView: View {
                     Text(RelativeTime.ago(since: task.remoteUpdatedDate))
                         .monospacedDigit()
                 }
-                .font(.subheadline)
+                .font(.system(size: 13.5))
                 .foregroundStyle(.secondary)
             }
 
@@ -910,11 +1005,12 @@ private struct NativeInboxRowView: View {
 
             if isUnread {
                 Circle()
-                    .fill(Color.indigo)
-                    .frame(width: 8, height: 8)
+                    .fill(Color(red: 0.30, green: 0.40, blue: 0.92))
+                    .frame(width: 7, height: 7)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
     }
 
     private func nodeMonogram(_ node: String) -> String {
