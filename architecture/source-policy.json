@@ -1542,6 +1542,12 @@
     "kernel/src/observer_http.rs"
    ]
   },
+  "kernel/src/engine/mcp_http.rs": {
+   "role": "runtime",
+   "dependencies": [
+    "kernel/src/engine/mod.rs"
+   ]
+  },
   "kernel/src/engine/mcp_surface.rs": {
    "role": "runtime",
    "dependencies": [
@@ -1613,6 +1619,7 @@
     "kernel/src/engine/http.rs",
     "kernel/src/engine/job_watcher.rs",
     "kernel/src/engine/jobs.rs",
+    "kernel/src/engine/mcp_http.rs",
     "kernel/src/engine/mcp_surface.rs",
     "kernel/src/engine/memory.rs",
     "kernel/src/engine/model.rs",
@@ -1768,6 +1775,13 @@
    "role": "qualification",
    "dependencies": [
     "kernel/src/engine/mod.rs"
+   ]
+  },
+  "kernel/tests/engine_mcp_http.rs": {
+   "role": "qualification",
+   "dependencies": [
+    "kernel/src/engine/mod.rs",
+    "kernel/src/observer_http.rs"
    ]
   },
   "kernel/tests/engine_scheduler.rs": {

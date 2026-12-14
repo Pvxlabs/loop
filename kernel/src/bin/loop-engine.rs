@@ -7,8 +7,8 @@
 use loop_decision_kernel::{
     engine::{
         EngineConfig, Result, Store, cruise, exec_socket, external, federation, http, job_watcher,
-        mcp_surface::Surface, scheduler::Scheduler, shell_exec, store::FederatedTaskRecord, tmux,
-        workspace_memory,
+        mcp_http, mcp_surface::Surface, scheduler::Scheduler, shell_exec,
+        store::FederatedTaskRecord, tmux, workspace_memory,
     },
     observer_http,
 };
@@ -153,6 +153,19 @@ fn run() -> Result<()> {
         bound["address"][1].as_u64().unwrap_or_default()
     );
 
+    let mcp_http_server = if config.mcp_http_enabled {
+        let mcp_cfg = mcp_http::McpHttpConfig::from_engine_config(&config)?;
+        let server = mcp_http::start(mcp_cfg, daemon_surface.clone())?;
+        eprintln!(
+            "loop-engine: mcp_http=127.0.0.1:{} public_url={}",
+            server.local_addr().port(),
+            server.public_url()
+        );
+        Some(server)
+    } else {
+        None
+    };
+
     let stop = Arc::new(AtomicBool::new(false));
     let cruise_watcher = cruise::spawn_idle_watcher(store.clone(), stop.clone());
     let hub_pusher = federation::spawn_hub_task_pusher(store.clone(), config.clone(), stop.clone());
@@ -165,6 +178,9 @@ fn run() -> Result<()> {
     }
     while !stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(200));
+    }
+    if let Some(server) = mcp_http_server {
+        server.stop();
     }
     exec_server.stop();
     if let Some(handle) = hub_pusher {

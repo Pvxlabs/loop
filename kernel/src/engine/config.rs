@@ -4,7 +4,7 @@
 //! supply it without a parser that writes files. The token file is the only
 //! file this module creates; it is written 0600 on first use.
 
-use crate::engine::{MAX_CONCURRENT, Result, SPAWN_JITTER_MS, model};
+use crate::engine::{MAX_CONCURRENT, Result, SPAWN_JITTER_MS, mcp_http, model};
 use std::{
     fs,
     io::Write,
@@ -71,6 +71,22 @@ pub struct EngineConfig {
     pub external_observer: bool,
     /// External scan cadence in milliseconds.
     pub external_scan_ms: u64,
+    /// Enable the loopback remote MCP Streamable HTTP + OAuth 2.0 server (`127.0.0.1:<mcp_http_port>`).
+    /// Disabled by default; intended for Tailscale Funnel exposure.
+    pub mcp_http_enabled: bool,
+    /// Loopback port for the remote MCP Streamable HTTP server (`LOOP_MCP_HTTP_PORT`, default `18790`).
+    pub mcp_http_port: u16,
+    /// External origin URL advertised in OAuth 2.0 metadata and `WWW-Authenticate` (`LOOP_MCP_PUBLIC_URL`).
+    pub mcp_public_url: Option<String>,
+    /// Owner PIN file checked in constant time by `/oauth/authorize` (`LOOP_MCP_OAUTH_PIN_FILE`,
+    /// defaulting to `~/.config/loop/mcp-oauth.pin`).
+    pub mcp_oauth_pin_file: PathBuf,
+    /// Optional comma-separated extra allowed OAuth `redirect_uri` entries (`LOOP_MCP_OAUTH_EXTRA_REDIRECT_URIS`).
+    pub mcp_oauth_extra_redirect_uris: Vec<String>,
+    /// Optional pre-configured static OAuth `client_id` (`LOOP_MCP_OAUTH_STATIC_CLIENT_ID`).
+    pub mcp_oauth_static_client_id: Option<String>,
+    /// Optional pre-configured static OAuth `client_secret` (`LOOP_MCP_OAUTH_STATIC_CLIENT_SECRET`).
+    pub mcp_oauth_static_client_secret: Option<String>,
 }
 
 impl EngineConfig {
@@ -129,6 +145,35 @@ impl EngineConfig {
         );
         let claude_env = env_pairs("LOOP_ENGINE_CLAUDE_ENV")?;
         let claude_state_path = Some(resolve_claude_state_path(&home, &claude_env));
+        let mcp_http_enabled = boolean("LOOP_MCP_HTTP_ENABLED", false);
+        let mcp_http_port =
+            number("LOOP_MCP_HTTP_PORT", mcp_http::DEFAULT_MCP_HTTP_PORT as u64, 1, 65_535)? as u16;
+        let mcp_public_url = match std::env::var("LOOP_MCP_PUBLIC_URL") {
+            Ok(raw) if !raw.trim().is_empty() => Some(mcp_http::normalize_public_url(&raw)?),
+            _ => None,
+        };
+        let mcp_oauth_pin_file = std::env::var_os("LOOP_MCP_OAUTH_PIN_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config.join("mcp-oauth.pin"));
+        let mcp_oauth_extra_redirect_uris = std::env::var("LOOP_MCP_OAUTH_EXTRA_REDIRECT_URIS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mcp_oauth_static_client_id = std::env::var("LOOP_MCP_OAUTH_STATIC_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mcp_oauth_static_client_secret = std::env::var("LOOP_MCP_OAUTH_STATIC_CLIENT_SECRET")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             db_path,
             port: port as u16,
@@ -165,6 +210,13 @@ impl EngineConfig {
             agy_submit_retry_delays_ms: [5_000, 12_000],
             external_observer: boolean("LOOP_ENGINE_EXTERNAL_OBSERVER", true),
             external_scan_ms: number("LOOP_ENGINE_EXTERNAL_SCAN_MS", 2_000, 100, 60_000)?,
+            mcp_http_enabled,
+            mcp_http_port,
+            mcp_public_url,
+            mcp_oauth_pin_file,
+            mcp_oauth_extra_redirect_uris,
+            mcp_oauth_static_client_id,
+            mcp_oauth_static_client_secret,
         })
     }
 
@@ -207,6 +259,13 @@ impl EngineConfig {
             // Tests must never adopt the developer's live CLI sessions.
             external_observer: false,
             external_scan_ms: 2_000,
+            mcp_http_enabled: false,
+            mcp_http_port: 0,
+            mcp_public_url: None,
+            mcp_oauth_pin_file: home.join(".config/loop/mcp-oauth.pin"),
+            mcp_oauth_extra_redirect_uris: Vec::new(),
+            mcp_oauth_static_client_id: None,
+            mcp_oauth_static_client_secret: None,
         }
     }
 
@@ -1027,5 +1086,32 @@ mod tests {
         let path = config.child_path_for(home.path());
         assert!(path.contains(&*home.path().join(".local/bin").to_string_lossy()));
         assert!(path.contains(&*nvm.to_string_lossy()));
+    }
+
+    #[test]
+    fn mcp_http_defaults_disabled_and_validates_public_url() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("engine.sqlite3");
+        let mut config = EngineConfig::for_tests(
+            db.clone(),
+            "abcdefghijklmnopqrstuvwxyz012345",
+            "claude".into(),
+            "agy".into(),
+        );
+        assert!(!config.mcp_http_enabled);
+        assert_eq!(mcp_http::DEFAULT_MCP_HTTP_PORT, 18_790);
+
+        config.mcp_public_url = Some("https://p620.tail1234.ts.net/".into());
+        let http_cfg = mcp_http::McpHttpConfig::from_engine_config(&config).unwrap();
+        assert_eq!(
+            http_cfg.public_url.as_deref(),
+            Some("https://p620.tail1234.ts.net")
+        );
+        assert_eq!(http_cfg.oauth_db_path, home.path().join("mcp-oauth.sqlite3"));
+
+        config.mcp_public_url = Some("ftp://bad-scheme.example.com".into());
+        assert!(mcp_http::McpHttpConfig::from_engine_config(&config).is_err());
+        config.mcp_public_url = Some("https://bad\"quote.example.com".into());
+        assert!(mcp_http::McpHttpConfig::from_engine_config(&config).is_err());
     }
 }

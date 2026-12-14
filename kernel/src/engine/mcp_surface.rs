@@ -118,9 +118,156 @@ pub fn registry() -> Value {
                 tools.push(extra);
             }
         }
+        ensure_tool_annotations(tools);
     }
     federation::inject_node_property(&mut reg);
     reg
+}
+
+/// Maximum `loop_wait_task` `timeout_s` permitted on the public remote MCP HTTP surface.
+pub(crate) const REMOTE_MAX_WAIT_TASK_SECS: u64 = 12;
+
+/// Tools excluded from the public remote MCP HTTP surface (Remote Safe Profile):
+/// raw `loop_exec*`, System-2 supervisor loops equipped with `local_shell`,
+/// and internal long-blocking pane elicitation (`loop_ask_user`).
+pub(crate) const REMOTE_BLOCKED_TOOLS: [&str; 6] = [
+    "loop_exec",
+    "loop_exec_read",
+    "loop_exec_stop",
+    "loop_supervisor_run",
+    "loop_supervisor_supervise",
+    "loop_ask_user",
+];
+
+pub(crate) fn is_remote_blocked_tool(name: &str) -> bool {
+    REMOTE_BLOCKED_TOOLS.contains(&name)
+}
+
+pub(crate) fn is_remote_safe_tool(name: &str) -> bool {
+    is_known_tool(name) && !is_remote_blocked_tool(name)
+}
+
+/// Filtered MCP tool registry for the public remote Streamable HTTP surface.
+/// Strips unsandboxed shell execution tools (`loop_exec*`) and advertises the
+/// 12-second `loop_wait_task` default timeout.
+pub(crate) fn remote_registry() -> Value {
+    let mut reg = registry();
+    if let Some(tools) = reg.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| !is_remote_blocked_tool(name))
+        });
+        if let Some(wait_tool) = tools
+            .iter_mut()
+            .find(|tool| tool["name"].as_str() == Some("loop_wait_task"))
+            && let Some(timeout_prop) = wait_tool
+                .pointer_mut("/inputSchema/properties/timeout_s")
+                .and_then(Value::as_object_mut)
+        {
+            timeout_prop.insert("default".into(), json!(REMOTE_MAX_WAIT_TASK_SECS));
+        }
+    }
+    if let Some(obj) = reg.as_object_mut() {
+        obj.insert("remote_safe_profile".into(), json!(true));
+    }
+    reg
+}
+
+fn default_tool_annotations(name: &str) -> Value {
+    let read_only_query = matches!(
+        name,
+        "loop_resolve_workspace"
+            | "loop_list_tasks"
+            | "loop_get_task"
+            | "loop_get_events"
+            | "loop_wait_task"
+            | "loop_peek_pane"
+            | "loop_engine_status"
+            | "loop_exec_read"
+            | "loop_supervisor_triage"
+            | "loop_supervisor_usage"
+            | "loop_supervisor_route"
+            | "loop_supervisor_escalate"
+            | "loop_memory_read"
+            | "loop_memory_prompt_preview"
+            | "loop_cruise_list"
+    );
+    let destructive = matches!(
+        name,
+        "loop_cancel_task"
+            | "loop_memory_delete"
+            | "loop_exec"
+            | "loop_exec_stop"
+            | "loop_send_input"
+    );
+    let idempotent = read_only_query
+        || matches!(
+            name,
+            "loop_cancel_task"
+                | "loop_rename_task"
+                | "loop_exec_stop"
+                | "loop_memory_edit"
+                | "loop_memory_delete"
+                | "loop_memory_restore"
+                | "loop_memory_sync"
+                | "loop_cruise_config"
+                | "loop_cruise_decide"
+        );
+    let open_world = matches!(
+        name,
+        "loop_submit_task"
+            | "loop_resolve_workspace"
+            | "loop_send_input"
+            | "loop_exec"
+            | "loop_supervisor_triage"
+            | "loop_supervisor_run"
+            | "loop_supervisor_supervise"
+            | "loop_supervisor_usage"
+            | "loop_supervisor_route"
+            | "loop_memory_write"
+            | "loop_memory_edit"
+            | "loop_memory_delete"
+            | "loop_memory_restore"
+            | "loop_memory_sync"
+            | "loop_memory_learn"
+            | "loop_cruise_run"
+    );
+    json!({
+        "readOnlyHint": read_only_query,
+        "destructiveHint": if read_only_query { false } else { destructive },
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
+}
+
+fn ensure_tool_annotations(tools: &mut [Value]) {
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or("").to_owned();
+        let defaults = default_tool_annotations(&name);
+        let Some(tool_obj) = tool.as_object_mut() else {
+            continue;
+        };
+        let entry = tool_obj
+            .entry("annotations")
+            .or_insert_with(|| defaults.clone());
+        if !entry.is_object() {
+            *entry = defaults.clone();
+        }
+        if let (Some(ann), Some(def_obj)) = (entry.as_object_mut(), defaults.as_object()) {
+            for (k, v) in def_obj {
+                ann.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            // Enforce invariant: read-only query tools always carry readOnlyHint=true,
+            // destructiveHint=false; write tools always carry readOnlyHint=false.
+            if def_obj.get("readOnlyHint") == Some(&json!(true)) {
+                ann.insert("readOnlyHint".into(), json!(true));
+                ann.insert("destructiveHint".into(), json!(false));
+            } else {
+                ann.insert("readOnlyHint".into(), json!(false));
+            }
+        }
+    }
 }
 
 /// Wrap a tool payload in the MCP `tools/call` result envelope.
@@ -2026,7 +2173,24 @@ where
     }
 }
 
-fn handle(surface: &Surface, registry: &Value, request: Value) -> Option<Value> {
+pub(crate) fn handle(surface: &Surface, registry: &Value, request: Value) -> Option<Value> {
+    let remote = registry
+        .get("remote_safe_profile")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    handle_with_mode(surface, registry, request, remote)
+}
+
+pub(crate) fn handle_remote(surface: &Surface, registry: &Value, request: Value) -> Option<Value> {
+    handle_with_mode(surface, registry, request, true)
+}
+
+fn handle_with_mode(
+    surface: &Surface,
+    registry: &Value,
+    request: Value,
+    remote: bool,
+) -> Option<Value> {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request["method"].as_str().unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(json!({}));
@@ -2051,7 +2215,7 @@ fn handle(surface: &Surface, registry: &Value, request: Value) -> Option<Value> 
                 }
             }))
         }
-        "notifications/initialized" | "notifications/cancelled" => None,
+        m if m.starts_with("notifications/") => None,
         "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
@@ -2060,8 +2224,42 @@ fn handle(surface: &Surface, registry: &Value, request: Value) -> Option<Value> 
         })),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
+            if remote {
+                if is_remote_blocked_tool(name) {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": tool_result(
+                            json!({
+                                "error_code": "REMOTE_TOOL_FORBIDDEN",
+                                "read_only": true,
+                                "retry_required": false
+                            }),
+                            true,
+                        ),
+                    }));
+                }
+                if !is_remote_safe_tool(name) {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": tool_result(
+                            json!({
+                                "error_code": "TOOL_NOT_FOUND",
+                                "read_only": true,
+                                "retry_required": false
+                            }),
+                            true,
+                        ),
+                    }));
+                }
+            }
             let raw_args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let arguments = clamp_stdio_sync_wait(name, raw_args);
+            let arguments = if remote {
+                clamp_remote_sync_wait(name, raw_args)
+            } else {
+                clamp_stdio_sync_wait(name, raw_args)
+            };
             Some(match surface.invoke(name, &arguments) {
                 Ok(value) => json!({
                     "jsonrpc": "2.0",
@@ -2084,6 +2282,27 @@ fn handle(surface: &Surface, registry: &Value, request: Value) -> Option<Value> 
             "error": {"code": -32601, "message": format!("method not found: {other}")},
         })),
     }
+}
+
+pub(crate) fn clamp_remote_sync_wait(name: &str, mut arguments: Value) -> Value {
+    let Some(obj) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    if name == "loop_wait_task" {
+        match obj.get("timeout_s") {
+            None | Some(Value::Null) => {
+                obj.insert("timeout_s".into(), json!(REMOTE_MAX_WAIT_TASK_SECS));
+            }
+            Some(val) => {
+                if let Some(secs) = val.as_u64()
+                    && secs > REMOTE_MAX_WAIT_TASK_SECS
+                {
+                    obj.insert("timeout_s".into(), json!(REMOTE_MAX_WAIT_TASK_SECS));
+                }
+            }
+        }
+    }
+    arguments
 }
 
 const STDIO_MAX_SYNC_WAIT_MS: u64 = 18_000;
@@ -3093,5 +3312,165 @@ esac
             json!({ "task_ref": "tsk_0123456789abcdef01234567", "timeout_s": 0 }),
         );
         assert_eq!(zero_wait["timeout_s"], 0);
+    }
+
+    #[test]
+    fn all_registry_tools_carry_complete_mcp_annotations() {
+        let reg = registry();
+        let tools = reg["tools"].as_array().unwrap();
+        assert!(!tools.is_empty());
+
+        let expected_read_only = [
+            "loop_resolve_workspace",
+            "loop_list_tasks",
+            "loop_get_task",
+            "loop_get_events",
+            "loop_wait_task",
+            "loop_peek_pane",
+            "loop_engine_status",
+            "loop_exec_read",
+            "loop_supervisor_triage",
+            "loop_supervisor_usage",
+            "loop_supervisor_route",
+            "loop_supervisor_escalate",
+            "loop_memory_read",
+            "loop_memory_prompt_preview",
+            "loop_cruise_list",
+        ];
+
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let ann = tool["annotations"]
+                .as_object()
+                .unwrap_or_else(|| panic!("tool {name} missing annotations"));
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    ann.get(key).and_then(Value::as_bool).is_some(),
+                    "tool {name} missing boolean annotation {key}"
+                );
+            }
+            if expected_read_only.contains(&name) {
+                assert_eq!(
+                    ann["readOnlyHint"],
+                    json!(true),
+                    "read-only tool {name} must set readOnlyHint=true"
+                );
+                assert_eq!(
+                    ann["destructiveHint"],
+                    json!(false),
+                    "read-only tool {name} must set destructiveHint=false"
+                );
+            } else {
+                assert_eq!(
+                    ann["readOnlyHint"],
+                    json!(false),
+                    "mutating tool {name} must set readOnlyHint=false"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remote_safe_profile_strips_exec_tools_and_clamps_wait_to_12s() {
+        let remote = remote_registry();
+        assert_eq!(remote["remote_safe_profile"], true);
+        let tools = remote["tools"].as_array().unwrap();
+        for blocked in [
+            "loop_exec",
+            "loop_exec_read",
+            "loop_exec_stop",
+            "loop_supervisor_run",
+            "loop_supervisor_supervise",
+            "loop_ask_user",
+        ] {
+            assert!(
+                !tools.iter().any(|t| t["name"].as_str() == Some(blocked)),
+                "remote_registry must exclude {blocked}"
+            );
+        }
+        let wait_tool = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some("loop_wait_task"))
+            .unwrap();
+        assert_eq!(
+            wait_tool["inputSchema"]["properties"]["timeout_s"]["default"],
+            json!(12)
+        );
+        assert_eq!(wait_tool["annotations"]["readOnlyHint"], json!(true));
+
+        // Remote wait clamping enforces <= 12s regardless of omitted or oversized timeout_s.
+        assert_eq!(
+            clamp_remote_sync_wait("loop_wait_task", json!({"task_ref": "tsk_1"}))["timeout_s"],
+            json!(12)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait(
+                "loop_wait_task",
+                json!({"task_ref": "tsk_1", "timeout_s": 60})
+            )["timeout_s"],
+            json!(12)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait(
+                "loop_wait_task",
+                json!({"task_ref": "tsk_1", "timeout_s": 5})
+            )["timeout_s"],
+            json!(5)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait(
+                "loop_wait_task",
+                json!({"task_ref": "tsk_1", "timeout_s": 0})
+            )["timeout_s"],
+            json!(0)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("remote_profile.sqlite3")).unwrap());
+        let surface = Surface::new(store).without_exec_socket();
+
+        for blocked in [
+            "loop_exec",
+            "loop_exec_read",
+            "loop_exec_stop",
+            "loop_supervisor_run",
+            "loop_supervisor_supervise",
+            "loop_ask_user",
+        ] {
+            let resp = handle(
+                &surface,
+                &remote,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": blocked,
+                        "arguments": {"command": "echo should-not-run"}
+                    }
+                }),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], true);
+            assert_eq!(
+                resp["result"]["structuredContent"]["error_code"],
+                "REMOTE_TOOL_FORBIDDEN"
+            );
+        }
+
+        // Notifications return None so Streamable HTTP responds with 202 Accepted.
+        assert!(
+            handle(
+                &surface,
+                &remote,
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            )
+            .is_none()
+        );
     }
 }
