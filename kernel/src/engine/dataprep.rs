@@ -5,7 +5,7 @@
 //! - Scans `/hot/orion-data/{meta,raw,parquet,tape-cache}` (including `/hot/orion-data/canonical/`) for sealed hot datasets.
 //! - Defaults to the unified `/hot/orion-data/canonical/` hot pool: stages each window in an isolated temp dir,
 //!   runs `stage → gaps → convert → qa → seal → hft-replay prep`, then hardlink-merges into `canonical/`,
-//!   enforces rolling retention (`raw` 7d / `parquet` 30d / `tape` 30d / `scratch` 7d), and refreshes `manifest.json`.
+//!   enforces rolling retention (`raw` 14d / `parquet` 30d / `tape` 30d / `scratch` 7d), and refreshes `manifest.json`.
 //! - Manages the single daily UTC incremental systemd user timer (`orion-dataprep-daily.timer`) on Linux.
 
 use crate::engine::model;
@@ -27,7 +27,7 @@ const DEFAULT_COLD_ROOT: &str = "/cold/orion-market-data/v2-multi-venue";
 const DEFAULT_HOT_ROOT: &str = "/hot/orion-data";
 const CANONICAL_DATASET_ID: &str = "canonical";
 
-const RETENTION_RAW_DAYS: i64 = 7;
+const RETENTION_RAW_DAYS: i64 = 14;
 const RETENTION_PARQUET_DAYS: i64 = 30;
 const RETENTION_TAPE_DAYS: i64 = 30;
 const RETENTION_SCRATCH_DAYS: u64 = 7;
@@ -1665,12 +1665,16 @@ mod tests {
         let hot = dir.path();
         let stage = hot.join("tmp/_stage_dp_test");
 
-        // Pre-populate an expired raw date (2026-12-01) and a retained raw date (2026-12-09).
-        let old_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-01");
+        // Pre-populate an expired raw date (2026-11-25, >14d), a 10d-old raw date (2026-12-02,
+        // retained under 14d raw TTL), and a recent raw date (2026-12-09).
+        let old_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-11-25");
+        let keep_10d_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-02");
         let keep_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-09");
         fs::create_dir_all(&old_raw).unwrap();
+        fs::create_dir_all(&keep_10d_raw).unwrap();
         fs::create_dir_all(&keep_raw).unwrap();
         fs::write(old_raw.join("00.bin"), b"old").unwrap();
+        fs::write(keep_10d_raw.join("00.bin"), b"keep-10d").unwrap();
         fs::write(keep_raw.join("00.bin"), b"keep").unwrap();
 
         // Stage a fresh day (2026-12-11) into temp staging dir.
@@ -1699,8 +1703,9 @@ mod tests {
         )
         .unwrap();
         assert!(msg.contains("canonical/2026-12-11"));
-        assert!(!old_raw.exists(), "expired raw date should be pruned");
-        assert!(keep_raw.exists(), "within-7d raw date should remain");
+        assert!(!old_raw.exists(), "expired (>14d) raw date should be pruned");
+        assert!(keep_10d_raw.exists(), "within-14d raw date (10d) should remain");
+        assert!(keep_raw.exists(), "within-14d raw date (3d) should remain");
         assert!(hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-11/00.bin").is_file());
         assert!(hot.join("canonical/parquet/2026-12-11/data.parquet").is_file());
         assert!(hot.join("canonical/tape/2026-12-11/BTC.tape").is_file());
