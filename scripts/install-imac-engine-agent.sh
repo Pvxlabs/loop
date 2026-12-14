@@ -8,6 +8,61 @@
 
 set -euo pipefail
 
+USE_INSTALLED=0
+PUSH_AIR=0
+BUILD_FIRST=0
+RESTART_REMOTE=1
+AIR_HOST="${AIR_HOST:-air}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --use-installed)
+            USE_INSTALLED=1
+            shift
+            ;;
+        --push-air)
+            PUSH_AIR=1
+            shift
+            ;;
+        --build)
+            BUILD_FIRST=1
+            shift
+            ;;
+        --host)
+            [[ $# -ge 2 ]] || { echo "ERROR: --host requires an argument" >&2; exit 2; }
+            AIR_HOST="$2"
+            shift 2
+            ;;
+        --no-restart)
+            RESTART_REMOTE=0
+            shift
+            ;;
+        -h|--help)
+            cat <<'USAGE'
+Usage: install-imac-engine-agent.sh [OPTIONS]
+
+Default (no flags):
+  Install release binaries from kernel/target/release/ into ~/.local/bin,
+  update LaunchAgent plist, restart com.pvxlabs.loop-engine, and sync Gemini MCP schemas.
+
+Options:
+  --use-installed   Skip copying from kernel/target/release and use binaries already in ~/.local/bin
+                    (allows running standalone from ~/.local/bin without a local repo checkout)
+  --push-air        Push 5 Apple Silicon release binaries + this script from iMac to Air,
+                    then restart Air's loop-engine remotely via --use-installed
+  --build           With --push-air (or local install), run cargo build --release first
+  --host TARGET     SSH host target for --push-air (default: $AIR_HOST or "air")
+  --no-restart      With --push-air, push binaries & backup script only without restarting Air
+USAGE
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_DIR="$HOME/.local/bin"
 DATA_DIR="$HOME/.local/share/loop"
@@ -18,19 +73,70 @@ UID_NUM="$(id -u)"
 
 mkdir -p "$BIN_DIR" "$DATA_DIR" "$AGENT_DIR"
 
-echo "==> 1. Installing release binaries into $BIN_DIR"
-for bin in loop-engine loop-mcp loop-supervisor loop-job loop-ask; do
-    SRC="$REPO_ROOT/kernel/target/release/$bin"
-    if [[ ! -x "$SRC" ]]; then
-        echo "ERROR: missing release binary $SRC"
-        echo "Run: cargo build --release --manifest-path $REPO_ROOT/kernel/Cargo.toml --bin loop-engine --bin loop-mcp --bin loop-supervisor --bin loop-job --bin loop-ask"
-        exit 1
+BINS=(loop-engine loop-mcp loop-supervisor loop-job loop-ask)
+
+if [[ "$BUILD_FIRST" -eq 1 ]]; then
+    echo "==> 0. Building Apple Silicon release binaries on $(/bin/hostname -s 2>/dev/null || hostname)"
+    cargo build --release --manifest-path "$REPO_ROOT/kernel/Cargo.toml"         --bin loop-engine --bin loop-mcp --bin loop-supervisor --bin loop-job --bin loop-ask
+fi
+
+if [[ "$PUSH_AIR" -eq 1 ]]; then
+    RELEASE_DIR="$REPO_ROOT/kernel/target/release"
+    SELF_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+    for bin in "${BINS[@]}"; do
+        if [[ ! -x "$RELEASE_DIR/$bin" ]]; then
+            echo "ERROR: missing release binary $RELEASE_DIR/$bin" >&2
+            echo "Re-run with --build or run: cargo build --release --manifest-path $REPO_ROOT/kernel/Cargo.toml --bin loop-engine --bin loop-mcp --bin loop-supervisor --bin loop-job --bin loop-ask" >&2
+            exit 1
+        fi
+    done
+
+    echo "==> 1. Verifying SSH connectivity to $AIR_HOST"
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$AIR_HOST" 'mkdir -p ~/.local/bin'
+
+    echo "==> 2. Pushing 5 release binaries + standalone backup script to $AIR_HOST:~/.local/bin/"
+    for bin in "${BINS[@]}"; do
+        scp -q "$RELEASE_DIR/$bin" "$AIR_HOST:~/.local/bin/$bin.new"
+    done
+    scp -q "$SELF_PATH" "$AIR_HOST:~/.local/bin/install-imac-engine-agent.sh.new"
+
+    ssh "$AIR_HOST" 'set -eu; for b in loop-engine loop-mcp loop-supervisor loop-job loop-ask; do chmod 755 "$HOME/.local/bin/$b.new"; mv "$HOME/.local/bin/$b.new" "$HOME/.local/bin/$b"; done; chmod 755 "$HOME/.local/bin/install-imac-engine-agent.sh.new"; mv "$HOME/.local/bin/install-imac-engine-agent.sh.new" "$HOME/.local/bin/install-imac-engine-agent.sh"'
+    echo "    atomically updated binaries and ~/.local/bin/install-imac-engine-agent.sh on $AIR_HOST"
+
+    if [[ "$RESTART_REMOTE" -eq 1 ]]; then
+        echo "==> 3. Restarting loop-engine & syncing MCP schemas on $AIR_HOST"
+        ssh "$AIR_HOST" '"$HOME/.local/bin/install-imac-engine-agent.sh" --use-installed'
+    else
+        echo "==> 3. Skipped remote restart (--no-restart); run on $AIR_HOST when ready:"
+        echo "    ~/.local/bin/install-imac-engine-agent.sh --use-installed"
     fi
-    cp "$SRC" "$BIN_DIR/$bin.new"
-    chmod 755 "$BIN_DIR/$bin.new"
-    mv "$BIN_DIR/$bin.new" "$BIN_DIR/$bin"
-    echo "    installed $BIN_DIR/$bin"
-done
+    exit 0
+fi
+
+if [[ "$USE_INSTALLED" -eq 1 ]]; then
+    echo "==> 1. Verifying pre-installed binaries in $BIN_DIR"
+    for bin in "${BINS[@]}"; do
+        if [[ ! -x "$BIN_DIR/$bin" ]]; then
+            echo "ERROR: missing executable $BIN_DIR/$bin" >&2
+            exit 1
+        fi
+        echo "    verified $BIN_DIR/$bin"
+    done
+else
+    echo "==> 1. Installing release binaries into $BIN_DIR"
+    for bin in "${BINS[@]}"; do
+        SRC="$REPO_ROOT/kernel/target/release/$bin"
+        if [[ ! -x "$SRC" ]]; then
+            echo "ERROR: missing release binary $SRC"
+            echo "Run: cargo build --release --manifest-path $REPO_ROOT/kernel/Cargo.toml --bin loop-engine --bin loop-mcp --bin loop-supervisor --bin loop-job --bin loop-ask"
+            exit 1
+        fi
+        cp "$SRC" "$BIN_DIR/$bin.new"
+        chmod 755 "$BIN_DIR/$bin.new"
+        mv "$BIN_DIR/$bin.new" "$BIN_DIR/$bin"
+        echo "    installed $BIN_DIR/$bin"
+    done
+fi
 
 echo "==> 1b. Ensuring AGY hook config in $HOME/.gemini/config/hooks.json"
 HOOKS_DIR="$HOME/.gemini/config"
