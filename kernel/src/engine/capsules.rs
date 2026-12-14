@@ -63,6 +63,11 @@ fn acquire_capsule_write_lock(root: &Path) -> Result<CapsuleWriteGuard> {
 const JEV_MATCH_CONFIDENCE: f64 = 0.65;
 const HEURISTIC_MATCH_THRESHOLD: usize = 30;
 const NEW_DOMAIN_CHOICE: &str = "__new_domain__";
+const CAPSULE_TOMBSTONES_FILE: &str = ".tombstones.json";
+
+fn is_builtin_capsule_id(slug: &str) -> bool {
+    matches!(slug, "strategy-dev" | "loop-dev" | "infra-ops")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -614,6 +619,13 @@ pub fn list_capsules(root: &Path) -> Result<Vec<MemoryCapsule>> {
         if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -836,7 +848,8 @@ pub fn upsert_capsule(root: &Path, input: MemoryCapsule) -> Result<MemoryCapsule
     Ok(capsule)
 }
 
-/// Delete a non-builtin Memory Capsule `<id>.json` from disk.
+/// Delete a non-builtin Memory Capsule `<id>.json` from disk and record an LWW tombstone
+/// in `<root>/.tombstones.json` so cross-host sync never resurrects older copies.
 pub fn delete_capsule(root: &Path, id: &str) -> Result<()> {
     let slug = sanitize_capsule_slug(id);
     if slug.is_empty() {
@@ -854,7 +867,71 @@ pub fn delete_capsule(root: &Path, id: &str) -> Result<()> {
     if path.is_file() {
         fs::remove_file(&path).map_err(|e| format!("CAPSULE_DELETE:{e}"))?;
     }
+    let mut tombstones = load_capsule_tombstones_unlocked(root);
+    let deleted_at = model::now();
+    tombstones
+        .entry(slug)
+        .and_modify(|prev| {
+            if deleted_at.as_str() > prev.as_str() {
+                *prev = deleted_at.clone();
+            }
+        })
+        .or_insert(deleted_at);
+    save_capsule_tombstones_unlocked(root, &tombstones)?;
     Ok(())
+}
+
+fn tombstones_file_path(root: &Path) -> PathBuf {
+    root.join(CAPSULE_TOMBSTONES_FILE)
+}
+
+fn sanitize_tombstones_map(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (slug, ts) in raw {
+        let clean_slug = sanitize_capsule_slug(slug);
+        let clean_ts = ts.trim();
+        if clean_slug.is_empty()
+            || clean_slug != slug.as_str()
+            || clean_ts.is_empty()
+            || is_builtin_capsule_id(&clean_slug)
+        {
+            continue;
+        }
+        out.entry(clean_slug)
+            .and_modify(|existing: &mut String| {
+                if clean_ts > existing.as_str() {
+                    *existing = clean_ts.to_owned();
+                }
+            })
+            .or_insert_with(|| clean_ts.to_owned());
+    }
+    out
+}
+
+/// Read the local non-builtin capsule LWW tombstones (`slug -> deleted_at`).
+pub fn load_capsule_tombstones(root: &Path) -> BTreeMap<String, String> {
+    load_capsule_tombstones_unlocked(root)
+}
+
+fn load_capsule_tombstones_unlocked(root: &Path) -> BTreeMap<String, String> {
+    let path = tombstones_file_path(root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw) else {
+        return BTreeMap::new();
+    };
+    sanitize_tombstones_map(&parsed)
+}
+
+fn save_capsule_tombstones_unlocked(
+    root: &Path,
+    tombstones: &BTreeMap<String, String>,
+) -> Result<()> {
+    let path = tombstones_file_path(root);
+    let json = serde_json::to_string_pretty(tombstones)
+        .map_err(|e| format!("CAPSULE_TOMBSTONES_ENCODE:{e}"))?;
+    write_atomic(&path, &format!("{json}\n"))
 }
 
 pub fn load_capsule(root: &Path, id: &str) -> Result<Option<MemoryCapsule>> {
@@ -896,6 +973,14 @@ fn save_capsule_unlocked(root: &Path, capsule: &MemoryCapsule) -> Result<PathBuf
     let json =
         serde_json::to_string_pretty(&normalized).map_err(|e| format!("CAPSULE_ENCODE:{e}"))?;
     write_atomic(&path, &format!("{json}\n"))?;
+    let mut tombstones = load_capsule_tombstones_unlocked(root);
+    if let Some(deleted_at) = tombstones.get(&slug)
+        && (normalized.origin == CapsuleOrigin::Builtin
+            || normalized.updated_at.as_str() > deleted_at.as_str())
+    {
+        tombstones.remove(&slug);
+        save_capsule_tombstones_unlocked(root, &tombstones)?;
+    }
     Ok(path)
 }
 
@@ -957,6 +1042,30 @@ pub fn resolve_capsule_for_prompt(
     workspace: Option<&Path>,
     allow_jev: bool,
 ) -> Result<CapsuleResolution> {
+    resolve_capsule_internal(capsules_root, capsule_id, prompt, workspace, allow_jev, true)
+}
+
+/// Resolve a candidate Memory Capsule for direct skill learning without prematurely
+/// writing a new `auto` capsule or incrementing `use_count` on disk. Call
+/// `commit_learned_capsule_skills` once planning succeeds with non-empty skills.
+pub fn resolve_capsule_for_learning(
+    capsules_root: &Path,
+    capsule_id: Option<&str>,
+    prompt: &str,
+    workspace: Option<&Path>,
+    allow_jev: bool,
+) -> Result<CapsuleResolution> {
+    resolve_capsule_internal(capsules_root, capsule_id, prompt, workspace, allow_jev, false)
+}
+
+fn resolve_capsule_internal(
+    capsules_root: &Path,
+    capsule_id: Option<&str>,
+    prompt: &str,
+    workspace: Option<&Path>,
+    allow_jev: bool,
+    persist: bool,
+) -> Result<CapsuleResolution> {
     let capsules = ensure_builtin_capsules(capsules_root)?;
     let requested = capsule_id.map(str::trim).filter(|s| !s.is_empty());
 
@@ -975,10 +1084,14 @@ pub fn resolve_capsule_for_prompt(
                 .into_iter()
                 .find(|c| c.id == slug || c.id.eq_ignore_ascii_case(req))
                 .ok_or_else(|| "CAPSULE_NOT_FOUND".to_owned())?;
-            let updated = bump_capsule_usage(capsules_root, matched)?;
+            let resolved = if persist {
+                bump_capsule_usage(capsules_root, matched)?
+            } else {
+                matched
+            };
             return Ok(CapsuleResolution {
                 mode: "explicit".to_owned(),
-                capsule: Some(updated),
+                capsule: Some(resolved),
                 confidence: 1.0,
                 reason: format!("explicit capsule '{req}'"),
             });
@@ -1009,10 +1122,14 @@ pub fn resolve_capsule_for_prompt(
                     } => {
                         // Guard against JEV shoehorning a brand-new repository into an old capsule.
                         if !ws_is_concrete_unknown_repo || heuristic.is_some() {
-                            let updated = bump_capsule_usage(capsules_root, capsule)?;
+                            let resolved = if persist {
+                                bump_capsule_usage(capsules_root, capsule)?
+                            } else {
+                                capsule
+                            };
                             return Ok(CapsuleResolution {
                                 mode: "jev_matched".to_owned(),
-                                capsule: Some(updated),
+                                capsule: Some(resolved),
                                 confidence,
                                 reason: format!(
                                     "JEV matched capsule (confidence={confidence:.2}, {elapsed_ms}ms)"
@@ -1028,18 +1145,25 @@ pub fn resolve_capsule_for_prompt(
                             && score >= HEURISTIC_MATCH_THRESHOLD + 25
                             && !ws_is_concrete_unknown_repo
                         {
-                            let updated = bump_capsule_usage(capsules_root, best)?;
+                            let resolved = if persist {
+                                bump_capsule_usage(capsules_root, best)?
+                            } else {
+                                best
+                            };
                             return Ok(CapsuleResolution {
                                 mode: "heuristic_matched".to_owned(),
-                                capsule: Some(updated),
+                                capsule: Some(resolved),
                                 confidence: ((score as f64) / 100.0).min(0.99),
                                 reason: format!(
                                     "strong heuristic override over JEV new_domain (score={score})"
                                 ),
                             });
                         }
-                        let incubated =
-                            incubate_capsule(capsules_root, &capsules, prompt, workspace)?;
+                        let incubated = if persist {
+                            incubate_capsule(capsules_root, &capsules, prompt, workspace)?
+                        } else {
+                            build_incubated_capsule_candidate(&capsules, prompt, workspace)
+                        };
                         return Ok(CapsuleResolution {
                             mode: "auto_incubated".to_owned(),
                             capsule: Some(incubated),
@@ -1058,17 +1182,25 @@ pub fn resolve_capsule_for_prompt(
         && (!ws_is_concrete_unknown_repo || score >= HEURISTIC_MATCH_THRESHOLD + 40)
     {
         let confidence = ((score as f64) / 100.0).clamp(0.6, 0.99);
-        let updated = bump_capsule_usage(capsules_root, best)?;
+        let resolved = if persist {
+            bump_capsule_usage(capsules_root, best)?
+        } else {
+            best
+        };
         return Ok(CapsuleResolution {
             mode: "heuristic_matched".to_owned(),
-            capsule: Some(updated),
+            capsule: Some(resolved),
             confidence,
             reason: format!("matched capsule heuristics (score={score})"),
         });
     }
 
     // Miss on all existing capsules -> auto-incubate a clean domain capsule.
-    let incubated = incubate_capsule(capsules_root, &capsules, prompt, workspace)?;
+    let incubated = if persist {
+        incubate_capsule(capsules_root, &capsules, prompt, workspace)?
+    } else {
+        build_incubated_capsule_candidate(&capsules, prompt, workspace)
+    };
     Ok(CapsuleResolution {
         mode: "auto_incubated".to_owned(),
         capsule: Some(incubated),
@@ -1316,6 +1448,50 @@ fn best_heuristic_match(
     best
 }
 
+/// Build an in-memory `origin = "auto"` capsule candidate for a previously unseen
+/// repository or domain without writing to disk.
+fn build_incubated_capsule_candidate(
+    existing: &[MemoryCapsule],
+    prompt: &str,
+    workspace: Option<&Path>,
+) -> MemoryCapsule {
+    let (base_slug, display_name, repos, mem_projects, keywords) =
+        derive_auto_capsule_identity(prompt, workspace);
+
+    let existing_ids: BTreeSet<&str> = existing.iter().map(|c| c.id.as_str()).collect();
+    let slug = if !existing_ids.contains(base_slug.as_str()) {
+        base_slug
+    } else {
+        // Collision with an unrelated existing capsule slug: disambiguate cleanly.
+        let suffix = &model::sha(prompt.as_bytes())[..4];
+        let candidate = sanitize_capsule_slug(&format!("{base_slug}-{suffix}"));
+        if candidate.is_empty() {
+            format!("auto-{suffix}")
+        } else {
+            candidate
+        }
+    };
+
+    MemoryCapsule {
+        id: slug,
+        name: display_name.clone(),
+        icon: "sparkles".to_owned(),
+        origin: CapsuleOrigin::Auto,
+        description: format!("自动孵化的领域记忆体：{}", display_name),
+        repos,
+        memory_projects: mem_projects,
+        mcps: Vec::new(),
+        skills_and_runbooks: Vec::new(),
+        routing_hint: String::new(),
+        keywords,
+        use_count: 1,
+        updated_at: model::now(),
+        preference_signals: CapsulePreferences::default(),
+        external_sources: Vec::new(),
+        learned_skills: Vec::new(),
+    }
+}
+
 /// Auto-incubate a fresh `origin = "auto"` capsule for a previously unseen
 /// repository or domain, persisting `<capsules_root>/<slug>.json`.
 fn incubate_capsule(
@@ -1324,8 +1500,7 @@ fn incubate_capsule(
     prompt: &str,
     workspace: Option<&Path>,
 ) -> Result<MemoryCapsule> {
-    let (base_slug, display_name, repos, mem_projects, keywords) =
-        derive_auto_capsule_identity(prompt, workspace);
+    let (base_slug, _, _, _, _) = derive_auto_capsule_identity(prompt, workspace);
 
     let _lock = acquire_capsule_write_lock(capsules_root)?;
     let existing = list_capsules(capsules_root)?;
@@ -1343,47 +1518,39 @@ fn incubate_capsule(
         return Ok(concurrent);
     }
 
-    let existing_ids: BTreeSet<&str> = existing.iter().map(|c| c.id.as_str()).collect();
-    let slug = if !existing_ids.contains(base_slug.as_str()) {
-        base_slug
-    } else {
-        // Collision with an unrelated existing capsule slug: disambiguate cleanly.
-        let suffix = &model::sha(prompt.as_bytes())[..4];
-        let candidate = sanitize_capsule_slug(&format!("{base_slug}-{suffix}"));
-        if candidate.is_empty() {
-            format!("auto-{suffix}")
-        } else {
-            candidate
-        }
-    };
-
-    let capsule = MemoryCapsule {
-        id: slug.clone(),
-        name: display_name.clone(),
-        icon: "sparkles".to_owned(),
-        origin: CapsuleOrigin::Auto,
-        description: format!("自动孵化的领域记忆体：{}", display_name),
-        repos,
-        memory_projects: mem_projects,
-        mcps: Vec::new(),
-        skills_and_runbooks: Vec::new(),
-        routing_hint: String::new(),
-        keywords,
-        use_count: 1,
-        updated_at: model::now(),
-        preference_signals: CapsulePreferences::default(),
-        external_sources: Vec::new(),
-        learned_skills: Vec::new(),
-    };
+    let capsule = build_incubated_capsule_candidate(&existing, prompt, workspace);
     save_capsule_unlocked(capsules_root, &capsule)?;
     Ok(capsule)
+}
+
+fn is_synthetic_bracket_header_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) || trimmed.len() < 3 {
+        return false;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    !inner.is_empty() && !inner.contains('[') && !inner.contains(']')
+}
+
+fn strip_leading_synthetic_headers(prompt: &str) -> String {
+    let mut lines = prompt.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_synthetic_bracket_header_line(trimmed) {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn derive_auto_capsule_identity(
     prompt: &str,
     workspace: Option<&Path>,
 ) -> (String, String, Vec<String>, Vec<String>, Vec<String>) {
-    let extracted = workspace_memory::extract_keywords(prompt);
+    let cleaned_prompt = strip_leading_synthetic_headers(prompt);
+    let extracted = workspace_memory::extract_keywords(&cleaned_prompt);
 
     if let Some(repo_name) = workspace_repo_name(workspace) {
         let mut slug = sanitize_capsule_slug(&repo_name);
@@ -1421,11 +1588,16 @@ fn derive_auto_capsule_identity(
         String::new()
     };
     if slug.is_empty() {
-        let short = &model::sha(prompt.as_bytes())[..6];
+        let hash_source = if cleaned_prompt.is_empty() {
+            prompt
+        } else {
+            cleaned_prompt.as_str()
+        };
+        let short = &model::sha(hash_source.as_bytes())[..6];
         slug = format!("domain-{short}");
     }
 
-    let display_name = derive_short_domain_name(prompt, &ascii_terms, &slug);
+    let display_name = derive_short_domain_name(&cleaned_prompt, &ascii_terms, &slug);
     let keywords: Vec<String> = extracted
         .into_iter()
         .map(|k| k.to_ascii_lowercase())
@@ -1439,7 +1611,7 @@ fn derive_short_domain_name(prompt: &str, ascii_terms: &[String], fallback_slug:
     let first_line = prompt
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.is_empty() && !is_synthetic_bracket_header_line(l))
         .unwrap_or("");
     let cleaned = first_line
         .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '*' | '-' | '>' | '`'))
@@ -1827,6 +1999,69 @@ pub fn replace_capsule_skills(
     let mut cap = load_capsule_unlocked(root, capsule_id)?
         .ok_or_else(|| format!("CAPSULE_NOT_FOUND:{capsule_id}"))?;
     cap.learned_skills = normalize_skill_list(skills);
+    cap.sync_legacy_skills_from_learned();
+    cap.updated_at = model::now();
+    save_capsule_unlocked(root, &cap)?;
+    Ok(cap)
+}
+
+/// Atomically persist learned skills for a candidate capsule returned by
+/// `resolve_capsule_for_learning`: creates a new `auto` capsule on disk only now
+/// (avoiding empty shells on planner failure), or bumps `use_count` and updates
+/// skills on an existing capsule.
+pub fn commit_learned_capsule_skills(
+    root: &Path,
+    candidate: &MemoryCapsule,
+    is_new_auto: bool,
+    skills: Vec<CapsuleSkill>,
+) -> Result<MemoryCapsule> {
+    let normalized_skills = normalize_skill_list(skills);
+    if normalized_skills.is_empty() {
+        return Err("LEARN_SKILL_EMPTY_RESULT".into());
+    }
+    let _lock = acquire_capsule_write_lock(root)?;
+    let _ = ensure_builtin_capsules_unlocked(root)?;
+    let mut cap = if let Some(existing) = load_capsule_unlocked(root, &candidate.id)? {
+        if is_new_auto {
+            let same_repo = !candidate.repos.is_empty()
+                && existing.repos.iter().any(|r| {
+                    candidate
+                        .repos
+                        .iter()
+                        .any(|cr| r.eq_ignore_ascii_case(cr))
+                });
+            if same_repo {
+                let mut c = existing;
+                c.use_count = c.use_count.saturating_add(1);
+                c
+            } else {
+                let all = list_capsules(root)?;
+                let existing_ids: BTreeSet<&str> = all.iter().map(|c| c.id.as_str()).collect();
+                let mut fresh = candidate.clone();
+                let suffix =
+                    &model::sha(format!("{}:{}", candidate.id, candidate.name).as_bytes())[..4];
+                let mut slug = sanitize_capsule_slug(&format!("{}-{suffix}", candidate.id));
+                if slug.is_empty() || existing_ids.contains(slug.as_str()) {
+                    slug = format!("auto-{}", &model::sha(model::now().as_bytes())[..6]);
+                }
+                fresh.id = slug;
+                fresh.use_count = fresh.use_count.max(1);
+                fresh
+            }
+        } else {
+            let mut c = existing;
+            c.use_count = c.use_count.saturating_add(1);
+            c
+        }
+    } else if is_new_auto {
+        let mut fresh = candidate.clone();
+        fresh.use_count = fresh.use_count.max(1);
+        fresh
+    } else {
+        return Err(format!("CAPSULE_NOT_FOUND:{}", candidate.id));
+    };
+
+    cap.learned_skills = normalized_skills;
     cap.sync_legacy_skills_from_learned();
     cap.updated_at = model::now();
     save_capsule_unlocked(root, &cap)?;
@@ -2283,8 +2518,38 @@ pub fn merge_capsule_map_locked(
     root: &Path,
     incoming: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
+    let (merged_map, _) =
+        merge_capsule_map_with_tombstones_locked(root, incoming, &BTreeMap::new())?;
+    Ok(merged_map)
+}
+
+/// Atomically merge incoming capsule documents and LWW deletion tombstones under
+/// `<root>/.sync.lock`, returning `(merged_capsule_map, merged_tombstones)`.
+///
+/// For non-builtin capsules:
+/// - If `cap.updated_at <= deleted_at`, the capsule is suppressed from the merged map and
+///   physically deleted from `root` if present.
+/// - If `cap.updated_at > deleted_at`, the newer capsule wins and the stale tombstone is removed.
+/// Builtin capsules (`origin == Builtin`) are never suppressed by tombstones.
+pub fn merge_capsule_map_with_tombstones_locked(
+    root: &Path,
+    incoming: &BTreeMap<String, String>,
+    incoming_tombstones: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
     let _lock = acquire_capsule_write_lock(root)?;
     let mut disk_map = collect_local_capsules(root);
+    let local_tombstones = load_capsule_tombstones_unlocked(root);
+    let mut merged_tombstones = local_tombstones.clone();
+    for (slug, ts) in sanitize_tombstones_map(incoming_tombstones) {
+        merged_tombstones
+            .entry(slug)
+            .and_modify(|existing| {
+                if ts.as_str() > existing.as_str() {
+                    *existing = ts.clone();
+                }
+            })
+            .or_insert(ts);
+    }
 
     let mut all_names: BTreeSet<String> = BTreeSet::new();
     for name in disk_map.keys() {
@@ -2314,6 +2579,22 @@ pub fn merge_capsule_map_locked(
         };
         let stem = &name[..name.len() - 5];
         cap.id = stem.to_owned();
+
+        if cap.origin == CapsuleOrigin::Builtin {
+            merged_tombstones.remove(stem);
+        } else if let Some(deleted_at) = merged_tombstones.get(stem) {
+            if cap.updated_at.as_str() <= deleted_at.as_str() {
+                let local_path = root.join(&name);
+                if local_path.is_file() {
+                    fs::remove_file(&local_path)
+                        .map_err(|e| format!("CAPSULE_TOMBSTONE_DELETE:{e}"))?;
+                }
+                continue;
+            } else {
+                merged_tombstones.remove(stem);
+            }
+        }
+
         let serialized = serde_json::to_string_pretty(&cap)
             .map(|s| format!("{s}\n"))
             .map_err(|e| format!("CAPSULE_ENCODE:{e}"))?;
@@ -2322,7 +2603,12 @@ pub fn merge_capsule_map_locked(
         }
         merged_map.insert(name, serialized);
     }
-    Ok(merged_map)
+
+    if merged_tombstones != local_tombstones {
+        save_capsule_tombstones_unlocked(root, &merged_tombstones)?;
+    }
+
+    Ok((merged_map, merged_tombstones))
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
@@ -2921,5 +3207,117 @@ mod tests {
             .unwrap();
         assert_eq!(merged_s0.hits, 9);
         assert_eq!(merged_s0.body, "远端升级后的精简技能正文");
+    }
+
+    #[test]
+    fn derive_identity_and_domain_name_strip_leading_synthetic_headers() {
+        let (slug, name, _, _, keywords) = derive_auto_capsule_identity(
+            "[Note]\n咖啡烘焙曲线控制：一爆后降低火力保持发展率",
+            None,
+        );
+        assert_ne!(slug, "note");
+        assert_ne!(name, "[Note]");
+        assert!(!name.starts_with("[Note]"));
+        assert!(!keywords.iter().any(|k| k == "note"));
+
+        let (url_slug, url_name, _, _, _) = derive_auto_capsule_identity(
+            "[URL: https://example.com/guide]\n[File: /tmp/doc.md]\nEspresso extraction ratio guide",
+            None,
+        );
+        assert_ne!(url_slug, "url-https");
+        assert!(url_slug.contains("espresso"));
+        assert!(!url_name.starts_with("[URL"));
+        assert!(!url_name.starts_with("[File"));
+
+        assert_eq!(
+            derive_short_domain_name("[Note]\n摄影曝光三角法则", &[], "domain-fallback"),
+            "摄影曝光三角法则"
+        );
+        assert_eq!(
+            derive_short_domain_name("[Note]", &[], "domain-fallback"),
+            "domain-fallback"
+        );
+    }
+
+    #[test]
+    fn delete_capsule_writes_tombstone_prevents_resurrection_and_allows_newer_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("capsules");
+        ensure_builtin_capsules(&root).unwrap();
+
+        let old_cap = MemoryCapsule {
+            id: "temp-domain".to_owned(),
+            name: "Temp Domain".to_owned(),
+            icon: "sparkles".to_owned(),
+            origin: CapsuleOrigin::Auto,
+            description: "Old version".to_owned(),
+            repos: Vec::new(),
+            memory_projects: vec!["temp-domain".to_owned()],
+            mcps: Vec::new(),
+            skills_and_runbooks: Vec::new(),
+            routing_hint: String::new(),
+            keywords: Vec::new(),
+            use_count: 1,
+            updated_at: "2026-12-10T00:00:00Z".to_owned(),
+            preference_signals: CapsulePreferences::default(),
+            external_sources: Vec::new(),
+            learned_skills: Vec::new(),
+        };
+        save_capsule(&root, &old_cap).unwrap();
+        assert!(root.join("temp-domain.json").is_file());
+
+        // 1. Delete writes tombstone in `.tombstones.json` and does not pollute `list_capsules`.
+        delete_capsule(&root, "temp-domain").unwrap();
+        assert!(!root.join("temp-domain.json").is_file());
+        let tombstones = load_capsule_tombstones(&root);
+        let deleted_at = tombstones
+            .get("temp-domain")
+            .expect("tombstone should be recorded")
+            .clone();
+        assert!(!deleted_at.is_empty());
+        assert!(list_capsules(&root).unwrap().iter().all(|c| c.id != "temp-domain"));
+        assert!(!collect_local_capsules(&root).contains_key(".tombstones.json"));
+
+        // 2. Merging an older remote version must NOT resurrect the deleted capsule.
+        let mut incoming = BTreeMap::new();
+        incoming.insert(
+            "temp-domain.json".to_owned(),
+            serde_json::to_string(&old_cap).unwrap(),
+        );
+        let (merged_caps, merged_tombstones) =
+            merge_capsule_map_with_tombstones_locked(&root, &incoming, &BTreeMap::new()).unwrap();
+        assert!(!merged_caps.contains_key("temp-domain.json"));
+        assert!(!root.join("temp-domain.json").is_file());
+        assert_eq!(merged_tombstones.get("temp-domain"), Some(&deleted_at));
+
+        // 3. Builtin capsule is never suppressed even if a remote tombstone tries to target it.
+        let mut bogus_tombstones = BTreeMap::new();
+        bogus_tombstones.insert("loop-dev".to_owned(), "2099-12-31T00:00:00Z".to_owned());
+        let (merged_builtin, cleaned_tombstones) =
+            merge_capsule_map_with_tombstones_locked(&root, &BTreeMap::new(), &bogus_tombstones)
+                .unwrap();
+        assert!(merged_builtin.contains_key("loop-dev.json"));
+        assert!(!cleaned_tombstones.contains_key("loop-dev"));
+
+        // 4. Explicit save with a strictly newer `updated_at` clears the old tombstone.
+        let mut recreated = old_cap.clone();
+        recreated.description = "Recreated newer version".to_owned();
+        recreated.updated_at = "2099-01-01T00:00:00Z".to_owned();
+        save_capsule(&root, &recreated).unwrap();
+        assert!(root.join("temp-domain.json").is_file());
+        assert!(!load_capsule_tombstones(&root).contains_key("temp-domain"));
+
+        // 5. Subsequent merge with a peer still holding the old tombstone keeps the newer capsule
+        //    and removes the stale tombstone from merged tombstones.
+        let mut stale_remote_tombstones = BTreeMap::new();
+        stale_remote_tombstones.insert("temp-domain".to_owned(), deleted_at);
+        let (final_caps, final_tombstones) = merge_capsule_map_with_tombstones_locked(
+            &root,
+            &BTreeMap::new(),
+            &stale_remote_tombstones,
+        )
+        .unwrap();
+        assert!(final_caps.contains_key("temp-domain.json"));
+        assert!(!final_tombstones.contains_key("temp-domain"));
     }
 }

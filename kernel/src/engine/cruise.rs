@@ -14,7 +14,7 @@
 
 use crate::engine::{
     Result, Store,
-    capsules::{self, ExternalSourceSpec, MemoryCapsule},
+    capsules::{self, CapsuleOrigin, ExternalSourceSpec, MemoryCapsule},
     memory, model, repo_steward,
     supervisor::{
         SupervisorConfig, http_client,
@@ -595,16 +595,29 @@ fn resolve_cruise_capsule(
     capsules::load_capsule(capsules_root, &slug)?.ok_or_else(|| format!("CAPSULE_NOT_FOUND:{slug}"))
 }
 
+fn is_unanchored_auto_shell(c: &MemoryCapsule) -> bool {
+    c.origin == CapsuleOrigin::Auto
+        && c.repos.is_empty()
+        && c.effective_skills().is_empty()
+        && c.external_sources.is_empty()
+        && c.routing_hint.trim().is_empty()
+}
+
 fn select_auto_cruise_capsule(
     capsules: &[MemoryCapsule],
     known_workspaces: &[WorkspaceMemoryRow],
     last_runs: &BTreeMap<String, CruiseRunStatus>,
 ) -> Option<MemoryCapsule> {
-    if capsules.is_empty() {
+    let eligible: Vec<&MemoryCapsule> = capsules
+        .iter()
+        .filter(|c| !is_unanchored_auto_shell(c))
+        .collect();
+    if eligible.is_empty() {
         return None;
     }
-    if let Some(best) = capsules
+    if let Some(best) = eligible
         .iter()
+        .copied()
         .filter(|c| c.use_count > 0)
         .min_by(|a, b| {
             let a_ran = last_runs.get(&a.id).map(|r| r.ran_at.as_str());
@@ -623,7 +636,7 @@ fn select_auto_cruise_capsule(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(ws.name.as_str());
-        if let Some(matched) = capsules.iter().find(|cap| {
+        if let Some(matched) = eligible.iter().copied().find(|cap| {
             cap.repos.iter().any(|repo| {
                 repo.eq_ignore_ascii_case(ws_name) || repo.eq_ignore_ascii_case(&ws.name)
             })
@@ -631,12 +644,13 @@ fn select_auto_cruise_capsule(
             return Some(matched.clone());
         }
     }
-    capsules
+    eligible
         .iter()
+        .copied()
         .rev()
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
         .cloned()
-        .or_else(|| capsules.first().cloned())
+        .or_else(|| eligible.first().copied().cloned())
 }
 
 pub fn run_cruise_for_capsule_with_llm(
@@ -3666,5 +3680,66 @@ mod tests {
         assert!(!decided_section.contains("已处理议题 02"));
         assert!(!decided_section.contains("策略研发已采纳议题"));
         assert!(user_prompt.contains("[已存在的 pending 提案标题（避免重复）]\n- 当前活跃待决提案"));
+    }
+
+    #[test]
+    fn select_auto_cruise_capsule_skips_unanchored_auto_shells() {
+        let empty_shell = MemoryCapsule {
+            id: "note".to_owned(),
+            name: "[Note]".to_owned(),
+            icon: "sparkles".to_owned(),
+            origin: CapsuleOrigin::Auto,
+            description: "自动孵化的领域记忆体：[Note]".to_owned(),
+            repos: Vec::new(),
+            memory_projects: vec!["note".to_owned()],
+            mcps: Vec::new(),
+            skills_and_runbooks: Vec::new(),
+            routing_hint: "   ".to_owned(),
+            keywords: vec!["note".to_owned()],
+            use_count: 99,
+            updated_at: "2026-12-14T12:00:00Z".to_owned(),
+            preference_signals: Default::default(),
+            external_sources: Vec::new(),
+            learned_skills: Vec::new(),
+        };
+
+        // 1. Only unanchored auto shell present -> returns None.
+        assert!(select_auto_cruise_capsule(&[empty_shell.clone()], &[], &BTreeMap::new()).is_none());
+
+        // 2. Even with much higher `use_count`, unanchored auto shell is skipped in favor of real capsule.
+        let mut loop_cap = capsules::builtin_capsules()
+            .into_iter()
+            .find(|c| c.id == "loop-dev")
+            .unwrap();
+        loop_cap.use_count = 3;
+        let picked = select_auto_cruise_capsule(
+            &[empty_shell.clone(), loop_cap.clone()],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(picked.id, "loop-dev");
+
+        // 3. An `auto` capsule that actually has a learned skill is anchored and eligible.
+        let mut anchored_auto = empty_shell.clone();
+        anchored_auto.id = "roast-domain".to_owned();
+        anchored_auto.name = "咖啡烘焙".to_owned();
+        anchored_auto.use_count = 10;
+        anchored_auto.learned_skills.push(capsules::CapsuleSkill {
+            id: "roast-curve".to_owned(),
+            title: "控火发展率".to_owned(),
+            body: "一爆后控火保持 18%-22% 发展率".to_owned(),
+            hits: 1,
+            created_at: "2026-12-14T10:00:00Z".to_owned(),
+            last_used_at: "2026-12-14T10:00:00Z".to_owned(),
+            source_hint: None,
+        });
+        let picked_anchored = select_auto_cruise_capsule(
+            &[empty_shell, anchored_auto, loop_cap],
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(picked_anchored.id, "roast-domain");
     }
 }

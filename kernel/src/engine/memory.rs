@@ -1195,10 +1195,30 @@ pub fn merge_markdown_map_locked(
 const CAPSULE_SYNC_PREFIX: &str = "__capsules__/";
 const CAPSULE_SYNC_MANIFEST_KEY: &str = "__capsules__/.manifest";
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CapsuleSyncManifest {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tombstones: BTreeMap<String, String>,
+}
+
+fn encode_capsule_sync_manifest(tombstones: &BTreeMap<String, String>) -> String {
+    let manifest = CapsuleSyncManifest {
+        tombstones: tombstones.clone(),
+    };
+    serde_json::to_string(&manifest).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn decode_capsule_sync_manifest(raw: &str) -> BTreeMap<String, String> {
+    serde_json::from_str::<CapsuleSyncManifest>(raw)
+        .map(|m| m.tombstones)
+        .unwrap_or_default()
+}
+
 /// Execute `memory-merge-stdin` semantics: decode JSON map from `stdin_raw`, atomically merge
 /// under `<root>/.sync.lock`, and encode the complete merged map as JSON.
 /// When `__capsules__/` keys are present, also bidirectionally merges sibling `capsules/*.json`
-/// while preserving full backwards compatibility with legacy `.md`-only callers.
+/// and LWW deletion tombstones via `__capsules__/.manifest`, while preserving full backwards
+/// compatibility with legacy `.md`-only and `{}`-manifest callers.
 pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String> {
     let trimmed = stdin_raw.trim();
     let incoming: BTreeMap<String, String> = if trimmed.is_empty() {
@@ -1209,13 +1229,14 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
 
     let mut incoming_md = BTreeMap::new();
     let mut incoming_caps = BTreeMap::new();
+    let mut incoming_tombstones = BTreeMap::new();
     let mut wants_capsules = false;
     for (key, value) in incoming {
         if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
             wants_capsules = true;
-            if cap_name != ".manifest"
-                && crate::engine::capsules::is_safe_capsule_filename(cap_name)
-            {
+            if cap_name == ".manifest" {
+                incoming_tombstones = decode_capsule_sync_manifest(&value);
+            } else if crate::engine::capsules::is_safe_capsule_filename(cap_name) {
                 incoming_caps.insert(cap_name.to_owned(), value);
             }
         } else {
@@ -1226,9 +1247,16 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
     let mut merged = merge_markdown_map_locked(root, &incoming_md)?;
     if wants_capsules {
         let cap_root = crate::engine::capsules::capsules_root_for_memory_root(root);
-        let merged_caps =
-            crate::engine::capsules::merge_capsule_map_locked(&cap_root, &incoming_caps)?;
-        merged.insert(CAPSULE_SYNC_MANIFEST_KEY.to_owned(), "{}".to_owned());
+        let (merged_caps, merged_tombstones) =
+            crate::engine::capsules::merge_capsule_map_with_tombstones_locked(
+                &cap_root,
+                &incoming_caps,
+                &incoming_tombstones,
+            )?;
+        merged.insert(
+            CAPSULE_SYNC_MANIFEST_KEY.to_owned(),
+            encode_capsule_sync_manifest(&merged_tombstones),
+        );
         for (name, content) in merged_caps {
             merged.insert(format!("{CAPSULE_SYNC_PREFIX}{name}"), content);
         }
@@ -2119,8 +2147,9 @@ pub fn strip_html_to_text(raw: &str) -> String {
         .join(" ")
 }
 
-fn ingest_skill_source(opts: &LearnSkillOptions) -> Result<(String, String, String)> {
+fn ingest_skill_source(opts: &LearnSkillOptions) -> Result<(String, String, String, String)> {
     let mut parts: Vec<String> = Vec::new();
+    let mut raw_parts: Vec<String> = Vec::new();
     let mut source_kind = "text".to_owned();
     let mut source_hint = String::new();
 
@@ -2171,6 +2200,7 @@ fn ingest_skill_source(opts: &LearnSkillOptions) -> Result<(String, String, Stri
         }
         source_kind = "url".to_owned();
         source_hint = url.chars().take(120).collect();
+        raw_parts.push(clipped.clone());
         parts.push(format!("[URL: {url}]\n{clipped}"));
     }
 
@@ -2194,6 +2224,7 @@ fn ingest_skill_source(opts: &LearnSkillOptions) -> Result<(String, String, Stri
             .chars()
             .take(120)
             .collect();
+        raw_parts.push(clipped.clone());
         parts.push(format!("[File: {}]\n{clipped}", expanded.display()));
     }
 
@@ -2213,6 +2244,7 @@ fn ingest_skill_source(opts: &LearnSkillOptions) -> Result<(String, String, Stri
                     .take(60)
                     .collect();
             }
+            raw_parts.push(clipped.clone());
             parts.push(format!("[Note]\n{clipped}"));
         }
     }
@@ -2220,7 +2252,9 @@ fn ingest_skill_source(opts: &LearnSkillOptions) -> Result<(String, String, Stri
     if parts.is_empty() {
         return Err("LEARN_INPUT_REQUIRED".into());
     }
-    Ok((source_kind, source_hint, parts.join("\n\n")))
+    let material = parts.join("\n\n");
+    let routing_sample: String = raw_parts.join("\n\n").chars().take(800).collect();
+    Ok((source_kind, source_hint, material, routing_sample))
 }
 
 fn expand_tilde_path(raw: &str) -> PathBuf {
@@ -2475,14 +2509,13 @@ where
         &str,
     ) -> Result<SkillRewritePlan>,
 {
-    let (source_kind, source_hint, material) = ingest_skill_source(opts)?;
-    let routing_sample: String = material.chars().take(800).collect();
+    let (source_kind, source_hint, material, routing_sample) = ingest_skill_source(opts)?;
     let requested_cap = opts
         .capsule_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let resolution = crate::engine::capsules::resolve_capsule_for_prompt(
+    let resolution = crate::engine::capsules::resolve_capsule_for_learning(
         &opts.capsules_root,
         requested_cap,
         &routing_sample,
@@ -2492,6 +2525,7 @@ where
     let capsule = resolution
         .capsule
         .ok_or_else(|| "LEARN_CAPSULE_UNRESOLVED".to_owned())?;
+    let is_new_auto = resolution.mode == "auto_incubated";
 
     let existing = capsule.effective_skills();
     let before_count = existing.len();
@@ -2500,9 +2534,10 @@ where
     if merged.is_empty() {
         return Err("LEARN_SKILL_EMPTY_RESULT".into());
     }
-    let saved = crate::engine::capsules::replace_capsule_skills(
+    let saved = crate::engine::capsules::commit_learned_capsule_skills(
         &opts.capsules_root,
-        &capsule.id,
+        &capsule,
+        is_new_auto,
         merged,
     )?;
     let summary = if !plan.summary.trim().is_empty() {
@@ -3016,7 +3051,11 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
         collect_local_markdown(root)
     };
     let local_caps = crate::engine::capsules::collect_local_capsules(&cap_root);
-    local_snapshot.insert(CAPSULE_SYNC_MANIFEST_KEY.to_owned(), "{}".to_owned());
+    let local_tombstones = crate::engine::capsules::load_capsule_tombstones(&cap_root);
+    local_snapshot.insert(
+        CAPSULE_SYNC_MANIFEST_KEY.to_owned(),
+        encode_capsule_sync_manifest(&local_tombstones),
+    );
     for (filename, content) in local_caps {
         local_snapshot.insert(format!("{CAPSULE_SYNC_PREFIX}{filename}"), content);
     }
@@ -3053,13 +3092,14 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
             .map_err(|e| format!("MEMORY_SYNC_MERGE_DECODE:{e}"))?;
         let mut remote_md = BTreeMap::new();
         let mut remote_caps = BTreeMap::new();
+        let mut remote_tombstones = BTreeMap::new();
         let mut remote_supports_capsules = false;
         for (key, value) in remote_merged {
             if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
                 remote_supports_capsules = true;
-                if cap_name != ".manifest"
-                    && crate::engine::capsules::is_safe_capsule_filename(cap_name)
-                {
+                if cap_name == ".manifest" {
+                    remote_tombstones = decode_capsule_sync_manifest(&value);
+                } else if crate::engine::capsules::is_safe_capsule_filename(cap_name) {
                     remote_caps.insert(cap_name.to_owned(), value);
                 }
             } else {
@@ -3068,7 +3108,11 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
         }
         let final_map = merge_markdown_map_locked(root, &remote_md)?;
         if remote_supports_capsules {
-            let _ = crate::engine::capsules::merge_capsule_map_locked(&cap_root, &remote_caps)?;
+            let _ = crate::engine::capsules::merge_capsule_map_with_tombstones_locked(
+                &cap_root,
+                &remote_caps,
+                &remote_tombstones,
+            )?;
         }
         let entries_total = count_active_entries_in_map(&final_map);
         return Ok(SyncReport {
@@ -5015,5 +5059,172 @@ mod tests {
         assert!(prompt.contains("14 days"));
         assert!(prompt.contains("decisions"));
         assert!(prompt.contains("[FALSIFIED]"));
+    }
+
+    #[test]
+    fn learn_skill_with_planner_avoids_note_shell_and_leaves_zero_disk_residue_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_root = dir.path().join("memory");
+        let cap_root = dir.path().join("capsules");
+        crate::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
+        let builtin_files: BTreeSet<String> = crate::engine::capsules::collect_local_capsules(&cap_root)
+            .into_keys()
+            .collect();
+
+        let opts = LearnSkillOptions {
+            memory_root: mem_root.clone(),
+            capsules_root: cap_root.clone(),
+            capsule_id: None,
+            workspace: None,
+            text: Some("咖啡烘焙曲线控制：一爆后降低火力保持发展率百分之十八".to_owned()),
+            url: None,
+            file_path: None,
+        };
+
+        // 1. Planner error -> candidate is never `note`/`[Note]`, and no new `.json` persists on disk.
+        let err = learn_skill_with_planner(&opts, false, |cap, _existing, _kind, _hint, material| {
+            assert_ne!(cap.id, "note");
+            assert_ne!(cap.name, "[Note]");
+            assert!(material.starts_with("[Note]\n"));
+            Err("PLANNER_BOOM".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "PLANNER_BOOM");
+        let after_err_files: BTreeSet<String> =
+            crate::engine::capsules::collect_local_capsules(&cap_root)
+                .into_keys()
+                .collect();
+        assert_eq!(after_err_files, builtin_files);
+
+        // 2. Empty planned skills -> `LEARN_SKILL_EMPTY_RESULT` and still zero new `.json` on disk.
+        let empty_err = learn_skill_with_planner(&opts, false, |_cap, _existing, _k, _h, _m| {
+            Ok(SkillRewritePlan {
+                skills: Vec::new(),
+                summary: String::new(),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(empty_err, "LEARN_SKILL_EMPTY_RESULT");
+        let after_empty_files: BTreeSet<String> =
+            crate::engine::capsules::collect_local_capsules(&cap_root)
+                .into_keys()
+                .collect();
+        assert_eq!(after_empty_files, builtin_files);
+
+        // 3. Explicit existing capsule failure must NOT bump its `use_count`.
+        let before_loop_uses = crate::engine::capsules::load_capsule(&cap_root, "loop-dev")
+            .unwrap()
+            .unwrap()
+            .use_count;
+        let explicit_opts = LearnSkillOptions {
+            capsule_id: Some("loop-dev".to_owned()),
+            ..opts.clone()
+        };
+        let _ = learn_skill_with_planner(&explicit_opts, false, |_cap, _e, _k, _h, _m| {
+            Err("TRANSIENT_ERR".into())
+        })
+        .unwrap_err();
+        let after_loop_uses = crate::engine::capsules::load_capsule(&cap_root, "loop-dev")
+            .unwrap()
+            .unwrap()
+            .use_count;
+        assert_eq!(after_loop_uses, before_loop_uses);
+
+        // 4. Successful planning atomically persists the new domain capsule with learned skills.
+        let report = learn_skill_with_planner(&opts, false, |cap, _e, _k, _h, _m| {
+            assert_ne!(cap.id, "note");
+            assert_ne!(cap.name, "[Note]");
+            Ok(SkillRewritePlan {
+                skills: vec![SkillDraftItem {
+                    id: "roast-development".to_owned(),
+                    title: "一爆后控火发展率".to_owned(),
+                    body: "一爆开始后下调火力，控制发展率在 18%-22% 区间".to_owned(),
+                }],
+                summary: "已学习咖啡烘焙控制技巧".to_owned(),
+            })
+        })
+        .unwrap();
+        assert_ne!(report.capsule_id, "note");
+        assert_ne!(report.capsule_name, "[Note]");
+        assert_eq!(report.after_count, 1);
+        let persisted = crate::engine::capsules::load_capsule(&cap_root, &report.capsule_id)
+            .unwrap()
+            .expect("new auto capsule should exist after successful learning");
+        assert_eq!(persisted.learned_skills.len(), 1);
+        assert_eq!(persisted.learned_skills[0].id, "roast-development");
+    }
+
+    #[test]
+    fn merge_markdown_stdin_json_propagates_capsule_tombstones_and_keeps_legacy_manifest_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_mem = dir.path().join("hub/memory");
+        let hub_caps = crate::engine::capsules::capsules_root_for_memory_root(&hub_mem);
+        let peer_mem = dir.path().join("peer/memory");
+        let peer_caps = crate::engine::capsules::capsules_root_for_memory_root(&peer_mem);
+
+        let shared_cap = crate::engine::capsules::MemoryCapsule {
+            id: "stale-note".to_owned(),
+            name: "Stale Note".to_owned(),
+            icon: "sparkles".to_owned(),
+            origin: crate::engine::capsules::CapsuleOrigin::Auto,
+            description: "To be deleted".to_owned(),
+            repos: Vec::new(),
+            memory_projects: vec!["stale-note".to_owned()],
+            mcps: Vec::new(),
+            skills_and_runbooks: Vec::new(),
+            routing_hint: String::new(),
+            keywords: Vec::new(),
+            use_count: 1,
+            updated_at: "2026-12-10T00:00:00Z".to_owned(),
+            preference_signals: Default::default(),
+            external_sources: Vec::new(),
+            learned_skills: Vec::new(),
+        };
+        crate::engine::capsules::save_capsule(&hub_caps, &shared_cap).unwrap();
+        crate::engine::capsules::save_capsule(&peer_caps, &shared_cap).unwrap();
+
+        // Peer deletes the capsule, generating a tombstone in `.tombstones.json`.
+        crate::engine::capsules::delete_capsule(&peer_caps, "stale-note").unwrap();
+        assert!(!peer_caps.join("stale-note.json").is_file());
+        let peer_tombstones = crate::engine::capsules::load_capsule_tombstones(&peer_caps);
+        assert!(peer_tombstones.contains_key("stale-note"));
+
+        // Peer syncs to Hub carrying tombstones in `__capsules__/.manifest`.
+        let mut wire = collect_local_markdown(&peer_mem);
+        wire.insert(
+            CAPSULE_SYNC_MANIFEST_KEY.to_owned(),
+            encode_capsule_sync_manifest(&peer_tombstones),
+        );
+        for (name, content) in crate::engine::capsules::collect_local_capsules(&peer_caps) {
+            wire.insert(format!("{CAPSULE_SYNC_PREFIX}{name}"), content);
+        }
+        let resp: BTreeMap<String, String> = serde_json::from_str(
+            &merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&wire).unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        // Hub must suppress and physically delete its older `stale-note.json`, and echo tombstone.
+        assert!(!resp.contains_key("__capsules__/stale-note.json"));
+        assert!(!hub_caps.join("stale-note.json").is_file());
+        let resp_tombstones = decode_capsule_sync_manifest(
+            resp.get(CAPSULE_SYNC_MANIFEST_KEY).map(String::as_str).unwrap_or("{}"),
+        );
+        assert!(resp_tombstones.contains_key("stale-note"));
+
+        // Legacy peer sending `{}` manifest with an older copy of `stale-note.json` is still
+        // cleanly handled and suppressed by Hub's tombstone without breaking backwards compatibility.
+        let mut legacy_wire = BTreeMap::new();
+        legacy_wire.insert(CAPSULE_SYNC_MANIFEST_KEY.to_owned(), "{}".to_owned());
+        legacy_wire.insert(
+            "__capsules__/stale-note.json".to_owned(),
+            serde_json::to_string(&shared_cap).unwrap(),
+        );
+        let legacy_resp: BTreeMap<String, String> = serde_json::from_str(
+            &merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&legacy_wire).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!legacy_resp.contains_key("__capsules__/stale-note.json"));
+        assert!(!hub_caps.join("stale-note.json").is_file());
     }
 }
