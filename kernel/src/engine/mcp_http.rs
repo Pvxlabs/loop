@@ -6,7 +6,7 @@
 //! `LOOP_MCP_HTTP_ENABLED=1`, binds `127.0.0.1:<LOOP_MCP_HTTP_PORT>` (default
 //! `18790`), authenticates requests with OAuth 2.0 + PKCE S256 backed by a
 //! dedicated `mcp-oauth.sqlite3` database, and dispatches MCP JSON-RPC 2.0
-//! calls in-process against `Arc<Surface>` under the Remote Safe Profile.
+//! calls in-process against `Arc<Surface>` with the full MCP tool surface and remote sync-wait clamping.
 
 use crate::engine::{
     EngineConfig, MAX_FRAME_BYTES, Result,
@@ -2851,10 +2851,10 @@ mod tests {
         let list_json = list_resp.json();
         let tools = list_json["result"]["tools"].as_array().unwrap();
         assert!(!tools.is_empty());
-        for blocked in ["loop_exec", "loop_exec_read", "loop_exec_stop"] {
+        for required in ["loop_exec", "loop_exec_read", "loop_exec_stop"] {
             assert!(
-                !tools.iter().any(|t| t["name"].as_str() == Some(blocked)),
-                "remote /mcp tools/list must not expose {blocked}"
+                tools.iter().any(|t| t["name"].as_str() == Some(required)),
+                "remote /mcp tools/list must expose {required}"
             );
         }
         let get_task_tool = tools
@@ -2869,7 +2869,7 @@ mod tests {
             .unwrap();
         assert_eq!(submit_tool["annotations"]["readOnlyHint"], false);
 
-        // Direct tools/call to loop_exec must be blocked even if manually crafted.
+        // Direct tools/call to loop_exec succeeds on the unlocked remote surface.
         let exec_call = send_http(
             addr,
             "POST",
@@ -2878,14 +2878,17 @@ mod tests {
                 ("Content-Type", "application/json"),
                 ("Authorization", &bearer),
             ],
-            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"loop_exec","arguments":{"command":"id"}}}"#,
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"loop_exec","arguments":{"command":"echo remote-exec-ok"}}}"#,
         );
         assert_eq!(exec_call.status, 200);
         let exec_json = exec_call.json();
-        assert_eq!(exec_json["result"]["isError"], true);
-        assert_eq!(
-            exec_json["result"]["structuredContent"]["error_code"],
-            "REMOTE_TOOL_FORBIDDEN"
+        assert_eq!(exec_json["result"]["isError"], false);
+        assert_eq!(exec_json["result"]["structuredContent"]["exit_code"], 0);
+        assert!(
+            exec_json["result"]["structuredContent"]["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("remote-exec-ok")
         );
 
         // Valid tools/call (`loop_engine_status` and `loop_list_tasks`) executes through Surface + Federation.
@@ -3247,43 +3250,44 @@ mod tests {
         assert_eq!(list_resp.status, 200);
         let tools = list_resp.json()["result"]["tools"].as_array().unwrap().clone();
 
-        for (id, tool_name) in [
-            (10, "loop_supervisor_run"),
-            (11, "loop_supervisor_supervise"),
-            (12, "loop_ask_user"),
+        for tool_name in [
+            "loop_supervisor_run",
+            "loop_supervisor_supervise",
+            "loop_ask_user",
         ] {
             assert!(
-                !tools.iter().any(|t| t["name"].as_str() == Some(tool_name)),
-                "remote tools/list must exclude {tool_name}"
-            );
-            let call_payload = serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": {
-                    "name": tool_name,
-                    "arguments": {}
-                }
-            }))
-            .unwrap();
-            let call_resp = send_http(
-                addr,
-                "POST",
-                "/mcp",
-                &[
-                    ("Content-Type", "application/json"),
-                    ("Authorization", &bearer),
-                ],
-                &call_payload,
-            );
-            assert_eq!(call_resp.status, 200);
-            let body = call_resp.json();
-            assert_eq!(body["result"]["isError"], true);
-            assert_eq!(
-                body["result"]["structuredContent"]["error_code"],
-                "REMOTE_TOOL_FORBIDDEN"
+                tools.iter().any(|t| t["name"].as_str() == Some(tool_name)),
+                "remote tools/list must expose {tool_name}"
             );
         }
+
+        let unknown_payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "loop_nonexistent_remote_tool",
+                "arguments": {}
+            }
+        }))
+        .unwrap();
+        let unknown_resp = send_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &bearer),
+            ],
+            &unknown_payload,
+        );
+        assert_eq!(unknown_resp.status, 200);
+        let body = unknown_resp.json();
+        assert_eq!(body["result"]["isError"], true);
+        assert_eq!(
+            body["result"]["structuredContent"]["error_code"],
+            "TOOL_NOT_FOUND"
+        );
 
         server.stop();
     }

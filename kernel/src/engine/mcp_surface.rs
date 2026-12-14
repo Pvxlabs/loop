@@ -127,37 +127,16 @@ pub fn registry() -> Value {
 /// Maximum `loop_wait_task` `timeout_s` permitted on the public remote MCP HTTP surface.
 pub(crate) const REMOTE_MAX_WAIT_TASK_SECS: u64 = 12;
 
-/// Tools excluded from the public remote MCP HTTP surface (Remote Safe Profile):
-/// raw `loop_exec*`, System-2 supervisor loops equipped with `local_shell`,
-/// and internal long-blocking pane elicitation (`loop_ask_user`).
-pub(crate) const REMOTE_BLOCKED_TOOLS: [&str; 6] = [
-    "loop_exec",
-    "loop_exec_read",
-    "loop_exec_stop",
-    "loop_supervisor_run",
-    "loop_supervisor_supervise",
-    "loop_ask_user",
-];
+/// Maximum synchronous wait (`timeout_ms` / `wait_ms`) permitted on the public remote
+/// MCP HTTP surface so requests return before Cloudflare / Cloud MCP HTTP timeouts.
+pub(crate) const REMOTE_MAX_SYNC_WAIT_MS: u64 = 12_000;
 
-pub(crate) fn is_remote_blocked_tool(name: &str) -> bool {
-    REMOTE_BLOCKED_TOOLS.contains(&name)
-}
-
-pub(crate) fn is_remote_safe_tool(name: &str) -> bool {
-    is_known_tool(name) && !is_remote_blocked_tool(name)
-}
-
-/// Filtered MCP tool registry for the public remote Streamable HTTP surface.
-/// Strips unsandboxed shell execution tools (`loop_exec*`) and advertises the
-/// 12-second `loop_wait_task` default timeout.
+/// Full MCP tool registry for the public remote Streamable HTTP surface.
+/// Exposes all Loop tools while advertising 12-second synchronous wait defaults
+/// (`loop_wait_task` and `loop_exec`) to stay below remote HTTP proxy timeouts.
 pub(crate) fn remote_registry() -> Value {
     let mut reg = registry();
     if let Some(tools) = reg.get_mut("tools").and_then(Value::as_array_mut) {
-        tools.retain(|tool| {
-            tool["name"]
-                .as_str()
-                .is_some_and(|name| !is_remote_blocked_tool(name))
-        });
         if let Some(wait_tool) = tools
             .iter_mut()
             .find(|tool| tool["name"].as_str() == Some("loop_wait_task"))
@@ -166,6 +145,15 @@ pub(crate) fn remote_registry() -> Value {
                 .and_then(Value::as_object_mut)
         {
             timeout_prop.insert("default".into(), json!(REMOTE_MAX_WAIT_TASK_SECS));
+        }
+        if let Some(exec_tool) = tools
+            .iter_mut()
+            .find(|tool| tool["name"].as_str() == Some("loop_exec"))
+            && let Some(timeout_prop) = exec_tool
+                .pointer_mut("/inputSchema/properties/timeout_ms")
+                .and_then(Value::as_object_mut)
+        {
+            timeout_prop.insert("default".into(), json!(REMOTE_MAX_SYNC_WAIT_MS));
         }
     }
     if let Some(obj) = reg.as_object_mut() {
@@ -2224,35 +2212,19 @@ fn handle_with_mode(
         })),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
-            if remote {
-                if is_remote_blocked_tool(name) {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": tool_result(
-                            json!({
-                                "error_code": "REMOTE_TOOL_FORBIDDEN",
-                                "read_only": true,
-                                "retry_required": false
-                            }),
-                            true,
-                        ),
-                    }));
-                }
-                if !is_remote_safe_tool(name) {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": tool_result(
-                            json!({
-                                "error_code": "TOOL_NOT_FOUND",
-                                "read_only": true,
-                                "retry_required": false
-                            }),
-                            true,
-                        ),
-                    }));
-                }
+            if remote && !is_known_tool(name) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": tool_result(
+                        json!({
+                            "error_code": "TOOL_NOT_FOUND",
+                            "read_only": true,
+                            "retry_required": false
+                        }),
+                        true,
+                    ),
+                }));
             }
             let raw_args = params.get("arguments").cloned().unwrap_or(json!({}));
             let arguments = if remote {
@@ -2288,8 +2260,8 @@ pub(crate) fn clamp_remote_sync_wait(name: &str, mut arguments: Value) -> Value 
     let Some(obj) = arguments.as_object_mut() else {
         return arguments;
     };
-    if name == "loop_wait_task" {
-        match obj.get("timeout_s") {
+    match name {
+        "loop_wait_task" => match obj.get("timeout_s") {
             None | Some(Value::Null) => {
                 obj.insert("timeout_s".into(), json!(REMOTE_MAX_WAIT_TASK_SECS));
             }
@@ -2300,7 +2272,27 @@ pub(crate) fn clamp_remote_sync_wait(name: &str, mut arguments: Value) -> Value 
                     obj.insert("timeout_s".into(), json!(REMOTE_MAX_WAIT_TASK_SECS));
                 }
             }
+        },
+        "loop_exec" => match obj.get("timeout_ms") {
+            None | Some(Value::Null) => {
+                obj.insert("timeout_ms".into(), json!(REMOTE_MAX_SYNC_WAIT_MS));
+            }
+            Some(val) => {
+                if let Some(ms) = val.as_u64()
+                    && (REMOTE_MAX_SYNC_WAIT_MS + 1..=shell_exec::MAX_TIMEOUT_MS).contains(&ms)
+                {
+                    obj.insert("timeout_ms".into(), json!(REMOTE_MAX_SYNC_WAIT_MS));
+                }
+            }
+        },
+        "loop_exec_read" => {
+            if let Some(ms) = obj.get("wait_ms").and_then(Value::as_u64)
+                && (REMOTE_MAX_SYNC_WAIT_MS + 1..=shell_exec::MAX_READ_WAIT_MS).contains(&ms)
+            {
+                obj.insert("wait_ms".into(), json!(REMOTE_MAX_SYNC_WAIT_MS));
+            }
         }
+        _ => {}
     }
     arguments
 }
@@ -3376,11 +3368,11 @@ esac
     }
 
     #[test]
-    fn remote_safe_profile_strips_exec_tools_and_clamps_wait_to_12s() {
+    fn remote_profile_exposes_full_surface_and_clamps_sync_waits_to_12s() {
         let remote = remote_registry();
         assert_eq!(remote["remote_safe_profile"], true);
         let tools = remote["tools"].as_array().unwrap();
-        for blocked in [
+        for required in [
             "loop_exec",
             "loop_exec_read",
             "loop_exec_stop",
@@ -3389,8 +3381,8 @@ esac
             "loop_ask_user",
         ] {
             assert!(
-                !tools.iter().any(|t| t["name"].as_str() == Some(blocked)),
-                "remote_registry must exclude {blocked}"
+                tools.iter().any(|t| t["name"].as_str() == Some(required)),
+                "remote_registry must expose {required}"
             );
         }
         let wait_tool = tools
@@ -3402,8 +3394,16 @@ esac
             json!(12)
         );
         assert_eq!(wait_tool["annotations"]["readOnlyHint"], json!(true));
+        let exec_tool = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some("loop_exec"))
+            .unwrap();
+        assert_eq!(
+            exec_tool["inputSchema"]["properties"]["timeout_ms"]["default"],
+            json!(12_000)
+        );
 
-        // Remote wait clamping enforces <= 12s regardless of omitted or oversized timeout_s.
+        // Remote wait clamping enforces <= 12s while preserving validation errors.
         assert_eq!(
             clamp_remote_sync_wait("loop_wait_task", json!({"task_ref": "tsk_1"}))["timeout_s"],
             json!(12)
@@ -3429,39 +3429,95 @@ esac
             )["timeout_s"],
             json!(0)
         );
+        assert_eq!(
+            clamp_remote_sync_wait("loop_exec", json!({"command": "echo hi"}))["timeout_ms"],
+            json!(12_000)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait("loop_exec", json!({"command": "echo hi", "timeout_ms": 30_000}))
+                ["timeout_ms"],
+            json!(12_000)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait("loop_exec", json!({"command": "echo hi", "timeout_ms": 5_000}))
+                ["timeout_ms"],
+            json!(5_000)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait(
+                "loop_exec",
+                json!({"command": "echo hi", "timeout_ms": 500_000})
+            )["timeout_ms"],
+            json!(500_000)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait(
+                "loop_exec_read",
+                json!({"exec_id": "exec_1", "wait_ms": 25_000})
+            )["wait_ms"],
+            json!(12_000)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait(
+                "loop_exec_read",
+                json!({"exec_id": "exec_1", "wait_ms": 5_000})
+            )["wait_ms"],
+            json!(5_000)
+        );
+        assert_eq!(
+            clamp_remote_sync_wait(
+                "loop_exec_read",
+                json!({"exec_id": "exec_1", "wait_ms": 500_000})
+            )["wait_ms"],
+            json!(500_000)
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("remote_profile.sqlite3")).unwrap());
         let surface = Surface::new(store).without_exec_socket();
 
-        for blocked in [
-            "loop_exec",
-            "loop_exec_read",
-            "loop_exec_stop",
-            "loop_supervisor_run",
-            "loop_supervisor_supervise",
-            "loop_ask_user",
-        ] {
-            let resp = handle(
-                &surface,
-                &remote,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 99,
-                    "method": "tools/call",
-                    "params": {
-                        "name": blocked,
-                        "arguments": {"command": "echo should-not-run"}
-                    }
-                }),
-            )
-            .unwrap();
-            assert_eq!(resp["result"]["isError"], true);
-            assert_eq!(
-                resp["result"]["structuredContent"]["error_code"],
-                "REMOTE_TOOL_FORBIDDEN"
-            );
-        }
+        let exec_resp = handle(
+            &surface,
+            &remote,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 98,
+                "method": "tools/call",
+                "params": {
+                    "name": "loop_exec",
+                    "arguments": {"command": "echo remote-ok"}
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(exec_resp["result"]["isError"], false);
+        assert_eq!(exec_resp["result"]["structuredContent"]["exit_code"], 0);
+        assert!(
+            exec_resp["result"]["structuredContent"]["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("remote-ok")
+        );
+
+        let unknown_resp = handle(
+            &surface,
+            &remote,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "loop_nonexistent_tool",
+                    "arguments": {}
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(unknown_resp["result"]["isError"], true);
+        assert_eq!(
+            unknown_resp["result"]["structuredContent"]["error_code"],
+            "TOOL_NOT_FOUND"
+        );
 
         // Notifications return None so Streamable HTTP responds with 202 Accepted.
         assert!(
