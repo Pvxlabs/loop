@@ -151,7 +151,7 @@ impl SupervisorHarness {
     }
 
     /// Route an incoming task to the optimal `(provider, model, effort)` tier
-    /// (`L0` DeepSeek Flash -> `L1` Hydrogen -> `L2` Neon / Orchestrator -> `L3` Carbon / Orchestrator).
+    /// (`L0` DeepSeek Flash -> `L1` Hydrogen -> `L2-Eng` DeepSeek Flash / `L2-Research` Neon -> `L3` Carbon / Orchestrator).
     /// Uses System 1 (JEV) when configured and falls back cleanly to deterministic heuristics.
     pub fn route_task(&self, mut request: RouteRequest) -> RouteDecision {
         if request.opencode_rolling_remaining_pct.is_none()

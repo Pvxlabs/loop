@@ -5,7 +5,9 @@
 //! - **L0 (Batch / Housekeeping)**: `pi` CLI · `opencode-go/deepseek-v4.1-flash`
 //!   (falls back to `pi` · `gemini-4-hydrogen` when OpenCode 5h quota < 15%)
 //! - **L1 (Fast Everyday Coding)**: `pi` CLI · `gemini-4-hydrogen` (`medium` / `high`)
-//! - **L2 (Primary Engineering)**: `pi` CLI · `gemini-4-neon` (`high`)
+//! - **L2-Eng (Engineering / BugFix / DataOps / General)**: `pi` CLI · `opencode-go/deepseek-v4.1-flash`
+//!   (falls back to `pi` · `gemini-4-neon` `high` when OpenCode 5h quota < 25%)
+//! - **L2-Research (StrategyResearch)**: `pi` CLI · `gemini-4-neon` (`high`)
 //! - **L3 (Deepest Bugs / Architecture / Strategy Research)**: `agy` CLI · `gemini-4-carbon` (`high`)
 //!   or `gemini-pro-orchestrator` (Carbon planner + Hydrogen executor)
 
@@ -17,6 +19,9 @@ use std::collections::BTreeMap;
 
 /// OpenCode Go 5h rolling remaining percentage below which L0 tasks shift to Pi Hydrogen.
 pub const OPENCODE_ROLLING_MIN_REMAINING_PCT: f64 = 15.0;
+
+/// OpenCode Go 5h rolling remaining percentage below which L2 engineering tasks fall back to Pi Neon.
+pub const OPENCODE_L2_MIN_REMAINING_PCT: f64 = 25.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -366,13 +371,38 @@ fn materialize_tier(
                 format!("L1 fast execution routed to Pi CLI Gemini 4 Hydrogen ({eff})"),
             )
         }
-        RoutingTier::L2 => (
-            "pi".to_owned(),
-            Some("gemini-4-neon".to_owned()),
-            Some("high".to_owned()),
-            Some("gemini-4-neon".to_owned()),
-            "L2 primary engineering routed to Pi CLI Gemini 4 Neon (high)".to_owned(),
-        ),
+        RoutingTier::L2 => {
+            if workload == WorkloadKind::StrategyResearch {
+                (
+                    "pi".to_owned(),
+                    Some("gemini-4-neon".to_owned()),
+                    Some("high".to_owned()),
+                    Some("gemini-4-neon".to_owned()),
+                    "L2 strategy research routed to Pi CLI Gemini 4 Neon (high)".to_owned(),
+                )
+            } else if opencode_rolling_remaining_pct
+                .is_some_and(|rem| rem < OPENCODE_L2_MIN_REMAINING_PCT)
+            {
+                quota_adjusted = true;
+                (
+                    "pi".to_owned(),
+                    Some("gemini-4-neon".to_owned()),
+                    Some("high".to_owned()),
+                    Some("gemini-4-neon".to_owned()),
+                    "L2 engineering shifted to Pi CLI Gemini 4 Neon (high) due to low OpenCode Go 5h quota"
+                        .to_owned(),
+                )
+            } else {
+                (
+                    "pi".to_owned(),
+                    Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+                    None,
+                    Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+                    "L2 engineering/bugfix routed to Pi CLI (OpenCode Go DeepSeek V4.1 Flash)"
+                        .to_owned(),
+                )
+            }
+        }
         RoutingTier::L3 => {
             if use_orchestrator {
                 (
@@ -553,13 +583,27 @@ mod tests {
         assert_eq!(d1.wire_model.as_deref(), Some("gemini-4-hydrogen"));
         assert_eq!(d1.effort.as_deref(), Some("medium"));
 
-        // L2 -> Pi Neon (high)
-        let d2 =
+        // L2-Eng -> Pi CLI (OpenCode Go DeepSeek V4.1 Flash)
+        let d2_eng =
             resolve_from_jev_response(&mock_jev("engineering", "l2_standard", 0.9, 0.85), &req);
-        assert_eq!(d2.tier, RoutingTier::L2);
-        assert_eq!(d2.provider, "pi");
-        assert_eq!(d2.wire_model.as_deref(), Some("gemini-4-neon"));
-        assert_eq!(d2.effort.as_deref(), Some("high"));
+        assert_eq!(d2_eng.tier, RoutingTier::L2);
+        assert_eq!(d2_eng.provider, "pi");
+        assert_eq!(
+            d2_eng.wire_model.as_deref(),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        assert_eq!(d2_eng.effort, None);
+        assert!(!d2_eng.quota_adjusted);
+
+        // L2-Research -> Pi Neon (high)
+        let d2_res = resolve_from_jev_response(
+            &mock_jev("strategy_research", "l2_standard", 0.9, 0.2), &req,
+        );
+        assert_eq!(d2_res.tier, RoutingTier::L2);
+        assert_eq!(d2_res.provider, "pi");
+        assert_eq!(d2_res.wire_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(d2_res.effort.as_deref(), Some("high"));
+        assert!(!d2_res.quota_adjusted);
 
         // L3 pure deep bug/research -> AGY Carbon high
         let d3 = resolve_from_jev_response(&mock_jev("bug_fix", "l3_deep", 0.94, 0.25), &req);
@@ -585,6 +629,28 @@ mod tests {
         assert_eq!(d.provider, "pi");
         assert_eq!(d.wire_model.as_deref(), Some("gemini-4-hydrogen"));
         assert_eq!(d.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn l2_engineering_shifts_to_neon_when_opencode_quota_below_25pct_while_l0_stays() {
+        let req = RouteRequest {
+            prompt: "重构多文件遥测模块".into(),
+            opencode_rolling_remaining_pct: Some(20.0),
+            ..Default::default()
+        };
+        let d_l2 =
+            resolve_from_jev_response(&mock_jev("engineering", "l2_standard", 0.92, 0.5), &req);
+        assert!(d_l2.quota_adjusted);
+        assert_eq!(d_l2.provider, "pi");
+        assert_eq!(d_l2.wire_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(d_l2.effort.as_deref(), Some("high"));
+
+        let d_l0 = resolve_from_jev_response(&mock_jev("data_ops", "l0_batch", 0.95, 0.1), &req);
+        assert!(!d_l0.quota_adjusted);
+        assert_eq!(
+            d_l0.wire_model.as_deref(),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
     }
 
     #[test]

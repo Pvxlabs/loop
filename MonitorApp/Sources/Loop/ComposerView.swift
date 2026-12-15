@@ -2071,7 +2071,7 @@ private struct CodexModelEffortPopoverView: View {
         let tiers: [(code: String, model: String)] = [
             ("L0", "Pi · DeepSeek V4.1 Flash"),
             ("L1", "Pi · 4 Hydrogen"),
-            ("L2", "Pi · 4 Neon"),
+            ("L2", "Pi · DeepSeek V4.1 / 4 Neon"),
             ("L3", "AGY · 4 Carbon"),
         ]
         return VStack(spacing: 5) {
