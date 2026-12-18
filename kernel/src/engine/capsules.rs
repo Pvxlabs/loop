@@ -511,10 +511,10 @@ pub fn builtin_capsules() -> Vec<MemoryCapsule> {
                 "Linear 极简 UI：MonitorApp 严格遵循 DesignTokens.swift 与 Linear 极简美学，零冗余副标题与花哨卡片".to_owned(),
                 "ADR-007 纯 Rust 后端：Rust 为唯一后端运行时与状态权威，Swift 仅负责 macOS UI，禁止新增 Python 运行时或业务逻辑；新增模块须更新 architecture/source-policy.json 并跑 loop-source-audit --check-project".to_owned(),
                 "Repo Steward 与 FACTS.md：直接信赖根目录 FACTS.md，禁止私建临时 git worktree；FACTS.md 仅由 Repo Steward 自动原地覆写（<=60行）".to_owned(),
-                "Gemini Desktop 协作契约与模型路由：DeepSeek 走 pi CLI（OpenCode Go 仅允许 deepseek-v4.1-flash），其余模型（Hydrogen / Neon / Carbon / Opus）全部走 agy CLI（pi Gemini 4 第三方额度池已 429 耗尽）".to_owned(),
+                "Gemini Desktop 协作契约与模型路由：遵循 L0 DeepSeek Flash -> L1 Hydrogen -> L2-Eng DeepSeek Flash (5h<25% 切 Neon) / L2-Research Neon -> L3 Carbon 路由与 loop-mcp 工具契约".to_owned(),
                 "Pi 套件与只读双锁（loop-pi-kit）：Pi 默认挂载 loop-pi-kit（5 扩展 + +codemode + inspect_artifact + loop-mem-* 动态记忆覆盖）；只读审计任务传 read_only: true 强制 LOOP_READONLY=1 与 --exclude-tools write,edit".to_owned(),
             ],
-            routing_hint: "工程任务默认 L2-Eng pi/opencode-go/deepseek-v4.1-flash（OpenCode Go 严禁调 deepseek-v4-pro；5h<25% 回退 agy Neon），其余模型全部走 agy CLI".to_owned(),
+            routing_hint: "Rust 内核与 SwiftUI 工程任务默认 L2-Eng DeepSeek V4.1 Flash（5h<25% 回退 Neon），简单单测走 Hydrogen，复杂架构/核心状态机走 Carbon".to_owned(),
             keywords: vec![
                 "loop".to_owned(),
                 "loop-engine".to_owned(),

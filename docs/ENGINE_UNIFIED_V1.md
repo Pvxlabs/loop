@@ -66,12 +66,11 @@ WAL + `synchronous=NORMAL` + `busy_timeout=5000`。表：
     `deepseek-*` 自动归属 `opencode-go`（如 `opencode-go/deepseek-v4.1-flash`），
     其余简写模型自动归属 `google-ai-ultra`（如 `gemini-4-hydrogen`、`gemini-4-neon`），
     完整 `provider/model` 原样传递；Loop `effort` 映射为 `--thinking <level>`。
-    `pi` 仅支持 tmux 模式。自动路由分工：`pi` 专跑 OpenCode Go 的
-    `opencode-go/deepseek-v4.1-flash`（L0 批处理与 L2-Eng 工程/修 Bug/DataOps；
-    严禁调用 `deepseek-v4-pro` 及其他模型）；其余全部模型统一走 `agy` CLI
-    （L1 `gemini-4-hydrogen`、L2-Research `gemini-4-neon-high`、L0/L2-Eng 配额回退
-    以及 L3 `gemini-4-carbon-high` / `gemini-pro-orchestrator` / `claude-opus-5-5-high`），
-    因 `pi` 的 Gemini 4 第三方额度池已耗尽（429）不再用于 Gemini 4 路由。
+    `pi` 仅支持 tmux 模式。自动路由优先使用 `pi` 执行 L0（DeepSeek V4.1 Flash，
+    5h 额度 <15% 切 `pi` Hydrogen）、L1（Hydrogen）与双轨 L2（工程/修 Bug/DataOps
+    走 `opencode-go/deepseek-v4.1-flash`，5h 额度 <25% 回退 `pi` Neon high；
+    `StrategyResearch` 保持 `pi` Neon high），L3 最高推理保留 `agy`（Carbon /
+    Orchestrator）。
 - `agy` 的 hook sink 为 `~/.local/share/loop/runs/<task_ref>/agy-hooks.ndjson`
   （`LOOP_ENGINE_AGY_HOOK_ROOT` 可覆盖），由
   `~/.gemini/config/hooks.json` 的 `loop-task` 条目在设置 `LOOP_HOOK_SINK`
