@@ -219,7 +219,10 @@ impl SupervisorHarness {
              Be concise, factual, and never fabricate command output."
         );
 
-        let mut messages = vec![ChatMessage::system(system_prompt), ChatMessage::user(prompt)];
+        let mut messages = vec![
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(prompt),
+        ];
         let mut traces = Vec::new();
 
         for step in 1..=self.max_steps {

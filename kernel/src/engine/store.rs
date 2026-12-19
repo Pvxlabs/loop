@@ -1091,6 +1091,8 @@ impl Store {
         if !model::provider_supported(&request.provider) {
             return Err("PROVIDER_UNSUPPORTED".into());
         }
+        let routing_policy = crate::engine::routing_policy::load_for_db(&self.path);
+        routing_policy.validate_submission(&request.provider, request.model.as_deref())?;
         let prompt = request.prompt.trim().to_owned();
         if prompt.is_empty() {
             return Err("PROMPT_REQUIRED".into());
@@ -1144,7 +1146,7 @@ impl Store {
                     .filter(|value| !value.trim().is_empty())
             })
             .unwrap_or_else(|| model::default_title(&prompt));
-        if request.continue_session {
+        let model = if request.continue_session {
             let Some(parent) = parent.as_ref() else {
                 return Err("CONTINUE_SESSION_REQUIRES_PARENT".into());
             };
@@ -1154,39 +1156,75 @@ impl Store {
             if parent.provider != request.provider {
                 return Err("PROVIDER_MISMATCH".into());
             }
-        }
+            if let Some(parent_model) = parent.model.as_deref() {
+                routing_policy.validate_submission(&request.provider, Some(parent_model))?;
+            }
+            let effective = model.or_else(|| parent.model.clone());
+            routing_policy.validate_submission(&request.provider, effective.as_deref())?;
+            if effective.is_none()
+                && routing_policy
+                    .providers
+                    .get(&request.provider.trim().to_ascii_lowercase())
+                    .is_some_and(|cfg| !cfg.allow_cli_default)
+            {
+                return Err("MODEL_ROUTING_POLICY_INVALID".into());
+            }
+            effective
+        } else {
+            let resolved = model.or_else(|| {
+                routing_policy
+                    .default_model_for(&request.provider)
+                    .map(str::to_owned)
+            });
+            routing_policy.validate_submission(&request.provider, resolved.as_deref())?;
+            resolved
+        };
         // A follow-up reuses the native session, so no `[Upstream Task
         // Context]` or `[Loop Shared Memory]` block is composed here; the tmux
         // runner only injects the upstream summary when it must fall back to a
         // fresh conversation.
-        let (effective_prompt, resolved_capsule_id, resolved_capsule_name) =
-            if request.continue_session {
-                let cap_id = request
-                    .capsule_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| parent.as_ref().and_then(|p| p.capsule_id.clone()));
-                let cap_name = if cap_id.as_deref() == Some("none") {
-                    None
-                } else {
-                    parent.as_ref().and_then(|p| p.capsule_name.clone())
-                };
-                (prompt.clone(), cap_id, cap_name)
+        let (effective_prompt, resolved_capsule_id, resolved_capsule_name) = if request
+            .continue_session
+        {
+            let cap_id = request
+                .capsule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| parent.as_ref().and_then(|p| p.capsule_id.clone()));
+            let cap_name = if cap_id.as_deref() == Some("none") {
+                None
             } else {
-                let capsules_dir = crate::engine::capsules::capsules_root_for_db(&self.path);
-                let resolution = crate::engine::capsules::resolve_capsule_for_prompt(
-                    &capsules_dir,
-                    request.capsule_id.as_deref(),
-                    &prompt,
-                    Some(Path::new(&workspace)),
-                    !cfg!(test),
-                )?;
-                let bare_mode = resolution.mode == "none";
-                let known_workspaces = self.list_workspace_memory(32).unwrap_or_default();
-                let base_effective = model::compose_prompt(&prompt, parent.as_ref());
-                let composed = crate::engine::memory::inject_memory_into_prompt_with_capsule(
+                parent.as_ref().and_then(|p| p.capsule_name.clone())
+            };
+            (prompt.clone(), cap_id, cap_name)
+        } else {
+            let is_readonly_submit =
+                crate::engine::tmux_runner::prompt_or_title_has_readonly_marker(&prompt, &title);
+            let effective_capsule_req = match request
+                .capsule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit) => Some(explicit),
+                None if is_readonly_submit => Some("none"),
+                None => None,
+            };
+            let capsules_dir = crate::engine::capsules::capsules_root_for_db(&self.path);
+            let resolution = crate::engine::capsules::resolve_capsule_for_prompt(
+                &capsules_dir,
+                effective_capsule_req,
+                &prompt,
+                Some(Path::new(&workspace)),
+                !cfg!(test),
+            )?;
+            let bare_mode = resolution.mode == "none";
+            let known_workspaces = self.list_workspace_memory(32).unwrap_or_default();
+            let base_effective = model::compose_prompt(&prompt, parent.as_ref());
+            let composed =
+                crate::engine::memory::inject_memory_into_prompt_with_capsule_for_provider(
                     &crate::engine::memory::memory_root_for_db(&self.path),
                     Some(&project),
                     Some(Path::new(&workspace)),
@@ -1195,14 +1233,15 @@ impl Store {
                     &known_workspaces,
                     &base_effective,
                     crate::engine::memory::DEFAULT_PROMPT_MEMORY_CHARS,
+                    Some(&request.provider),
                 );
-                let (cap_id, cap_name) = match resolution.capsule {
-                    Some(cap) => (Some(cap.id), Some(cap.name)),
-                    None if bare_mode => (Some("none".to_owned()), None),
-                    None => (None, None),
-                };
-                (composed, cap_id, cap_name)
+            let (cap_id, cap_name) = match resolution.capsule {
+                Some(cap) => (Some(cap.id), Some(cap.name)),
+                None if bare_mode => (Some("none".to_owned()), None),
+                None => (None, None),
             };
+            (composed, cap_id, cap_name)
+        };
         let parent_session_id = match (request.continue_session, parent.as_ref()) {
             (true, Some(parent)) => self.native_session_id(&parent.provider, &parent.task_ref)?,
             _ => None,
@@ -1511,12 +1550,12 @@ impl Store {
         Ok(handle)
     }
 
-/// SQL predicate restricting activity feed pagination to event kinds that
-/// `projection::activity_item` actually renders. Without this filter, bursts
-/// of non-rendered telemetry (such as `job.progress` ticks emitted while a
-/// background workload finishes after `provider.result`) can fill the entire
-/// `LIMIT 40` window and make a completed conversation appear blank.
-const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking','provider.assistant.message','provider.assistant.content','provider.assistant.tool_use','provider.user.tool_result','provider.user.message','provider.result','provider.error','provider.interrupted','provider.stalled','provider.session.init','provider.turn.accepted','task.started','execution.started','provider.tmux.started','provider.tmux.launch','provider.tmux.resume','provider.resume.fallback','provider.tmux.trust_accepted','provider.tmux.prompt_injected','provider.tmux.prompt_submit_retry','provider.tmux.start_retry','provider.tmux.cancel_requested','provider.tmux.pane_dead','provider.tmux.unavailable','provider.hook.session_start','provider.hook.stop','engine.cancel.requested')";
+    /// SQL predicate restricting activity feed pagination to event kinds that
+    /// `projection::activity_item` actually renders. Without this filter, bursts
+    /// of non-rendered telemetry (such as `job.progress` ticks emitted while a
+    /// background workload finishes after `provider.result`) can fill the entire
+    /// `LIMIT 40` window and make a completed conversation appear blank.
+    const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking','provider.assistant.message','provider.assistant.content','provider.assistant.tool_use','provider.user.tool_result','provider.user.message','provider.result','provider.error','provider.interrupted','provider.stalled','provider.session.init','provider.turn.accepted','task.started','execution.started','provider.tmux.started','provider.tmux.launch','provider.tmux.resume','provider.resume.fallback','provider.tmux.trust_accepted','provider.tmux.prompt_injected','provider.tmux.prompt_submit_retry','provider.tmux.start_retry','provider.tmux.cancel_requested','provider.tmux.pane_dead','provider.tmux.unavailable','provider.hook.session_start','provider.hook.stop','engine.cancel.requested')";
 
     const EPHEMERAL_EXECUTION_KINDS: &str =
         "'provider.assistant.thinking','provider.assistant.tool_use','provider.user.tool_result'";
@@ -1614,25 +1653,42 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         let (managed, is_managed_task) = {
             let connection = self.lock()?;
             let exists: bool = connection
-                .query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)", params![task_ref], |r| r.get(0))
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)",
+                    params![task_ref],
+                    |r| r.get(0),
+                )
                 .unwrap_or(false);
             if !exists {
                 ((Vec::new(), false), false)
             } else {
-                let cutoff = compact.then(|| Self::managed_ephemeral_cutoff_seq(&connection, task_ref, execution_ref));
+                let cutoff = compact.then(|| {
+                    Self::managed_ephemeral_cutoff_seq(&connection, task_ref, execution_ref)
+                });
                 let filter = Self::activity_filter_clause(cutoff);
                 let mut statement = db(connection.prepare(&format!(
                     "SELECT {EVENT_COLUMNS} FROM events WHERE task_ref = ?1 AND execution_ref = ?2 AND seq > ?3 AND {filter} ORDER BY seq ASC LIMIT ?4"
                 )))?;
-                let rows = db(statement.query_map(params![task_ref, execution_ref, after_seq, (limit + 1) as i64], model::event_from_row))?;
-                let mut events = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
+                let rows = db(statement.query_map(
+                    params![task_ref, execution_ref, after_seq, (limit + 1) as i64],
+                    model::event_from_row,
+                ))?;
+                let mut events = rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
                 let has_more = events.len() > limit;
                 events.truncate(limit);
                 ((events, has_more), true)
             }
         };
         if !is_managed_task {
-            return self.external_activity(task_ref, execution_ref, ActivityQuery::After(after_seq), limit, compact);
+            return self.external_activity(
+                task_ref,
+                execution_ref,
+                ActivityQuery::After(after_seq),
+                limit,
+                compact,
+            );
         }
         Ok(managed)
     }
@@ -1659,18 +1715,29 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         let (managed, is_managed_task) = {
             let connection = self.lock()?;
             let exists: bool = connection
-                .query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)", params![task_ref], |r| r.get(0))
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)",
+                    params![task_ref],
+                    |r| r.get(0),
+                )
                 .unwrap_or(false);
             if !exists {
                 ((Vec::new(), false), false)
             } else {
-                let cutoff = compact.then(|| Self::managed_ephemeral_cutoff_seq(&connection, task_ref, execution_ref));
+                let cutoff = compact.then(|| {
+                    Self::managed_ephemeral_cutoff_seq(&connection, task_ref, execution_ref)
+                });
                 let filter = Self::activity_filter_clause(cutoff);
                 let mut statement = db(connection.prepare(&format!(
                     "SELECT {EVENT_COLUMNS} FROM events WHERE task_ref = ?1 AND execution_ref = ?2 AND seq < ?3 AND {filter} ORDER BY seq DESC LIMIT ?4"
                 )))?;
-                let rows = db(statement.query_map(params![task_ref, execution_ref, before_seq, (limit + 1) as i64], model::event_from_row))?;
-                let mut events = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
+                let rows = db(statement.query_map(
+                    params![task_ref, execution_ref, before_seq, (limit + 1) as i64],
+                    model::event_from_row,
+                ))?;
+                let mut events = rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
                 let has_more = events.len() > limit;
                 events.truncate(limit);
                 events.reverse();
@@ -1678,7 +1745,13 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             }
         };
         if !is_managed_task {
-            return self.external_activity(task_ref, execution_ref, ActivityQuery::Before(before_seq), limit, compact);
+            return self.external_activity(
+                task_ref,
+                execution_ref,
+                ActivityQuery::Before(before_seq),
+                limit,
+                compact,
+            );
         }
         Ok(managed)
     }
@@ -1703,18 +1776,29 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         let (managed, is_managed_task) = {
             let connection = self.lock()?;
             let exists: bool = connection
-                .query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)", params![task_ref], |r| r.get(0))
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)",
+                    params![task_ref],
+                    |r| r.get(0),
+                )
                 .unwrap_or(false);
             if !exists {
                 ((Vec::new(), false), false)
             } else {
-                let cutoff = compact.then(|| Self::managed_ephemeral_cutoff_seq(&connection, task_ref, execution_ref));
+                let cutoff = compact.then(|| {
+                    Self::managed_ephemeral_cutoff_seq(&connection, task_ref, execution_ref)
+                });
                 let filter = Self::activity_filter_clause(cutoff);
                 let mut statement = db(connection.prepare(&format!(
                     "SELECT {EVENT_COLUMNS} FROM events WHERE task_ref = ?1 AND execution_ref = ?2 AND {filter} ORDER BY seq DESC LIMIT ?3"
                 )))?;
-                let rows = db(statement.query_map(params![task_ref, execution_ref, (limit + 1) as i64], model::event_from_row))?;
-                let mut events = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
+                let rows = db(statement.query_map(
+                    params![task_ref, execution_ref, (limit + 1) as i64],
+                    model::event_from_row,
+                ))?;
+                let mut events = rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
                 let has_more = events.len() > limit;
                 events.truncate(limit);
                 events.reverse();
@@ -1722,7 +1806,13 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             }
         };
         if !is_managed_task {
-            return self.external_activity(task_ref, execution_ref, ActivityQuery::Latest, limit, compact);
+            return self.external_activity(
+                task_ref,
+                execution_ref,
+                ActivityQuery::Latest,
+                limit,
+                compact,
+            );
         }
         Ok(managed)
     }
@@ -1750,9 +1840,12 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             ),
         };
         let connection = self.lock()?;
-        let cutoff = compact.then(|| Self::external_ephemeral_cutoff_seq(&connection, task_ref, execution_ref));
+        let cutoff = compact
+            .then(|| Self::external_ephemeral_cutoff_seq(&connection, task_ref, execution_ref));
         let filter = Self::activity_filter_clause(cutoff);
-        let rendered_sql = sql.replace("{EVENT_COLUMNS}", EVENT_COLUMNS).replace("{FILTER}", &filter);
+        let rendered_sql = sql
+            .replace("{EVENT_COLUMNS}", EVENT_COLUMNS)
+            .replace("{FILTER}", &filter);
         let mut statement = db(connection.prepare(&rendered_sql))?;
         let rows = match query {
             ActivityQuery::Latest => db(statement.query_map(
@@ -2040,7 +2133,10 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
                 "SELECT workspace, worktree_path FROM tasks WHERE state IN ('RUNNING','QUEUED')",
             ))?;
             let rows = db(stmt.query_map([], |row| {
-                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
             }))?;
             for (ws, wt) in rows.flatten() {
                 for raw in [ws, wt].into_iter().flatten() {
@@ -2272,7 +2368,13 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         let changed = db(transaction.execute(
             "UPDATE tasks SET workspace = ?1, source_workspace = ?2, worktree_path = ?1, \
              worktree_branch = ?3, updated_at = ?4 WHERE task_ref = ?5 AND state = 'QUEUED'",
-            params![worktree_path, source_workspace, worktree_branch, now, task_ref],
+            params![
+                worktree_path,
+                source_workspace,
+                worktree_branch,
+                now,
+                task_ref
+            ],
         ))?;
         if changed > 0 {
             insert_event(
@@ -2726,8 +2828,10 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             return Ok((String::new(), candidate_exec_ref.map(str::to_owned)));
         }
         let connection = self.lock()?;
-        Ok(resolve_active_turn_in_tx(&connection, needle, candidate_exec_ref)?
-            .unwrap_or_else(|| (needle.to_owned(), candidate_exec_ref.map(str::to_owned))))
+        Ok(
+            resolve_active_turn_in_tx(&connection, needle, candidate_exec_ref)?
+                .unwrap_or_else(|| (needle.to_owned(), candidate_exec_ref.map(str::to_owned))),
+        )
     }
 
     /// Live `tmux` turns preserved across an engine restart (`tasks.state = 'RUNNING'`,
@@ -3169,8 +3273,12 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         );
         self.record_isolation_completion_footer(task_ref, finish.state, converge.as_ref());
         if finish.state == model::TASK_COMPLETED
-            && let Some(result_text) = finish.result_text.as_deref().filter(|s| !s.trim().is_empty())
+            && let Some(result_text) = finish
+                .result_text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
             && let Ok(Some(task)) = self.get_task(task_ref)
+            && self.should_distill_completed_task(&task, finish.result_status.as_deref())
         {
             crate::engine::memory::spawn_background_distill(
                 task.host,
@@ -3181,6 +3289,34 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             );
         }
         Ok(())
+    }
+
+    /// True when a completed task represents a durable engineering/research outcome
+    /// eligible for background shared-memory distillation (excluding read-only audits,
+    /// explicit bare `capsule_id="none"` runs, external wild CLI sessions, failed result
+    /// statuses, and `/tmp` or home-root scratch workspaces).
+    pub fn should_distill_completed_task(
+        &self,
+        task: &TaskRow,
+        result_status: Option<&str>,
+    ) -> bool {
+        if crate::engine::tmux_runner::is_read_only_task(Some(self), task)
+            || crate::engine::tmux_runner::is_bare_capsule_task(task)
+            || task.execution_mode == "external"
+            || task.task_ref.starts_with("tsk_ext_")
+        {
+            return false;
+        }
+        if result_status.is_some_and(|st| {
+            matches!(
+                st.trim().to_ascii_uppercase().as_str(),
+                "FAIL" | "FAILED" | "CANCELLED" | "ERROR" | "BLOCKED"
+            )
+        }) {
+            return false;
+        }
+        let effective_ws = task.source_workspace.as_deref().unwrap_or(&task.workspace);
+        !crate::engine::memory::should_skip_workspace_distill(effective_ws, &task.project)
     }
 
     /// Sweep transient token-tick noise, expired intermediate stream events on
@@ -3738,10 +3874,7 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             "DELETE FROM experiments WHERE job_ref = ?1",
             params![job_ref],
         ))?;
-        db(transaction.execute(
-            "DELETE FROM task_jobs WHERE job_ref = ?1",
-            params![job_ref],
-        ))?;
+        db(transaction.execute("DELETE FROM task_jobs WHERE job_ref = ?1", params![job_ref]))?;
         db(transaction.commit())?;
         Ok(())
     }
@@ -3865,7 +3998,11 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
         {
             return Ok(None);
         }
-        let git = if existing.as_ref().and_then(|row| row.git_sha.as_ref()).is_some() {
+        let git = if existing
+            .as_ref()
+            .and_then(|row| row.git_sha.as_ref())
+            .is_some()
+        {
             crate::engine::experiments::GitSnapshot::default()
         } else {
             crate::engine::experiments::capture_git_snapshot(Path::new(&job.cwd))
@@ -3874,15 +4011,13 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             &job.started_at,
             job.completed_at.as_deref().unwrap_or(&job.updated_at),
         );
-        let artifacts = crate::engine::jobs::verify_artifacts(job.expected_artifacts_json.as_deref());
+        let artifacts =
+            crate::engine::jobs::verify_artifacts(job.expected_artifacts_json.as_deref());
         let artifacts_json = (!artifacts.is_empty()).then(|| {
             Value::Array(artifacts.iter().map(|check| check.to_json()).collect()).to_string()
         });
-        let strategy_tag = crate::engine::experiments::infer_strategy_tag(
-            &job.name,
-            &job.command,
-            &job.cwd,
-        );
+        let strategy_tag =
+            crate::engine::experiments::infer_strategy_tag(&job.name, &job.command, &job.cwd);
         let row = self.upsert_experiment(&ExperimentWrite {
             job_ref: job.job_ref,
             task_ref: job.task_ref,
@@ -4755,9 +4890,7 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
                  updated_at = ?1 WHERE task_ref = ?2",
                 params![now, task_ref],
             ))?;
-            if *exec_restarted_failed
-                && let Some(execution_ref) = exec_ref.as_deref()
-            {
+            if *exec_restarted_failed && let Some(execution_ref) = exec_ref.as_deref() {
                 // Re-open into RUNNING so Step 4 below applies unified completion
                 // evidence and live tmux/PID liveness verification.
                 db(transaction.execute(
@@ -5100,7 +5233,11 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
     }
 
     /// Increment usage count and merge newly learned prompt keywords into a workspace row.
-    pub fn record_workspace_usage(&self, workspace: &str, incoming_keywords: &[String]) -> Result<()> {
+    pub fn record_workspace_usage(
+        &self,
+        workspace: &str,
+        incoming_keywords: &[String],
+    ) -> Result<()> {
         let now = model::now();
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -5115,10 +5252,8 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
             db(transaction.commit())?;
             return Ok(());
         };
-        let merged = crate::engine::workspace_memory::merge_keywords(
-            &existing_keywords,
-            incoming_keywords,
-        );
+        let merged =
+            crate::engine::workspace_memory::merge_keywords(&existing_keywords, incoming_keywords);
         db(transaction.execute(
             "UPDATE workspace_memory SET keywords = ?1, use_count = use_count + 1, \
              last_used_at = ?2, updated_at = ?2 WHERE workspace = ?3",
@@ -5139,19 +5274,21 @@ const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking'
              ORDER BY use_count DESC, COALESCE(last_used_at, '') DESC, updated_at DESC \
              LIMIT ?1",
         ))?;
-        let rows = db(statement.query_map(params![limit.clamp(1, 200) as i64], |row| {
-            Ok(crate::engine::workspace_memory::WorkspaceMemoryRow {
-                workspace: row.get(0)?,
-                name: row.get(1)?,
-                git_remote: row.get(2)?,
-                summary: row.get(3)?,
-                keywords: row.get(4)?,
-                use_count: row.get(5)?,
-                last_used_at: row.get(6)?,
-                discovered_at: row.get(7)?,
-                updated_at: row.get(8)?,
-            })
-        }))?;
+        let rows = db(
+            statement.query_map(params![limit.clamp(1, 200) as i64], |row| {
+                Ok(crate::engine::workspace_memory::WorkspaceMemoryRow {
+                    workspace: row.get(0)?,
+                    name: row.get(1)?,
+                    git_remote: row.get(2)?,
+                    summary: row.get(3)?,
+                    keywords: row.get(4)?,
+                    use_count: row.get(5)?,
+                    last_used_at: row.get(6)?,
+                    discovered_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            }),
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|_| "ENGINE_STORE_UNAVAILABLE".into())
     }
@@ -5628,7 +5765,11 @@ impl Store {
         Ok(ingested)
     }
 
-    pub fn list_federated_tasks(&self, state: &str, limit: usize) -> Result<Vec<FederatedTaskRecord>> {
+    pub fn list_federated_tasks(
+        &self,
+        state: &str,
+        limit: usize,
+    ) -> Result<Vec<FederatedTaskRecord>> {
         let clause = match state {
             "active" => "state IN ('QUEUED','RUNNING')",
             "recent" => "state IN ('COMPLETED','FAILED','CANCELLED')",
@@ -5803,9 +5944,7 @@ mod tests {
         assert_eq!(campaign.critic_provider.as_deref(), Some("pi"));
 
         let connection = store.lock().unwrap();
-        let count = |sql: &str| -> i64 {
-            connection.query_row(sql, [], |row| row.get(0)).unwrap()
-        };
+        let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
         assert_eq!(
             count("SELECT COUNT(*) FROM executions WHERE execution_ref = 'exe_legacy'"),
             1
@@ -6092,7 +6231,9 @@ mod tests {
             started_at: model::now(),
         };
 
-        store.register_job(&mk_job("job_exp_aaaa1111", "leadmm-a")).unwrap();
+        store
+            .register_job(&mk_job("job_exp_aaaa1111", "leadmm-a"))
+            .unwrap();
         store
             .update_job_telemetry(
                 "job_exp_aaaa1111",
@@ -6105,9 +6246,13 @@ mod tests {
                 Some(r#"{"net_bp": 1.25, "boot_p05": 0.02}"#),
             )
             .unwrap();
-        store.finish_job("job_exp_aaaa1111", model::JOB_COMPLETED, Some(0)).unwrap();
+        store
+            .finish_job("job_exp_aaaa1111", model::JOB_COMPLETED, Some(0))
+            .unwrap();
 
-        store.register_job(&mk_job("job_exp_bbbb2222", "leadmm-b")).unwrap();
+        store
+            .register_job(&mk_job("job_exp_bbbb2222", "leadmm-b"))
+            .unwrap();
         store
             .update_job_telemetry(
                 "job_exp_bbbb2222",
@@ -6120,7 +6265,9 @@ mod tests {
                 Some(r#"{"net_bp": 3.39, "boot_p05": -0.02}"#),
             )
             .unwrap();
-        store.finish_job("job_exp_bbbb2222", model::JOB_COMPLETED, Some(0)).unwrap();
+        store
+            .finish_job("job_exp_bbbb2222", model::JOB_COMPLETED, Some(0))
+            .unwrap();
 
         let exp_a = store.get_experiment("job_exp_aaaa1111").unwrap().unwrap();
         assert_eq!(exp_a.verdict, model::EXP_VERDICT_EXPLORE);
@@ -6137,7 +6284,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(annotated.verdict, model::EXP_VERDICT_PASS);
-        assert_eq!(annotated.verdict_note.as_deref(), Some("2.5ms stress passed"));
+        assert_eq!(
+            annotated.verdict_note.as_deref(),
+            Some("2.5ms stress passed")
+        );
 
         let ranked = store
             .list_experiments(&ExperimentFilter {
@@ -6250,7 +6400,11 @@ value = 0.0
                 started_at: model::now(),
             })
             .unwrap();
-        assert!(store.set_waiting_jobs(&task.task_ref, "exe_gate_1").unwrap());
+        assert!(
+            store
+                .set_waiting_jobs(&task.task_ref, "exe_gate_1")
+                .unwrap()
+        );
         store
             .update_job_telemetry(
                 "job_cand_0002",
@@ -6337,8 +6491,8 @@ value = 0.0
             ),
         )
         .unwrap();
-        let sink = crate::engine::agy_hooks::sink_path(&dir.path().join("runs"), &t_agy.task_ref)
-            .unwrap();
+        let sink =
+            crate::engine::agy_hooks::sink_path(&dir.path().join("runs"), &t_agy.task_ref).unwrap();
         fs::write(
             &sink,
             format!(
@@ -6372,7 +6526,11 @@ value = 0.0
                 callback_chat: None,
             })
             .unwrap();
-        assert!(store.claim(&t_interrupted.task_ref, "exe_rec_fail").unwrap());
+        assert!(
+            store
+                .claim(&t_interrupted.task_ref, "exe_rec_fail")
+                .unwrap()
+        );
 
         assert_eq!(store.recover_interrupted().unwrap(), 3);
 
@@ -6430,8 +6588,8 @@ value = 0.0
             )
             .unwrap();
         // Write Turn 1's Stop hook to the shared sink (must NOT falsely complete Turn 3!).
-        let sink = crate::engine::agy_hooks::sink_path(&dir.path().join("runs"), &t1.task_ref)
-            .unwrap();
+        let sink =
+            crate::engine::agy_hooks::sink_path(&dir.path().join("runs"), &t1.task_ref).unwrap();
         fs::write(
             &sink,
             format!(
@@ -6620,7 +6778,9 @@ value = 0.0
             )
             .unwrap();
         }
-        store.set_manual_tmux_state(&t3.task_ref, true, None).unwrap();
+        store
+            .set_manual_tmux_state(&t3.task_ref, true, None)
+            .unwrap();
         let manual_t3 = store.get_task(&t3.task_ref).unwrap().unwrap();
         assert_eq!(manual_t3.state, model::TASK_RUNNING);
         assert_eq!(manual_t3.error_code, None);
@@ -6742,7 +6902,10 @@ value = 0.0
             .unwrap()
             .unwrap();
         assert_eq!(first.state, model::TASK_FAILED);
-        assert_eq!(first.error_code.as_deref(), Some("AGY_SESSION_START_TIMEOUT"));
+        assert_eq!(
+            first.error_code.as_deref(),
+            Some("AGY_SESSION_START_TIMEOUT")
+        );
 
         let second = store.latest_execution(&task.task_ref).unwrap().unwrap();
         assert_eq!(second.execution_ref, "exe_retry_2");
@@ -6766,5 +6929,78 @@ value = 0.0
             payload["error_code"].as_str(),
             Some("AGY_SESSION_START_TIMEOUT")
         );
+    }
+
+    #[test]
+    fn readonly_defaults_to_bare_capsule_and_skips_background_distill() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_ws = dir.path().join("loop");
+        std::fs::create_dir_all(&repo_ws).unwrap();
+        std::fs::write(repo_ws.join("FACTS.md"), "# Loop Facts\n").unwrap();
+        let store = Store::open(&dir.path().join("engine.sqlite3")).unwrap();
+
+        let ro_task = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: repo_ws.to_string_lossy().into_owned(),
+                prompt: "[LOOP_READONLY]\n精确审计 capsules.rs L1660-L1730".into(),
+                title: Some("切片审计胶囊渲染".into()),
+                project: Some("loop".into()),
+                model: Some("claude-opus-5-5-high@high".into()),
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: None,
+                callback_chat: None,
+            })
+            .unwrap();
+        assert_eq!(ro_task.capsule_id.as_deref(), Some("none"));
+        assert_eq!(ro_task.effective_prompt, ro_task.prompt);
+        assert!(!store.should_distill_completed_task(&ro_task, Some("PASS")));
+
+        let explicit_cap_ro = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: repo_ws.to_string_lossy().into_owned(),
+                prompt: "[LOOP_READONLY]\n带胶囊审计".into(),
+                title: Some("带胶囊审计".into()),
+                project: Some("loop".into()),
+                model: Some("claude-opus-5-5-high@high".into()),
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("loop-dev".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert_eq!(explicit_cap_ro.capsule_id.as_deref(), Some("loop-dev"));
+        assert!(
+            !explicit_cap_ro
+                .effective_prompt
+                .contains("inspect_artifact")
+        );
+        assert!(!store.should_distill_completed_task(&explicit_cap_ro, Some("PASS")));
+
+        let normal_task = store
+            .submit(SubmitRequest {
+                provider: "pi".into(),
+                workspace: repo_ws.to_string_lossy().into_owned(),
+                prompt: "实现保留期裁剪单测".into(),
+                title: Some("实现保留期裁剪单测".into()),
+                project: Some("loop".into()),
+                model: Some("opencode-go/deepseek-v4.1-flash".into()),
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("loop-dev".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(normal_task.effective_prompt.contains("inspect_artifact"));
+        assert!(store.should_distill_completed_task(&normal_task, Some("PASS")));
+        assert!(!store.should_distill_completed_task(&normal_task, Some("FAILED")));
     }
 }

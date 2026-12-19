@@ -28,6 +28,7 @@ pub mod pi_session;
 pub mod projection;
 pub mod providers;
 pub mod repo_steward;
+pub mod routing_policy;
 pub mod runner;
 pub mod scheduler;
 pub mod shell_exec;

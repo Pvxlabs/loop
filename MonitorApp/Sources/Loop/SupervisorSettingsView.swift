@@ -13,6 +13,8 @@ struct SupervisorSettingsView: View {
     ]
 
     private let cruiseThresholds: [Int] = [15, 30, 60, 120]
+    private let l0QuotaThresholds: [Int] = [10, 15, 20, 25]
+    private let l2QuotaThresholds: [Int] = [15, 25, 35, 50]
 
     var body: some View {
         LinearSettingsPage(title: "Supervisor") {
@@ -40,6 +42,114 @@ struct SupervisorSettingsView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                }
+            }
+
+            // MARK: - Hot-Reloadable Model Routing Policy (`/v1/routing/policy`)
+            LinearSettingsSection("模型路由") {
+                LinearSettingsRow(
+                    title: "L0 5h 回退水位",
+                    icon: "gauge.with.dots.needle.bottom.0percent"
+                ) {
+                    HStack(spacing: 4) {
+                        ForEach(l0QuotaThresholds, id: \.self) { pct in
+                            LinearChoicePill(
+                                title: "\(pct)%",
+                                selected: Int(store.routingPolicy.quotaThresholds.opencode5hL0MinPct.rounded()) == pct
+                            ) {
+                                var next = store.routingPolicy
+                                next.quotaThresholds.opencode5hL0MinPct = Double(pct)
+                                Task { await store.updateRoutingPolicy(next) }
+                            }
+                        }
+                    }
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(
+                    title: "L2 5h 回退水位",
+                    icon: "gauge.with.dots.needle.33percent"
+                ) {
+                    HStack(spacing: 4) {
+                        ForEach(l2QuotaThresholds, id: \.self) { pct in
+                            LinearChoicePill(
+                                title: "\(pct)%",
+                                selected: Int(store.routingPolicy.quotaThresholds.opencode5hL2MinPct.rounded()) == pct
+                            ) {
+                                var next = store.routingPolicy
+                                next.quotaThresholds.opencode5hL2MinPct = Double(pct)
+                                Task { await store.updateRoutingPolicy(next) }
+                            }
+                        }
+                    }
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                agyTierRow(
+                    title: "L1 日常编码",
+                    icon: "bolt",
+                    currentModel: store.routingPolicy.tiers.l1Default.model
+                ) { chosenID in
+                    var next = store.routingPolicy
+                    next.tiers.l1Default = makeAgyTarget(baseID: chosenID, effort: "medium")
+                    next.tiers.l1Bugfix = makeAgyTarget(baseID: chosenID, effort: "high")
+                    next.tiers.l0Fallback = makeAgyTarget(baseID: chosenID, effort: "medium")
+                    Task { await store.updateRoutingPolicy(next) }
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                agyTierRow(
+                    title: "L2 策略研究",
+                    icon: "chart.xyaxis.line",
+                    currentModel: store.routingPolicy.tiers.l2Research.model
+                ) { chosenID in
+                    var next = store.routingPolicy
+                    next.tiers.l2Research = makeAgyTarget(baseID: chosenID, effort: "high")
+                    next.tiers.l2EngFallback = makeAgyTarget(baseID: chosenID, effort: "high")
+                    Task { await store.updateRoutingPolicy(next) }
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                agyTierRow(
+                    title: "L3 深度推理",
+                    icon: "cpu",
+                    currentModel: store.routingPolicy.tiers.l3Primary.model
+                ) { chosenID in
+                    var next = store.routingPolicy
+                    next.tiers.l3Primary = makeAgyTarget(baseID: chosenID, effort: "high")
+                    Task { await store.updateRoutingPolicy(next) }
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                agyTierRow(
+                    title: "只读精准审计",
+                    icon: "checkmark.shield",
+                    currentModel: store.routingPolicy.auditPolicy.model
+                ) { chosenID in
+                    var next = store.routingPolicy
+                    let target = makeAgyTarget(baseID: chosenID, effort: "high")
+                    next.auditPolicy.provider = "agy"
+                    next.auditPolicy.model = target.wireModel ?? target.model
+                    next.auditPolicy.effort = target.effort
+                    Task { await store.updateRoutingPolicy(next) }
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(
+                    title: "策略配置",
+                    icon: "slider.horizontal.3",
+                    meta: "~/.local/share/loop/routing-policy.json",
+                    monoMeta: true
+                ) {
+                    LinearPillButton(title: "热重载") {
+                        Task { await store.refreshRoutingPolicy() }
+                    }
                 }
             }
 
@@ -117,7 +227,50 @@ struct SupervisorSettingsView: View {
             }
         }
         .task {
+            await store.refreshRoutingPolicy()
             await store.refreshCruise()
+        }
+    }
+
+    private var selectableAgyPresets: [CLIModelPreset] {
+        CLIModelPreset.allPresets(for: "agy").filter { !$0.id.isEmpty }
+    }
+
+    private func makeAgyTarget(baseID: String, effort: String) -> RoutingTierTarget {
+        let clean = RoutingPolicy.stripAgyEffortSuffix(baseID)
+        if clean.lowercased().contains("orchestrator") {
+            return RoutingTierTarget(provider: "agy", model: clean, effort: nil, wireModel: clean)
+        }
+        return RoutingTierTarget(provider: "agy", model: clean, effort: effort, wireModel: "\(clean)-\(effort)")
+    }
+
+    private func agyTierRow(
+        title: String,
+        icon: String,
+        currentModel: String,
+        onSelect: @escaping (String) -> Void
+    ) -> some View {
+        let currentBase = RoutingPolicy.stripAgyEffortSuffix(currentModel)
+        let resolved = CLIModelPreset.resolvePreset(for: "agy", modelID: currentBase)
+        return LinearSettingsRow(title: title, icon: icon) {
+            Menu {
+                ForEach(selectableAgyPresets) { preset in
+                    Button {
+                        onSelect(preset.id)
+                    } label: {
+                        if preset.id.caseInsensitiveCompare(currentBase) == .orderedSame {
+                            Label(preset.shortBadge, systemImage: "checkmark")
+                        } else {
+                            Text(preset.shortBadge)
+                        }
+                    }
+                }
+            } label: {
+                LinearMenuLabel(title: resolved.shortBadge)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
         }
     }
 }

@@ -238,7 +238,11 @@ fn normalize_git_remote(url: &str) -> Option<String> {
     }
     let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() >= 2 {
-        return Some(format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]));
+        return Some(format!(
+            "{}/{}",
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        ));
     }
     Some(trimmed.to_owned())
 }
@@ -605,7 +609,10 @@ fn match_exact_repo_name<'a>(
         if let Some(remote) = row.git_remote.as_deref() {
             let remote_lower = remote.to_ascii_lowercase();
             if remote_lower.len() >= 5 && prompt_lower.contains(&remote_lower) {
-                matches.push((row, remote_lower.len() * 12 + row.use_count.min(50) as usize));
+                matches.push((
+                    row,
+                    remote_lower.len() * 12 + row.use_count.min(50) as usize,
+                ));
             }
         }
     }

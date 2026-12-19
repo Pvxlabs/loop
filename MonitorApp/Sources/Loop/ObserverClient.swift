@@ -86,6 +86,12 @@ public protocol CruiseServing: Sendable {
     func decideCruiseProposal(id: String, decision: String, reason: String?) async throws -> CruiseStateSnapshot
 }
 
+/// Hot-reloadable control-plane routing policy endpoints (`/v1/routing/policy`).
+public protocol RoutingPolicyServing: Sendable {
+    func fetchRoutingPolicy() async throws -> RoutingPolicy
+    func updateRoutingPolicy(_ policy: RoutingPolicy) async throws -> RoutingPolicy
+}
+
 /// Server-published desktop app releases. `latestAppRelease` answers `nil` when
 /// the Observer has no release (HTTP 404); download streams the signed zip to
 /// disk so it is not constrained by the 16 MiB JSON response bound.
@@ -558,8 +564,8 @@ enum ObserverHostChannel {
     }
 }
 
-public actor ObserverClient: ObserverServing, ArchiveSyncServing, CapsuleServing, CruiseServing, ActivityServing,
-                            NetworkObservationServing, AppUpdateServing {
+public actor ObserverClient: ObserverServing, ArchiveSyncServing, CapsuleServing, CruiseServing, RoutingPolicyServing,
+                            ActivityServing, NetworkObservationServing, AppUpdateServing {
     private let baseURL: URL
     private let session: URLSession
     private let streamSession: URLSession
@@ -1156,6 +1162,19 @@ public actor ObserverClient: ObserverServing, ArchiveSyncServing, CapsuleServing
         return snap
     }
 
+    public func fetchRoutingPolicy() async throws -> RoutingPolicy {
+        let policy: RoutingPolicy = try await get("v1/routing/policy")
+        guard policy.schemaVersion == "1" else { throw MonitorError.incompatibleSchema }
+        return policy
+    }
+
+    public func updateRoutingPolicy(_ policy: RoutingPolicy) async throws -> RoutingPolicy {
+        let body = try JSONEncoder().encode(policy)
+        let saved: RoutingPolicy = try await send("POST", "v1/routing/policy", body: body)
+        guard saved.schemaVersion == "1" else { throw MonitorError.incompatibleSchema }
+        return saved
+    }
+
     public func updateCruiseConfig(_ config: CruiseConfig) async throws -> CruiseStateSnapshot {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -1337,8 +1356,8 @@ struct ManualObserverNode: Codable, Identifiable, Equatable, Sendable {
 
 /// Aggregates multiple independent unified-engine Observers (for example P620 + iMac)
 /// behind the existing single-observer protocols without altering the read-only contract.
-actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, CruiseServing, ActivityServing,
-                         NetworkObservationServing, AppUpdateServing {
+actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, CruiseServing, RoutingPolicyServing,
+                         ActivityServing, NetworkObservationServing, AppUpdateServing {
     private let clients: [ObserverClient]
     private var taskOwners: [String: Int] = [:]
     private var cachedPages: [String: TaskPage] = [:]
@@ -1761,6 +1780,40 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
             proposals: sorted,
             lastRuns: runs
         )
+    }
+
+    func fetchRoutingPolicy() async throws -> RoutingPolicy {
+        var latest: RoutingPolicy?
+        var firstError: Error?
+        for client in clients {
+            do {
+                let p = try await client.fetchRoutingPolicy()
+                if let current = latest {
+                    if p.updatedAt > current.updatedAt { latest = p }
+                } else {
+                    latest = p
+                }
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if let latest { return latest }
+        throw firstError ?? MonitorError.invalidEndpoint
+    }
+
+    func updateRoutingPolicy(_ policy: RoutingPolicy) async throws -> RoutingPolicy {
+        var latest: RoutingPolicy?
+        var firstError: Error?
+        for client in clients {
+            do {
+                let saved = try await client.updateRoutingPolicy(policy)
+                latest = saved
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if let latest { return latest }
+        throw firstError ?? MonitorError.invalidEndpoint
     }
 
     func updateCruiseConfig(_ config: CruiseConfig) async throws -> CruiseStateSnapshot {

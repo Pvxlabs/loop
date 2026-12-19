@@ -2855,3 +2855,362 @@ extension ManagedJobLane {
         ManagedJobAdvisoryGate.evaluate(from: metrics)
     }
 }
+
+// MARK: - Hot-Reloadable Model Routing Policy (`/v1/routing/policy`)
+
+private struct RoutingAnyKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init(_ string: String) { self.stringValue = string }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+private extension KeyedDecodingContainer where K == RoutingAnyKey {
+    func decodeFirst<T: Decodable>(_ type: T.Type, keys: [String]) throws -> T? {
+        for k in keys {
+            let key = RoutingAnyKey(k)
+            if contains(key), let val = try decodeIfPresent(type, forKey: key) {
+                return val
+            }
+        }
+        return nil
+    }
+}
+
+public struct ProviderModelPolicy: Codable, Sendable, Equatable {
+    public var defaultModel: String
+    public var allowedModels: [String]
+    public var allowCliDefault: Bool
+
+    public init(defaultModel: String, allowedModels: [String], allowCliDefault: Bool = true) {
+        self.defaultModel = defaultModel
+        self.allowedModels = allowedModels
+        self.allowCliDefault = allowCliDefault
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: RoutingAnyKey.self)
+        defaultModel = try c.decodeFirst(String.self, keys: ["default_model", "defaultModel"]) ?? ""
+        allowedModels = try c.decodeFirst([String].self, keys: ["allowed_models", "allowedModels"]) ?? []
+        allowCliDefault = try c.decodeFirst(Bool.self, keys: ["allow_cli_default", "allowCliDefault"]) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: RoutingAnyKey.self)
+        try c.encode(defaultModel, forKey: RoutingAnyKey("default_model"))
+        try c.encode(allowedModels, forKey: RoutingAnyKey("allowed_models"))
+        try c.encode(allowCliDefault, forKey: RoutingAnyKey("allow_cli_default"))
+    }
+}
+
+public struct RoutingQuotaThresholds: Codable, Sendable, Equatable {
+    public var opencode5hL0MinPct: Double
+    public var opencode5hL2MinPct: Double
+
+    public init(opencode5hL0MinPct: Double = 15.0, opencode5hL2MinPct: Double = 25.0) {
+        self.opencode5hL0MinPct = opencode5hL0MinPct
+        self.opencode5hL2MinPct = opencode5hL2MinPct
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: RoutingAnyKey.self)
+        opencode5hL0MinPct = try c.decodeFirst(
+            Double.self,
+            keys: ["opencode_5h_l0_min_pct", "opencode5HL0MinPct", "opencode5hL0MinPct"]
+        ) ?? 15.0
+        opencode5hL2MinPct = try c.decodeFirst(
+            Double.self,
+            keys: ["opencode_5h_l2_min_pct", "opencode5HL2MinPct", "opencode5hL2MinPct"]
+        ) ?? 25.0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: RoutingAnyKey.self)
+        try c.encode(opencode5hL0MinPct, forKey: RoutingAnyKey("opencode_5h_l0_min_pct"))
+        try c.encode(opencode5hL2MinPct, forKey: RoutingAnyKey("opencode_5h_l2_min_pct"))
+    }
+}
+
+public struct RoutingTierTarget: Codable, Sendable, Equatable {
+    public var provider: String
+    public var model: String
+    public var effort: String?
+    public var wireModel: String?
+
+    public init(provider: String, model: String, effort: String? = nil, wireModel: String? = nil) {
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.wireModel = wireModel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: RoutingAnyKey.self)
+        provider = try c.decodeFirst(String.self, keys: ["provider"]) ?? "agy"
+        model = try c.decodeFirst(String.self, keys: ["model"]) ?? ""
+        effort = try c.decodeFirst(String.self, keys: ["effort"])
+        wireModel = try c.decodeFirst(String.self, keys: ["wire_model", "wireModel"])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: RoutingAnyKey.self)
+        try c.encode(provider, forKey: RoutingAnyKey("provider"))
+        try c.encode(model, forKey: RoutingAnyKey("model"))
+        try c.encodeIfPresent(effort, forKey: RoutingAnyKey("effort"))
+        try c.encodeIfPresent(wireModel, forKey: RoutingAnyKey("wire_model"))
+    }
+}
+
+public struct RoutingTiersConfig: Codable, Sendable, Equatable {
+    public var l0Primary: RoutingTierTarget
+    public var l0Fallback: RoutingTierTarget
+    public var l1Default: RoutingTierTarget
+    public var l1Bugfix: RoutingTierTarget
+    public var l2EngPrimary: RoutingTierTarget
+    public var l2EngFallback: RoutingTierTarget
+    public var l2Research: RoutingTierTarget
+    public var l3Primary: RoutingTierTarget
+    public var l3Orchestrator: RoutingTierTarget
+
+    public static let defaultTiers = RoutingTiersConfig(
+        l0Primary: RoutingTierTarget(provider: "pi", model: "opencode-go/deepseek-v4.1-flash", wireModel: "opencode-go/deepseek-v4.1-flash"),
+        l0Fallback: RoutingTierTarget(provider: "agy", model: "gemini-4-helium", effort: "medium", wireModel: "gemini-4-helium-medium"),
+        l1Default: RoutingTierTarget(provider: "agy", model: "gemini-4-helium", effort: "medium", wireModel: "gemini-4-helium-medium"),
+        l1Bugfix: RoutingTierTarget(provider: "agy", model: "gemini-4-helium", effort: "high", wireModel: "gemini-4-helium-high"),
+        l2EngPrimary: RoutingTierTarget(provider: "pi", model: "opencode-go/deepseek-v4.1-flash", wireModel: "opencode-go/deepseek-v4.1-flash"),
+        l2EngFallback: RoutingTierTarget(provider: "agy", model: "gemini-4-neon", effort: "high", wireModel: "gemini-4-neon-high"),
+        l2Research: RoutingTierTarget(provider: "agy", model: "gemini-4-neon", effort: "high", wireModel: "gemini-4-neon-high"),
+        l3Primary: RoutingTierTarget(provider: "agy", model: "gemini-4-carbon", effort: "high", wireModel: "gemini-4-carbon-high"),
+        l3Orchestrator: RoutingTierTarget(provider: "agy", model: "gemini-pro-orchestrator", wireModel: "gemini-pro-orchestrator")
+    )
+
+    public init(
+        l0Primary: RoutingTierTarget,
+        l0Fallback: RoutingTierTarget,
+        l1Default: RoutingTierTarget,
+        l1Bugfix: RoutingTierTarget,
+        l2EngPrimary: RoutingTierTarget,
+        l2EngFallback: RoutingTierTarget,
+        l2Research: RoutingTierTarget,
+        l3Primary: RoutingTierTarget,
+        l3Orchestrator: RoutingTierTarget
+    ) {
+        self.l0Primary = l0Primary
+        self.l0Fallback = l0Fallback
+        self.l1Default = l1Default
+        self.l1Bugfix = l1Bugfix
+        self.l2EngPrimary = l2EngPrimary
+        self.l2EngFallback = l2EngFallback
+        self.l2Research = l2Research
+        self.l3Primary = l3Primary
+        self.l3Orchestrator = l3Orchestrator
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: RoutingAnyKey.self)
+        let d = Self.defaultTiers
+        l0Primary = try c.decodeFirst(RoutingTierTarget.self, keys: ["l0_primary", "l0Primary"]) ?? d.l0Primary
+        l0Fallback = try c.decodeFirst(RoutingTierTarget.self, keys: ["l0_fallback", "l0Fallback"]) ?? d.l0Fallback
+        l1Default = try c.decodeFirst(RoutingTierTarget.self, keys: ["l1_default", "l1Default"]) ?? d.l1Default
+        l1Bugfix = try c.decodeFirst(RoutingTierTarget.self, keys: ["l1_bugfix", "l1Bugfix"]) ?? d.l1Bugfix
+        l2EngPrimary = try c.decodeFirst(RoutingTierTarget.self, keys: ["l2_eng_primary", "l2EngPrimary"]) ?? d.l2EngPrimary
+        l2EngFallback = try c.decodeFirst(RoutingTierTarget.self, keys: ["l2_eng_fallback", "l2EngFallback"]) ?? d.l2EngFallback
+        l2Research = try c.decodeFirst(RoutingTierTarget.self, keys: ["l2_research", "l2Research"]) ?? d.l2Research
+        l3Primary = try c.decodeFirst(RoutingTierTarget.self, keys: ["l3_primary", "l3Primary"]) ?? d.l3Primary
+        l3Orchestrator = try c.decodeFirst(RoutingTierTarget.self, keys: ["l3_orchestrator", "l3Orchestrator"]) ?? d.l3Orchestrator
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: RoutingAnyKey.self)
+        try c.encode(l0Primary, forKey: RoutingAnyKey("l0_primary"))
+        try c.encode(l0Fallback, forKey: RoutingAnyKey("l0_fallback"))
+        try c.encode(l1Default, forKey: RoutingAnyKey("l1_default"))
+        try c.encode(l1Bugfix, forKey: RoutingAnyKey("l1_bugfix"))
+        try c.encode(l2EngPrimary, forKey: RoutingAnyKey("l2_eng_primary"))
+        try c.encode(l2EngFallback, forKey: RoutingAnyKey("l2_eng_fallback"))
+        try c.encode(l2Research, forKey: RoutingAnyKey("l2_research"))
+        try c.encode(l3Primary, forKey: RoutingAnyKey("l3_primary"))
+        try c.encode(l3Orchestrator, forKey: RoutingAnyKey("l3_orchestrator"))
+    }
+}
+
+public struct RoutingAuditPolicy: Codable, Sendable, Equatable {
+    public var provider: String
+    public var model: String
+    public var effort: String?
+    public var readOnly: Bool
+    public var capsuleId: String
+    public var targetSliceLines: Int
+    public var maxReadCalls: Int
+
+    public static let defaultAudit = RoutingAuditPolicy(
+        provider: "agy",
+        model: "claude-opus-5-5-high",
+        effort: "high",
+        readOnly: true,
+        capsuleId: "none",
+        targetSliceLines: 300,
+        maxReadCalls: 5
+    )
+
+    public init(
+        provider: String = "agy",
+        model: String = "claude-opus-5-5-high",
+        effort: String? = "high",
+        readOnly: Bool = true,
+        capsuleId: String = "none",
+        targetSliceLines: Int = 300,
+        maxReadCalls: Int = 5
+    ) {
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.readOnly = readOnly
+        self.capsuleId = capsuleId
+        self.targetSliceLines = targetSliceLines
+        self.maxReadCalls = maxReadCalls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: RoutingAnyKey.self)
+        provider = try c.decodeFirst(String.self, keys: ["provider"]) ?? "agy"
+        model = try c.decodeFirst(String.self, keys: ["model"]) ?? "claude-opus-5-5-high"
+        effort = try c.decodeFirst(String.self, keys: ["effort"]) ?? "high"
+        readOnly = try c.decodeFirst(Bool.self, keys: ["read_only", "readOnly"]) ?? true
+        capsuleId = try c.decodeFirst(String.self, keys: ["capsule_id", "capsuleId"]) ?? "none"
+        targetSliceLines = try c.decodeFirst(Int.self, keys: ["target_slice_lines", "targetSliceLines"]) ?? 300
+        maxReadCalls = try c.decodeFirst(Int.self, keys: ["max_read_calls", "maxReadCalls"]) ?? 5
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: RoutingAnyKey.self)
+        try c.encode(provider, forKey: RoutingAnyKey("provider"))
+        try c.encode(model, forKey: RoutingAnyKey("model"))
+        try c.encodeIfPresent(effort, forKey: RoutingAnyKey("effort"))
+        try c.encode(readOnly, forKey: RoutingAnyKey("read_only"))
+        try c.encode(capsuleId, forKey: RoutingAnyKey("capsule_id"))
+        try c.encode(targetSliceLines, forKey: RoutingAnyKey("target_slice_lines"))
+        try c.encode(maxReadCalls, forKey: RoutingAnyKey("max_read_calls"))
+    }
+}
+
+public struct RoutingPolicy: Codable, Sendable, Equatable {
+    public var schemaVersion: String
+    public var updatedAt: String
+    public var providers: [String: ProviderModelPolicy]
+    public var blockedModelPatterns: [String]
+    public var quotaThresholds: RoutingQuotaThresholds
+    public var tiers: RoutingTiersConfig
+    public var auditPolicy: RoutingAuditPolicy
+
+    public static let defaultPolicy = RoutingPolicy(
+        schemaVersion: "1",
+        updatedAt: "",
+        providers: [
+            "pi": ProviderModelPolicy(
+                defaultModel: "opencode-go/deepseek-v4.1-flash",
+                allowedModels: ["opencode-go/deepseek-v4.1-flash"],
+                allowCliDefault: true
+            ),
+            "agy": ProviderModelPolicy(
+                defaultModel: "gemini-4-carbon",
+                allowedModels: [
+                    "gemini-4-helium",
+                    "gemini-4-neon",
+                    "gemini-4-carbon",
+                    "gemini-pro-orchestrator",
+                    "gemini-pro-orchestrator-neon",
+                    "gemini-pro-orchestrator-argon",
+                    "claude-opus-5-5",
+                    "claude-sonnet-5-5",
+                ],
+                allowCliDefault: true
+            ),
+        ],
+        blockedModelPatterns: ["hydrogen", "deepseek-v4-pro"],
+        quotaThresholds: RoutingQuotaThresholds(),
+        tiers: .defaultTiers,
+        auditPolicy: .defaultAudit
+    )
+
+    public init(
+        schemaVersion: String = "1",
+        updatedAt: String = "",
+        providers: [String: ProviderModelPolicy],
+        blockedModelPatterns: [String] = ["hydrogen", "deepseek-v4-pro"],
+        quotaThresholds: RoutingQuotaThresholds = RoutingQuotaThresholds(),
+        tiers: RoutingTiersConfig = .defaultTiers,
+        auditPolicy: RoutingAuditPolicy = .defaultAudit
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.providers = providers
+        self.blockedModelPatterns = blockedModelPatterns
+        self.quotaThresholds = quotaThresholds
+        self.tiers = tiers
+        self.auditPolicy = auditPolicy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: RoutingAnyKey.self)
+        let d = Self.defaultPolicy
+        schemaVersion = try c.decodeFirst(String.self, keys: ["schema_version", "schemaVersion"]) ?? "1"
+        updatedAt = try c.decodeFirst(String.self, keys: ["updated_at", "updatedAt"]) ?? ""
+        providers = try c.decodeFirst([String: ProviderModelPolicy].self, keys: ["providers"]) ?? d.providers
+        blockedModelPatterns = try c.decodeFirst([String].self, keys: ["blocked_model_patterns", "blockedModelPatterns"]) ?? d.blockedModelPatterns
+        quotaThresholds = try c.decodeFirst(RoutingQuotaThresholds.self, keys: ["quota_thresholds", "quotaThresholds"]) ?? d.quotaThresholds
+        tiers = try c.decodeFirst(RoutingTiersConfig.self, keys: ["tiers"]) ?? d.tiers
+        auditPolicy = try c.decodeFirst(RoutingAuditPolicy.self, keys: ["audit_policy", "auditPolicy"]) ?? d.auditPolicy
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: RoutingAnyKey.self)
+        try c.encode(schemaVersion, forKey: RoutingAnyKey("schema_version"))
+        try c.encode(updatedAt, forKey: RoutingAnyKey("updated_at"))
+        try c.encode(providers, forKey: RoutingAnyKey("providers"))
+        try c.encode(blockedModelPatterns, forKey: RoutingAnyKey("blocked_model_patterns"))
+        try c.encode(quotaThresholds, forKey: RoutingAnyKey("quota_thresholds"))
+        try c.encode(tiers, forKey: RoutingAnyKey("tiers"))
+        try c.encode(auditPolicy, forKey: RoutingAnyKey("audit_policy"))
+    }
+
+    public static func stripAgyEffortSuffix(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in ["-xhigh", "-medium", "-high", "-low", "-max"] {
+            if lower.count > suffix.count && lower.hasSuffix(suffix) {
+                return String(raw.trimmingCharacters(in: .whitespacesAndNewlines).dropLast(suffix.count))
+            }
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func isModelBlocked(_ modelID: String) -> Bool {
+        let clean = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return false }
+        return blockedModelPatterns.contains { pat in
+            let p = pat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !p.isEmpty && clean.contains(p)
+        }
+    }
+
+    public func isModelAllowed(provider: String, modelID: String) -> Bool {
+        let prov = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let clean = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty {
+            return providers[prov]?.allowCliDefault ?? true
+        }
+        if isModelBlocked(clean) { return false }
+        guard let cfg = providers[prov] else { return true }
+        let candLower = clean.lowercased()
+        let candBase = Self.stripAgyEffortSuffix(candLower).lowercased()
+        return cfg.allowedModels.contains { allowed in
+            let a = allowed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !a.isEmpty else { return false }
+            if a == candLower { return true }
+            if prov == "pi" && a == "opencode-go/\(candLower)" { return true }
+            if prov == "agy" && Self.stripAgyEffortSuffix(a).lowercased() == candBase { return true }
+            return false
+        }
+    }
+}

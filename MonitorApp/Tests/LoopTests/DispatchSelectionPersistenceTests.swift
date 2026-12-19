@@ -181,9 +181,10 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = DispatchStore(defaults: defaults)
-        // Global default for agy is 4 Carbon high; pi defaults to 4 Neon.
+        // Global default for agy is 4 Carbon high; pi defaults to DeepSeek V4.1 Flash per routing-policy.json.
+        CLIModelPreset.applyRoutingPolicy(.defaultPolicy)
         XCTAssertEqual(store.selectedModelID(for: "agy"), "gemini-4-carbon")
-        XCTAssertEqual(store.selectedModelID(for: "pi"), "gemini-4-neon")
+        XCTAssertEqual(store.selectedModelID(for: "pi"), "opencode-go/deepseek-v4.1-flash")
 
         let neonTask = makeTask(
             ref: "tsk_neon_1",
@@ -306,5 +307,53 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
             ChatTranscriptBuilder.stripInjectedLoopPromptPrefix(wrappedPrompt),
             "回测 leadmm 滑点"
         )
+    }
+
+    func testRoutingPolicyHotReloadFiltersPresetsAndMigratesDisallowedSelections() throws {
+        defer { CLIModelPreset.applyRoutingPolicy(.defaultPolicy) }
+        CLIModelPreset.applyRoutingPolicy(.defaultPolicy)
+
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Default policy restricts Pi strictly to OpenCode Go DeepSeek V4.1 Flash (+ CLI default "").
+        let piIDs = Set(CLIModelPreset.allPresets(for: "pi").map(\.id))
+        XCTAssertEqual(piIDs, ["opencode-go/deepseek-v4.1-flash", ""])
+        XCTAssertFalse(piIDs.contains("gemini-4-neon"))
+        XCTAssertFalse(piIDs.contains("gemini-4-hydrogen"))
+
+        let agyIDs = Set(CLIModelPreset.allPresets(for: "agy").map(\.id))
+        XCTAssertTrue(agyIDs.contains("gemini-4-helium"))
+        XCTAssertTrue(agyIDs.contains("gemini-4-neon"))
+        XCTAssertTrue(agyIDs.contains("gemini-4-carbon"))
+        XCTAssertTrue(agyIDs.contains("claude-opus-5-5"))
+        XCTAssertFalse(agyIDs.contains("gemini-4-hydrogen"))
+
+        // Legacy persisted pi=gemini-4-neon auto-migrates to opencode-go/deepseek-v4.1-flash.
+        let legacyModels = try JSONEncoder().encode(["pi": "gemini-4-neon", "agy": "gemini-4-helium"])
+        defaults.set(legacyModels, forKey: "monitor.dispatch.selectedModelsByCLI.v2")
+        let store = DispatchStore(defaults: defaults)
+        XCTAssertEqual(store.selectedModelID(for: "pi"), "opencode-go/deepseek-v4.1-flash")
+        XCTAssertEqual(store.selectedModelID(for: "agy"), "gemini-4-helium")
+
+        // Hot-reloading a policy from /v1/routing/policy JSON dynamically adds new models & blocks retired ones.
+        var custom = RoutingPolicy.defaultPolicy
+        custom.quotaThresholds.opencode5hL0MinPct = 18.0
+        custom.quotaThresholds.opencode5hL2MinPct = 32.0
+        custom.providers["agy"]?.allowedModels = ["gemini-4-carbon", "gemini-4-xenon"]
+
+        let encoded = try JSONEncoder().encode(custom)
+        let snakeDecoder = JSONDecoder()
+        snakeDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        let roundtripped = try snakeDecoder.decode(RoutingPolicy.self, from: encoded)
+        XCTAssertEqual(roundtripped.quotaThresholds.opencode5hL0MinPct, 18.0)
+        XCTAssertEqual(roundtripped.quotaThresholds.opencode5hL2MinPct, 32.0)
+
+        CLIModelPreset.applyRoutingPolicy(roundtripped)
+        let hotAgyIDs = Set(CLIModelPreset.allPresets(for: "agy").map(\.id))
+        XCTAssertTrue(hotAgyIDs.contains("gemini-4-xenon"))
+        XCTAssertFalse(hotAgyIDs.contains("gemini-4-helium"))
+        // Active selection for disallowed helium falls back cleanly to provider default (gemini-4-carbon).
+        XCTAssertEqual(store.selectedModelID(for: "agy"), "gemini-4-carbon")
     }
 }

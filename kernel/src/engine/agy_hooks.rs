@@ -55,11 +55,13 @@ pub fn sink_path(root: &Path, task_ref: &str) -> Result<PathBuf> {
 /// (`{ "SessionStart": [...], "Stop": [...] }`).
 pub fn verify_hooks_config(path: &Path) -> std::result::Result<(), String> {
     let raw = fs::read_to_string(path).map_err(|err| {
-        format!("hooks config missing or unreadable at {}: {err}", path.display())
+        format!(
+            "hooks config missing or unreadable at {}: {err}",
+            path.display()
+        )
     })?;
-    let value: Value = serde_json::from_str(&raw).map_err(|err| {
-        format!("hooks config invalid JSON at {}: {err}", path.display())
-    })?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("hooks config invalid JSON at {}: {err}", path.display()))?;
     let Some(root) = value.as_object() else {
         return Err(format!(
             "hooks config at {} must be a JSON object",

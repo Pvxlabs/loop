@@ -224,7 +224,11 @@ impl Tailer {
             }
             let advance = serde_json::from_str::<Value>(&line)
                 .ok()
-                .and_then(|v| v.get("timestamp").and_then(Value::as_str).map(str::to_owned))
+                .and_then(|v| {
+                    v.get("timestamp")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
                 .is_some_and(|ts| !strictly_after(&ts, cutoff));
             if advance {
                 byte_offset += read as u64;
@@ -346,8 +350,10 @@ impl Tailer {
                 let matches_error = match (&self.last_error_id, target) {
                     (Some(err_id), Some(tgt)) => err_id == tgt,
                     (Some(_), None) => true,
-                    (None, _) => record.get("replacement").is_some_and(Value::is_null)
-                        && matches!(batch.terminal, Some(Terminal::Failed(_))),
+                    (None, _) => {
+                        record.get("replacement").is_some_and(Value::is_null)
+                            && matches!(batch.terminal, Some(Terminal::Failed(_)))
+                    }
                 };
                 if matches_error {
                     self.last_error_id = None;
@@ -432,10 +438,8 @@ impl Tailer {
                     for block in blocks {
                         match block.get("type").and_then(Value::as_str).unwrap_or("") {
                             "thinking" => {
-                                let thinking = block
-                                    .get("thinking")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
+                                let thinking =
+                                    block.get("thinking").and_then(Value::as_str).unwrap_or("");
                                 if !thinking.trim().is_empty() {
                                     let ev = self.event(
                                         "assistant.thinking",
@@ -449,8 +453,7 @@ impl Tailer {
                                 }
                             }
                             "text" => {
-                                let text =
-                                    block.get("text").and_then(Value::as_str).unwrap_or("");
+                                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                                 if !text.is_empty() {
                                     let ev = self.event(
                                         "assistant.message",
@@ -525,10 +528,8 @@ impl Tailer {
                     }
                     "error" => {
                         self.in_progress = false;
-                        self.last_error_id = record
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
+                        self.last_error_id =
+                            record.get("id").and_then(Value::as_str).map(str::to_owned);
                         let err_msg = message
                             .get("errorMessage")
                             .and_then(Value::as_str)
@@ -659,10 +660,7 @@ pub fn terminal_after(root: &Path, session_id: &str, started_at: Option<&str>) -
                         }));
                     }
                     Some("error") => {
-                        last_error_id = record
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
+                        last_error_id = record.get("id").and_then(Value::as_str).map(str::to_owned);
                         terminal = Some(Terminal::Failed(classify_error(
                             message
                                 .get("errorMessage")
@@ -927,7 +925,10 @@ mod tests {
             .unwrap();
         let done_batch = tailer.poll(root.path()).unwrap();
         assert!(!tailer.in_progress());
-        assert_eq!(done_batch.terminal, Some(Terminal::Completed("done".into())));
+        assert_eq!(
+            done_batch.terminal,
+            Some(Terminal::Completed("done".into()))
+        );
     }
 
     #[test]

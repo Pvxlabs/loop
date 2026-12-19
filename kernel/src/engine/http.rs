@@ -6,7 +6,9 @@
 //! shares one server-side archive preference.
 
 use crate::engine::{
-    Result, Store, capsules, cruise, dataprep, mcp_surface::Surface, memory, model, projection,
+    Result, Store, capsules, cruise, dataprep,
+    mcp_surface::Surface,
+    memory, model, projection, routing_policy,
     store::{ArchiveWrite, ArchivedTaskRow},
 };
 use serde_json::{Value, json};
@@ -75,6 +77,7 @@ fn write(store: &Store, surface: Option<&Surface>, args: &Value) -> Value {
         }
         ("store", "upsert_capsule") => upsert_capsule(store, arguments).map_err(static_err),
         ("store", "delete_capsule") => delete_capsule(store, arguments).map_err(static_err),
+        ("store", "routing_policy") => update_routing_policy_federated(store, surface, arguments),
         ("surface", "submit_task") => invoke_surface(surface, "loop_submit_task", arguments),
         ("surface", "send_input") => resolve_task_node_argument(store, arguments)
             .and_then(|resolved| invoke_surface(surface, "loop_send_input", &resolved)),
@@ -160,10 +163,9 @@ fn map_surface_error(err: &str) -> ApiErr {
         | "TMUX_SESSION_DEAD"
         | "TASK_NO_TMUX_SESSION"
         | "PROPOSAL_ALREADY_DECIDED" => 409,
-        "REMOTE_UNAVAILABLE"
-        | "NODE_UNREACHABLE"
-        | "NODE_OFFLINE"
-        | "PROJECTION_UNAVAILABLE" => 503,
+        "REMOTE_UNAVAILABLE" | "NODE_UNREACHABLE" | "NODE_OFFLINE" | "PROJECTION_UNAVAILABLE" => {
+            503
+        }
         "INVALID_ARGUMENTS"
         | "APPROVAL_REQUIRED"
         | "INPUT_TOO_LARGE"
@@ -175,11 +177,17 @@ fn map_surface_error(err: &str) -> ApiErr {
             || code.ends_with("_REQUIRED")
             || code.ends_with("_INVALID")
             || code.ends_with("_EMPTY")
-            || code.ends_with("_TOO_LARGE") => 400,
+            || code.ends_with("_TOO_LARGE") =>
+        {
+            400
+        }
         _ if code.starts_with("SSH_")
             || code.starts_with("PEER_")
             || code.starts_with("NODE_UNREACHABLE")
-            || code.contains("UNAVAILABLE") => 503,
+            || code.contains("UNAVAILABLE") =>
+        {
+            503
+        }
         _ => 500,
     };
     let clean = if code.is_empty() {
@@ -444,6 +452,47 @@ fn decide_cruise(
     serde_json::to_value(snap).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
 }
 
+fn get_routing_policy(store: &Store) -> std::result::Result<Value, (u16, &'static str)> {
+    let policy = routing_policy::load_for_db(store.path());
+    serde_json::to_value(policy).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
+}
+
+fn update_routing_policy(
+    store: &Store,
+    arguments: &Value,
+) -> std::result::Result<Value, (u16, &'static str)> {
+    let policy: routing_policy::RoutingPolicy =
+        serde_json::from_value(arguments.clone()).map_err(|_| (400, "INVALID_QUERY"))?;
+    let saved = routing_policy::save_for_db(store.path(), policy).map_err(|err| {
+        if err.contains("INVALID") || err.contains("EMPTY") {
+            (400, "INVALID_QUERY")
+        } else {
+            (503, "PROJECTION_UNAVAILABLE")
+        }
+    })?;
+    serde_json::to_value(saved).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
+}
+
+fn update_routing_policy_federated(
+    store: &Store,
+    surface: Option<&Surface>,
+    arguments: &Value,
+) -> std::result::Result<Value, ApiErr> {
+    let local_saved = update_routing_policy(store, arguments).map_err(static_err)?;
+    if let Some(surf) = surface
+        && surf.has_federation_peers()
+    {
+        let mut peer_args = with_node_all(&local_saved);
+        if let Some(obj) = peer_args.as_object_mut() {
+            obj.insert("peer_merge".to_owned(), Value::Bool(true));
+        }
+        if let Ok(agg) = invoke_surface(Some(surf), "loop_routing_policy", &peer_args) {
+            return Ok(agg);
+        }
+    }
+    Ok(local_saved)
+}
+
 fn dataprep_state(store: &Store) -> std::result::Result<Value, (u16, &'static str)> {
     let dir = dataprep::data_dir_for_db(store.path());
     let snap = dataprep::get_snapshot(&dir);
@@ -584,12 +633,7 @@ fn archive_timestamp(value: &Value) -> std::result::Result<Option<String>, (u16,
     }
 }
 
-fn read(
-    store: &Store,
-    heartbeat: &AtomicU64,
-    surface: Option<&Surface>,
-    args: &Value,
-) -> Value {
+fn read(store: &Store, heartbeat: &AtomicU64, surface: Option<&Surface>, args: &Value) -> Value {
     let target = args["target"].as_str().unwrap_or("");
     let method = args["method"].as_str().unwrap_or("");
     let arguments = &args["arguments"];
@@ -603,6 +647,7 @@ fn read(
         ("store", "task_activity") => activity(store, arguments, &now).map_err(static_err),
         ("store", "list_archives") => list_archives(store).map_err(static_err),
         ("store", "list_capsules") => list_capsules(store).map_err(static_err),
+        ("store", "routing_policy") => get_routing_policy(store).map_err(static_err),
         ("store", "cruise_state") => cruise_state_federated(store, surface, arguments),
         ("store", "dataprep_state") => dataprep_state(store).map_err(static_err),
         ("surface", "engine_status") => invoke_surface(surface, "loop_engine_status", arguments),
@@ -646,7 +691,9 @@ fn list_tasks(
                 if let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) {
                     let mut seen: std::collections::HashSet<String> = items
                         .iter()
-                        .filter_map(|v| v.get("task_ref").and_then(Value::as_str).map(str::to_owned))
+                        .filter_map(|v| {
+                            v.get("task_ref").and_then(Value::as_str).map(str::to_owned)
+                        })
                         .collect();
                     for rec in federated {
                         if seen.insert(rec.task_ref.clone()) {
@@ -1481,11 +1528,9 @@ mod tests {
         assert_eq!(matching["node"], "imac.local");
 
         // Conflicting explicit node is rejected with 403 NODE_MISMATCH.
-        let mismatch = resolve_task_node_argument(
-            &store,
-            &json!({"task_ref": "tsk_remote_1", "node": "air"}),
-        )
-        .unwrap_err();
+        let mismatch =
+            resolve_task_node_argument(&store, &json!({"task_ref": "tsk_remote_1", "node": "air"}))
+                .unwrap_err();
         assert_eq!(mismatch.0, 403);
         assert_eq!(mismatch.1, "NODE_MISMATCH");
 
@@ -1689,8 +1734,12 @@ mod tests {
         std::fs::write(&pin_path, "pin-isolation-9988\n").unwrap();
 
         let observer_token = "observer_private_token_0123456789abcdef";
-        let mut cfg =
-            EngineConfig::for_tests(db_path.clone(), observer_token, "claude".into(), "agy".into());
+        let mut cfg = EngineConfig::for_tests(
+            db_path.clone(),
+            observer_token,
+            "claude".into(),
+            "agy".into(),
+        );
         cfg.mcp_http_enabled = true;
         cfg.mcp_http_port = 0;
         cfg.mcp_public_url = Some("https://loop-hub.example.ts.net".into());
@@ -1831,6 +1880,135 @@ mod tests {
         mcp_server.stop();
         obs_runtime
             .invoke("observer_http.close", &bound, make_cb())
+            .unwrap();
+    }
+
+    #[test]
+    fn http_routing_policy_get_post_hot_reload_and_firewall() {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::Duration,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("routing_http.sqlite3")).unwrap());
+        let surface = Arc::new(Surface::new(store.clone()).without_exec_socket());
+        let token = "abcdefghijklmnopqrstuvwxyz012345";
+        let runtime = crate::observer_http::Runtime::default();
+        let heartbeat = Arc::new(AtomicU64::new(model::unix_now()));
+        let make = || {
+            callback_with_surface(
+                store.clone(),
+                token.into(),
+                heartbeat.clone(),
+                Some(surface.clone()),
+            )
+        };
+        let bound = runtime
+            .invoke(
+                "observer_http.bind",
+                &json!({"port": 0, "audit_methods": false}),
+                make(),
+            )
+            .unwrap();
+        runtime
+            .invoke("observer_http.start", &bound, make())
+            .unwrap();
+        let port = bound["address"][1].as_u64().unwrap() as u16;
+
+        let http_call = |method: &str, path: &str, body: Option<&str>| -> (u16, Value) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = match body {
+                Some(b) => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                ),
+                None => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            };
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            let (head, resp_body) = buf.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, serde_json::from_str(resp_body).unwrap())
+        };
+
+        // 1. GET /v1/routing/policy returns default 2026-12-19 policy
+        let (status, mut policy) = http_call("GET", "/v1/routing/policy", None);
+        assert_eq!(status, 200);
+        assert_eq!(policy["schema_version"], "1");
+        assert_eq!(
+            policy["providers"]["pi"]["default_model"],
+            "opencode-go/deepseek-v4.1-flash"
+        );
+
+        // 2. POST /v1/tasks rejects pi + gemini-4-neon and agy + hydrogen with 400
+        let bad_pi = json!({
+            "prompt": "illegal pi neon",
+            "title": "验证路由防火墙",
+            "workspace": dir.path().to_string_lossy(),
+            "provider": "pi",
+            "model": "gemini-4-neon"
+        })
+        .to_string();
+        let (status, err_pi) = http_call("POST", "/v1/tasks", Some(&bad_pi));
+        assert_eq!(status, 400, "err_pi={err_pi}");
+
+        let bad_hyd = json!({
+            "prompt": "retired hydrogen",
+            "title": "验证退役模型拦截",
+            "workspace": dir.path().to_string_lossy(),
+            "provider": "agy",
+            "model": "gemini-4-hydrogen-high"
+        })
+        .to_string();
+        let (status, err_hyd) = http_call("POST", "/v1/tasks", Some(&bad_hyd));
+        assert_eq!(status, 400, "err_hyd={err_hyd}");
+
+        // 3. POST /v1/routing/policy hot-updates quota thresholds & allowlist
+        policy["quota_thresholds"]["opencode_5h_l0_min_pct"] = json!(18.0);
+        policy["providers"]["agy"]["allowed_models"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("gemini-4-xenon"));
+        let (status, saved) = http_call("POST", "/v1/routing/policy", Some(&policy.to_string()));
+        assert_eq!(status, 200, "saved={saved}");
+        assert_eq!(saved["quota_thresholds"]["opencode_5h_l0_min_pct"], 18.0);
+
+        // Newly added AGY model is immediately accepted without restart!
+        let ok_xenon = json!({
+            "prompt": "hot allowed model",
+            "title": "验证热加载放行",
+            "workspace": dir.path().to_string_lossy(),
+            "provider": "agy",
+            "model": "gemini-4-xenon-high"
+        })
+        .to_string();
+        let (status, created) = http_call("POST", "/v1/tasks", Some(&ok_xenon));
+        assert_eq!(status, 200, "created={created}");
+
+        // Invalid policy (tier pointing to blocked hydrogen) is rejected with 400
+        let mut invalid = saved;
+        invalid["tiers"]["l1_default"]["model"] = json!("gemini-4-hydrogen");
+        invalid["tiers"]["l1_default"]["wire_model"] = json!("gemini-4-hydrogen-medium");
+        let (status, _) = http_call("POST", "/v1/routing/policy", Some(&invalid.to_string()));
+        assert_eq!(status, 400);
+
+        runtime
+            .invoke("observer_http.close", &bound, make())
             .unwrap();
     }
 }

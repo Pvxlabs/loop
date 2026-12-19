@@ -28,6 +28,9 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(2_000);
 /// A job process must stay dead across this grace before the watcher declares
 /// it failed, giving the detached supervisor time to write its real exit code.
 const DEAD_GRACE: Duration = Duration::from_secs(5);
+/// Maximum time a job may remain in `STARTING` without ever reporting a `pid` / `pgid`
+/// before the circuit breaker fails it so `WAITING_JOBS` tasks cannot hang indefinitely.
+pub const STARTING_NO_PID_TIMEOUT: Duration = Duration::from_secs(60);
 /// Minimum spacing between `job.progress` events for one job.
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(10);
 
@@ -41,9 +44,30 @@ pub struct WatchState {
     cpu: HashMap<String, (u64, Instant)>,
     io: HashMap<String, (u64, u64, Instant)>,
     dead_since: HashMap<String, Instant>,
+    starting_no_pid_since: HashMap<String, Instant>,
     progress_at: HashMap<String, Instant>,
     /// One-shot sweep of adoption rows written before the sidecar filter.
     purged_adopted_sidecars: bool,
+}
+
+fn starting_without_pid_timed_out(job: &model::JobRow, first_seen: Instant, now: Instant) -> bool {
+    if now.duration_since(first_seen) >= STARTING_NO_PID_TIMEOUT {
+        return true;
+    }
+    let anchor = if !job.updated_at.trim().is_empty() {
+        job.updated_at.trim()
+    } else {
+        job.started_at.trim()
+    };
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(anchor)
+        && let Ok(now_epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    {
+        let elapsed_s = (now_epoch.as_secs() as i64).saturating_sub(parsed.timestamp());
+        if elapsed_s >= STARTING_NO_PID_TIMEOUT.as_secs() as i64 {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn start(store: Arc<Store>) -> Handle {
@@ -143,6 +167,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
         .dead_since
         .retain(|job_ref, _| live_refs.iter().any(|live| live == job_ref));
     state
+        .starting_no_pid_since
+        .retain(|job_ref, _| live_refs.iter().any(|live| live == job_ref));
+    state
         .progress_at
         .retain(|job_ref, _| live_refs.iter().any(|live| live == job_ref));
 
@@ -176,6 +203,39 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
             continue;
         }
 
+        // Circuit-breaker for zombie `STARTING` jobs whose launcher never reported a PID/PGID
+        // (prevents a completed turn from stalling in `WAITING_JOBS` indefinitely).
+        if job.state == model::JOB_STARTING && job.pid.is_none() && job.pgid.is_none() {
+            let first = *state
+                .starting_no_pid_since
+                .entry(job.job_ref.clone())
+                .or_insert(now);
+            if starting_without_pid_timed_out(&job, first, now) {
+                store.finish_job(&job.job_ref, model::JOB_FAILED, Some(-1))?;
+                state.starting_no_pid_since.remove(&job.job_ref);
+                state.dead_since.remove(&job.job_ref);
+                state.cpu.remove(&job.job_ref);
+                state.io.remove(&job.job_ref);
+                state.progress_at.remove(&job.job_ref);
+                let _ = store.append_event(
+                    &job.task_ref,
+                    job.execution_ref.as_deref(),
+                    "job.failed",
+                    "exact",
+                    None,
+                    &json!({
+                        "job_ref": job.job_ref,
+                        "name": job.name,
+                        "exit_code": -1,
+                        "reason": "STARTING_WITHOUT_PID_TIMEOUT",
+                    }),
+                );
+                continue;
+            }
+        } else {
+            state.starting_no_pid_since.remove(&job.job_ref);
+        }
+
         // A surviving live job is proof the managed tmux task is not finished.
         // Reopen a task that a stale turn-end or the old 8s blind window left
         // `COMPLETED`, so the sidebar cannot show a green check beside a
@@ -201,7 +261,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                 }
                 state.cpu.insert(job.job_ref.clone(), (ticks, now));
                 rss_bytes = rss;
-                if let Some((read_bytes, write_bytes)) = jobs::proc_group_io_bytes(job.pid, job.pgid) {
+                if let Some((read_bytes, write_bytes)) =
+                    jobs::proc_group_io_bytes(job.pid, job.pgid)
+                {
                     if let Some((prev_read, prev_write, at)) = state.io.get(&job.job_ref) {
                         let elapsed = now.duration_since(*at);
                         io_read_bps = jobs::io_bps(*prev_read, read_bytes, elapsed);
@@ -213,7 +275,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                             (None, None) => None,
                         };
                     }
-                    state.io.insert(job.job_ref.clone(), (read_bytes, write_bytes, now));
+                    state
+                        .io
+                        .insert(job.job_ref.clone(), (read_bytes, write_bytes, now));
                 }
             } else if job.pid.is_some() {
                 observed_alive = Some(false);
@@ -237,8 +301,12 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
                 active_leaf.as_deref(),
             );
             synth_failed = failed_flag;
-            if progress.is_none() { progress = syn_p; }
-            if metrics.is_none() { metrics = syn_m; }
+            if progress.is_none() {
+                progress = syn_p;
+            }
+            if metrics.is_none() {
+                metrics = syn_m;
+            }
         }
 
         if observed_alive == Some(true) && job.state == model::JOB_STARTING {
@@ -313,7 +381,9 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
 
         let eff_progress = progress.as_deref().or(job.progress_json.as_deref());
         let eff_metrics = metrics.as_deref().or(job.metrics_json.as_deref());
-        if let Some(reason) = check_prune_rule(job.params_json.as_deref(), eff_progress, eff_metrics) {
+        if let Some(reason) =
+            check_prune_rule(job.params_json.as_deref(), eff_progress, eff_metrics)
+        {
             jobs::terminate_job(job.pid, job.pgid);
             store.cancel_job(&job.job_ref)?;
             state.dead_since.remove(&job.job_ref);
@@ -378,7 +448,6 @@ fn sample_active(store: &Store, state: &mut WatchState) -> Result<()> {
     }
     Ok(())
 }
-
 
 const AUTO_ADOPT_MIN_AGE_SECS: u64 = 8;
 
@@ -483,7 +552,10 @@ fn interpreter_script<'a>(exe: &str, argv: &'a [String]) -> Option<&'a str> {
     if !interpreter {
         return None;
     }
-    argv.iter().skip(1).find(|arg| !arg.starts_with('-')).map(String::as_str)
+    argv.iter()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str)
 }
 
 /// True when the process is a resident MCP/LSP/browser sidecar launched by an
@@ -668,12 +740,48 @@ fn is_excluded_wrapper_or_provider(exe_base: &str, argv: &[String]) -> bool {
     }
     if matches!(
         lower.as_str(),
-        "agy" | "agy.real" | "claude" | "claude-go" | "codex" | "language_server"
-            | "tmux" | "sh" | "bash" | "zsh" | "dash" | "fish" | "ssh" | "scp" | "sftp"
-            | "git" | "sleep" | "tail" | "head" | "cat" | "grep" | "rg" | "sed" | "awk"
-            | "tr" | "cut" | "sort" | "uniq" | "tee" | "watch" | "ps" | "top" | "less"
-            | "more" | "sqlite3" | "curl" | "loop-engine" | "loop-job" | "loop-exp"
-            | "loop-ask" | "loop-mcp" | "loop-supervisor"
+        "agy"
+            | "agy.real"
+            | "claude"
+            | "claude-go"
+            | "codex"
+            | "language_server"
+            | "tmux"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "git"
+            | "sleep"
+            | "tail"
+            | "head"
+            | "cat"
+            | "grep"
+            | "rg"
+            | "sed"
+            | "awk"
+            | "tr"
+            | "cut"
+            | "sort"
+            | "uniq"
+            | "tee"
+            | "watch"
+            | "ps"
+            | "top"
+            | "less"
+            | "more"
+            | "sqlite3"
+            | "curl"
+            | "loop-engine"
+            | "loop-job"
+            | "loop-exp"
+            | "loop-ask"
+            | "loop-mcp"
+            | "loop-supervisor"
     ) {
         return true;
     }
@@ -683,7 +791,9 @@ fn is_excluded_wrapper_or_provider(exe_base: &str, argv: &[String]) -> bool {
     if lower.ends_with("-mcp")
         || lower.contains("_mcp")
         || argv.get(1).is_some_and(|a| a.eq_ignore_ascii_case("mcp"))
-        || argv.iter().any(|a| a.contains("mcp-server") || a == "--mcp")
+        || argv
+            .iter()
+            .any(|a| a.contains("mcp-server") || a == "--mcp")
     {
         return true;
     }
@@ -705,7 +815,11 @@ fn parse_proc_stat_full(pid: i64) -> Option<(i64, i64, u64)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = text.get(text.rfind(')')? + 1..)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    Some((fields.get(1)?.parse().ok()?, fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+    Some((
+        fields.get(1)?.parse().ok()?,
+        fields.get(2)?.parse().ok()?,
+        fields.get(19)?.parse().ok()?,
+    ))
 }
 
 fn parse_proc_stat_state_ppid(pid: i64) -> Option<(char, i64)> {
@@ -767,7 +881,9 @@ fn is_bg_sidecar_process(exe_base: &str, argv: &[String]) -> bool {
     lower.ends_with("-mcp")
         || lower.contains("_mcp")
         || argv.get(1).is_some_and(|a| a.eq_ignore_ascii_case("mcp"))
-        || argv.iter().any(|a| a.contains("mcp-server") || a == "--mcp")
+        || argv
+            .iter()
+            .any(|a| a.contains("mcp-server") || a == "--mcp")
 }
 
 /// True when `/proc/<pid>` is a resident infrastructure sidecar (such as an
@@ -909,18 +1025,26 @@ pub fn has_live_bg_descendants(store: &Store, task_ref: &str, pane_pid: Option<i
 
 fn read_proc_environ_vars(pid: i64) -> Option<(String, Option<String>, bool)> {
     let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    if bytes.is_empty() { return None; }
+    if bytes.is_empty() {
+        return None;
+    }
     let mut task_ref = None;
     let mut exec_ref = None;
     let mut has_job_ref = false;
     for entry in bytes.split(|&b| b == 0) {
         if let Some(val) = entry.strip_prefix(b"LOOP_TASK_REF=") {
             let s = String::from_utf8_lossy(val).trim().to_owned();
-            if !s.is_empty() { task_ref = Some(s); }
+            if !s.is_empty() {
+                task_ref = Some(s);
+            }
         } else if let Some(val) = entry.strip_prefix(b"LOOP_EXECUTION_REF=") {
             let s = String::from_utf8_lossy(val).trim().to_owned();
-            if !s.is_empty() { exec_ref = Some(s); }
-        } else if let Some(val) = entry.strip_prefix(b"LOOP_JOB_REF=") && !val.is_empty() {
+            if !s.is_empty() {
+                exec_ref = Some(s);
+            }
+        } else if let Some(val) = entry.strip_prefix(b"LOOP_JOB_REF=")
+            && !val.is_empty()
+        {
             has_job_ref = true;
         }
     }
@@ -943,9 +1067,20 @@ fn read_proc_argv(pid: i64) -> Vec<String> {
 
 fn derive_workload_display_name(exe_base: &str, argv: &[String]) -> String {
     let lower = exe_base.to_ascii_lowercase();
-    let script_idx = if lower == "python" || lower == "python3" || lower.starts_with("python3.") || lower == "uv" || lower == "node" {
-        argv.iter().enumerate().skip(1).find(|(_, a)| !a.starts_with('-')).map(|(i, _)| i)
-    } else { None };
+    let script_idx = if lower == "python"
+        || lower == "python3"
+        || lower.starts_with("python3.")
+        || lower == "uv"
+        || lower == "node"
+    {
+        argv.iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, a)| !a.starts_with('-'))
+            .map(|(i, _)| i)
+    } else {
+        None
+    };
     let primary = if let Some(idx) = script_idx {
         std::path::Path::new(&argv[idx])
             .file_stem()
@@ -960,12 +1095,15 @@ fn derive_workload_display_name(exe_base: &str, argv: &[String]) -> String {
     };
     for (i, tok) in argv.iter().enumerate() {
         if (tok == "--run-id" || tok == "--strategy" || tok == "--tag")
-            && let Some(val) = argv.get(i + 1) && !val.is_empty()
+            && let Some(val) = argv.get(i + 1)
+            && !val.is_empty()
         {
             return format!("{primary} · {val}");
         }
         for prefix in ["--run-id=", "--strategy=", "--tag="] {
-            if let Some(val) = tok.strip_prefix(prefix) && !val.is_empty() {
+            if let Some(val) = tok.strip_prefix(prefix)
+                && !val.is_empty()
+            {
                 return format!("{primary} · {val}");
             }
         }
@@ -985,15 +1123,22 @@ fn extract_out_artifacts(argv: &[String], cwd: &str) -> Vec<String> {
         let candidate = if tok == "--out" || tok == "--output" {
             argv.get(i + 1).map(String::as_str)
         } else {
-            tok.strip_prefix("--out=").or_else(|| tok.strip_prefix("--output="))
+            tok.strip_prefix("--out=")
+                .or_else(|| tok.strip_prefix("--output="))
         };
         if let Some(raw) = candidate {
             let trimmed = raw.trim_matches(|c| c == '"' || c == '\'');
             if !trimmed.is_empty() {
                 let p = std::path::Path::new(trimmed);
-                let resolved = if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(cwd).join(p) };
+                let resolved = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    std::path::Path::new(cwd).join(p)
+                };
                 let s = resolved.to_string_lossy().into_owned();
-                if !out.contains(&s) { out.push(s); }
+                if !out.contains(&s) {
+                    out.push(s);
+                }
             }
         }
     }
@@ -1003,12 +1148,18 @@ fn extract_out_artifacts(argv: &[String], cwd: &str) -> Vec<String> {
 fn active_descendant_summary(root_pid: Option<i64>, pgid: Option<i64>) -> Option<String> {
     let pids: Vec<i64> = if let Some(g) = pgid.filter(|&v| v > 1) {
         let entries = std::fs::read_dir("/proc").ok()?;
-        entries.flatten()
+        entries
+            .flatten()
             .filter_map(|e| e.file_name().into_string().ok()?.parse::<i64>().ok())
-            .filter(|&p| Some(p) != root_pid && parse_proc_stat_full(p).is_some_and(|(_, grp, _)| grp == g))
+            .filter(|&p| {
+                Some(p) != root_pid && parse_proc_stat_full(p).is_some_and(|(_, grp, _)| grp == g)
+            })
             .collect()
     } else if let Some(root) = root_pid.filter(|&v| v > 1) {
-        jobs::proc_subtree_pids(root).into_iter().filter(|&p| p != root).collect()
+        jobs::proc_subtree_pids(root)
+            .into_iter()
+            .filter(|&p| p != root)
+            .collect()
     } else {
         return None;
     };
@@ -1017,7 +1168,9 @@ fn active_descendant_summary(root_pid: Option<i64>, pgid: Option<i64>) -> Option
         let argv = read_proc_argv(p);
         let Some(first) = argv.first() else { continue };
         let base = token_basename(first);
-        if is_excluded_wrapper_or_provider(&base, &argv) { continue; }
+        if is_excluded_wrapper_or_provider(&base, &argv) {
+            continue;
+        }
         let mut label = derive_workload_display_name(&base, &argv);
         if let Some(pos) = argv.iter().position(|a| a == "--threads" || a == "-j")
             && let Some(th) = argv.get(pos + 1)
@@ -1035,20 +1188,44 @@ fn match_provider_background_log(store: &Store, task_ref: &str, command: &str) -
     let events = store.recent_events(task_ref, 80).ok()?;
     let needle = command
         .split_whitespace()
-        .find(|tok| tok.ends_with(".py") || tok.ends_with(".sh") || tok.contains("hft-replay") || tok.contains("orion-sim") || tok.contains("flywheel_cli") || tok.contains("cargo"))
+        .find(|tok| {
+            tok.ends_with(".py")
+                || tok.ends_with(".sh")
+                || tok.contains("hft-replay")
+                || tok.contains("orion-sim")
+                || tok.contains("flywheel_cli")
+                || tok.contains("cargo")
+        })
         .unwrap_or("");
     let mut fallback = None;
     for ev in events.iter().rev() {
-        if ev.kind != "provider.user.tool_result" || !ev.payload.contains("file:///") { continue; }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev.payload) else { continue };
-        let content = val.get("content").and_then(serde_json::Value::as_str).unwrap_or("");
-        let Some(idx) = content.find("file:///") else { continue };
-        let log_path = content[idx + "file://".len()..].lines().next().unwrap_or("").trim();
-        if log_path.is_empty() || !std::path::Path::new(log_path).is_file() { continue; }
+        if ev.kind != "provider.user.tool_result" || !ev.payload.contains("file:///") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev.payload) else {
+            continue;
+        };
+        let content = val
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let Some(idx) = content.find("file:///") else {
+            continue;
+        };
+        let log_path = content[idx + "file://".len()..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        if log_path.is_empty() || !std::path::Path::new(log_path).is_file() {
+            continue;
+        }
         if !needle.is_empty() && content.contains(needle) {
             return Some(log_path.to_owned());
         }
-        if fallback.is_none() { fallback = Some(log_path.to_owned()); }
+        if fallback.is_none() {
+            fallback = Some(log_path.to_owned());
+        }
     }
     fallback
 }
@@ -1091,9 +1268,15 @@ fn adopt_untracked_workloads_with(
         .filter(|t| t.state == model::TASK_RUNNING)
         .map(|t| t.task_ref.clone())
         .collect();
-    if running_refs.is_empty() { return Ok(0); }
-    let Some(uptime_ticks) = system_uptime_ticks() else { return Ok(0); };
-    let Ok(entries) = std::fs::read_dir("/proc") else { return Ok(0); };
+    if running_refs.is_empty() {
+        return Ok(0);
+    }
+    let Some(uptime_ticks) = system_uptime_ticks() else {
+        return Ok(0);
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Ok(0);
+    };
 
     let mut provider_pids = store.active_execution_pids().unwrap_or_default();
     for task in &active_tasks {
@@ -1107,11 +1290,21 @@ fn adopt_untracked_workloads_with(
     let mut candidates: Vec<ProcCandidate> = Vec::new();
 
     for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else { continue };
-        let Ok(pid) = name.parse::<i64>() else { continue };
-        let Some((raw_task_ref, raw_exec_ref, has_job_ref)) = read_proc_environ_vars(pid) else { continue };
-        if has_job_ref { continue; }
-        let Some((ppid, pgrp, starttime)) = parse_proc_stat_full(pid) else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<i64>() else {
+            continue;
+        };
+        let Some((raw_task_ref, raw_exec_ref, has_job_ref)) = read_proc_environ_vars(pid) else {
+            continue;
+        };
+        if has_job_ref {
+            continue;
+        }
+        let Some((ppid, pgrp, starttime)) = parse_proc_stat_full(pid) else {
+            continue;
+        };
         if provider_pids.contains(&pid) {
             provider_pgrps.insert(pgrp);
             continue;
@@ -1120,17 +1313,22 @@ fn adopt_untracked_workloads_with(
         let Some(first) = argv.first() else { continue };
         let exe_base = token_basename(first);
         if is_excluded_wrapper_or_provider(&exe_base, &argv) {
-            if matches!(exe_base.to_ascii_lowercase().as_str(), "agy" | "agy.real" | "claude" | "claude-go" | "tmux")
-                || is_pi_provider_process(&exe_base, &argv)
+            if matches!(
+                exe_base.to_ascii_lowercase().as_str(),
+                "agy" | "agy.real" | "claude" | "claude-go" | "tmux"
+            ) || is_pi_provider_process(&exe_base, &argv)
             {
                 provider_pgrps.insert(pgrp);
             }
             continue;
         }
-        if uptime_ticks.saturating_sub(starttime) / 100 < min_age_secs { continue; }
+        if uptime_ticks.saturating_sub(starttime) / 100 < min_age_secs {
+            continue;
+        }
         let (resolved_task, resolved_exec) = if running_refs.contains(&raw_task_ref) {
             (raw_task_ref, raw_exec_ref)
-        } else if let Ok((active_ref, active_exec)) = store.resolve_active_turn_refs(&raw_task_ref, raw_exec_ref.as_deref())
+        } else if let Ok((active_ref, active_exec)) =
+            store.resolve_active_turn_refs(&raw_task_ref, raw_exec_ref.as_deref())
             && running_refs.contains(&active_ref)
         {
             (active_ref, active_exec)
@@ -1138,44 +1336,83 @@ fn adopt_untracked_workloads_with(
             continue;
         };
         let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "/tmp".to_owned());
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/tmp".to_owned());
         let stdout_log = std::fs::read_link(format!("/proc/{pid}/fd/1"))
-            .ok().map(|p| p.to_string_lossy().into_owned())
-            .filter(|p| !p.starts_with("/dev/") && !p.starts_with("pipe:") && !p.starts_with("socket:") && std::path::Path::new(p).is_file());
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| {
+                !p.starts_with("/dev/")
+                    && !p.starts_with("pipe:")
+                    && !p.starts_with("socket:")
+                    && std::path::Path::new(p).is_file()
+            });
         candidates.push(ProcCandidate {
-            pid, ppid, pgrp, task_ref: resolved_task, exec_ref: resolved_exec,
-            command: argv.join(" "), exe_base, argv, cwd, stdout_log,
+            pid,
+            ppid,
+            pgrp,
+            task_ref: resolved_task,
+            exec_ref: resolved_exec,
+            command: argv.join(" "),
+            exe_base,
+            argv,
+            cwd,
+            stdout_log,
         });
     }
-    if candidates.is_empty() { return Ok(0); }
+    if candidates.is_empty() {
+        return Ok(0);
+    }
 
-    let cand_pids: std::collections::HashSet<(String, i64)> =
-        candidates.iter().map(|c| (c.task_ref.clone(), c.pid)).collect();
+    let cand_pids: std::collections::HashSet<(String, i64)> = candidates
+        .iter()
+        .map(|c| (c.task_ref.clone(), c.pid))
+        .collect();
 
     let mut adopted = 0usize;
     for cand in &candidates {
-        if cand_pids.contains(&(cand.task_ref.clone(), cand.ppid)) { continue; }
+        if cand_pids.contains(&(cand.task_ref.clone(), cand.ppid)) {
+            continue;
+        }
         let existing = store.list_jobs_for_task(&cand.task_ref)?;
-        let short_task: String = cand.task_ref.strip_prefix("tsk_").unwrap_or(&cand.task_ref).chars().take(8).collect();
+        let short_task: String = cand
+            .task_ref
+            .strip_prefix("tsk_")
+            .unwrap_or(&cand.task_ref)
+            .chars()
+            .take(8)
+            .collect();
         let job_ref = format!("job_auto_{short_task}_{}", cand.pid);
-        let isolated_pgid = (cand.pgrp > 1 && !provider_pgrps.contains(&cand.pgrp)).then_some(cand.pgrp);
+        let isolated_pgid =
+            (cand.pgrp > 1 && !provider_pgrps.contains(&cand.pgrp)).then_some(cand.pgrp);
         if existing.iter().any(|j| {
-            j.job_ref == job_ref || (model::job_active(&j.state) && (j.pid == Some(cand.pid) || (isolated_pgid.is_some() && j.pgid == isolated_pgid)))
+            j.job_ref == job_ref
+                || (model::job_active(&j.state)
+                    && (j.pid == Some(cand.pid)
+                        || (isolated_pgid.is_some() && j.pgid == isolated_pgid)))
         }) {
             continue;
         }
         let mut artifacts = extract_out_artifacts(&cand.argv, &cand.cwd);
         for other in &candidates {
-            if other.task_ref == cand.task_ref && other.pid != cand.pid
+            if other.task_ref == cand.task_ref
+                && other.pid != cand.pid
                 && (isolated_pgid.is_some_and(|g| other.pgrp == g) || other.ppid == cand.pid)
             {
                 for art in extract_out_artifacts(&other.argv, &other.cwd) {
-                    if !artifacts.contains(&art) { artifacts.push(art); }
+                    if !artifacts.contains(&art) {
+                        artifacts.push(art);
+                    }
                 }
             }
         }
-        let expected_artifacts_json = (!artifacts.is_empty()).then(|| serde_json::to_string(&artifacts).unwrap_or_default());
-        let log_path = cand.stdout_log.clone().or_else(|| match_provider_background_log(store, &cand.task_ref, &cand.command));
+        let expected_artifacts_json =
+            (!artifacts.is_empty()).then(|| serde_json::to_string(&artifacts).unwrap_or_default());
+        let log_path = cand
+            .stdout_log
+            .clone()
+            .or_else(|| match_provider_background_log(store, &cand.task_ref, &cand.command));
         let name = derive_workload_display_name(&cand.exe_base, &cand.argv);
         let started_at = model::now();
         let params_json = Some(json!({"adopted": true, "source": "auto_adopt"}).to_string());
@@ -1215,7 +1452,10 @@ fn adopt_untracked_workloads_with(
         {
             let (workspace, project) = match store.get_task(&cand.task_ref).ok().flatten() {
                 Some(t) => (t.workspace, t.project),
-                None => (cand.cwd.clone(), model::project_name(std::path::Path::new(&cand.cwd))),
+                None => (
+                    cand.cwd.clone(),
+                    model::project_name(std::path::Path::new(&cand.cwd)),
+                ),
             };
             let git = experiments::capture_git_snapshot(std::path::Path::new(&cand.cwd));
             let _ = store.upsert_experiment(&crate::engine::store::ExperimentWrite {
@@ -1351,9 +1591,8 @@ fn check_prune_rule(
         ">=" => actual >= threshold,
         _ => false,
     };
-    triggered.then(|| {
-        format!("PRUNE_RULE_TRIGGERED:{metric_key} ({actual:.4}) {op} {threshold:.4}")
-    })
+    triggered
+        .then(|| format!("PRUNE_RULE_TRIGGERED:{metric_key} ({actual:.4}) {op} {threshold:.4}"))
 }
 
 #[cfg(test)]
@@ -1596,7 +1835,10 @@ mod tests {
         let finished = store.get_job("job_auto_1").unwrap().unwrap();
         assert_eq!(finished.state, model::JOB_COMPLETED);
         assert_eq!(finished.exit_code, Some(0));
-        assert_eq!(store.get_task(&task.task_ref).unwrap().unwrap().state, model::TASK_RUNNING);
+        assert_eq!(
+            store.get_task(&task.task_ref).unwrap().unwrap().state,
+            model::TASK_RUNNING
+        );
     }
 
     fn argv_of(command: &str) -> Vec<String> {
@@ -1628,12 +1870,18 @@ mod tests {
             "/work/cache/sccache/bin/sccache",
         ];
         for command in sidecars {
-            assert!(excluded_from_adoption(command), "not excluded from adoption: {command}");
+            assert!(
+                excluded_from_adoption(command),
+                "not excluded from adoption: {command}"
+            );
         }
         // The self-heal rule used on already-adopted rows must catch every
         // resident sidecar it can see as a full command line.
         for command in sidecars {
-            assert!(command_is_sidecar(command), "self-heal missed sidecar: {command}");
+            assert!(
+                command_is_sidecar(command),
+                "self-heal missed sidecar: {command}"
+            );
         }
         assert!(excluded_from_adoption("sh -c 'playwright-mcp'"));
     }
@@ -1649,8 +1897,14 @@ mod tests {
             "node /work/dev/some-service/server.js --port 8080",
         ];
         for command in workloads {
-            assert!(!excluded_from_adoption(command), "business job wrongly excluded: {command}");
-            assert!(!command_is_sidecar(command), "business job wrongly reaped: {command}");
+            assert!(
+                !excluded_from_adoption(command),
+                "business job wrongly excluded: {command}"
+            );
+            assert!(
+                !command_is_sidecar(command),
+                "business job wrongly reaped: {command}"
+            );
         }
     }
 
@@ -1678,7 +1932,10 @@ mod tests {
         assert!(old_exe.starts_with("chrome --viewport"));
 
         let argv = normalize_argv(raw);
-        assert!(argv.len() > 1, "single-element cmdline was not split: {argv:?}");
+        assert!(
+            argv.len() > 1,
+            "single-element cmdline was not split: {argv:?}"
+        );
         assert_eq!(argv[0], "npm");
         assert!(argv.iter().any(|a| a == "--headless"));
         let exe = token_basename(&argv[0]);
@@ -1692,7 +1949,11 @@ mod tests {
 
     #[test]
     fn pi_provider_processes_are_excluded_from_job_adoption() {
-        let direct = vec!["pi".to_owned(), "--model".to_owned(), "gemini-4-neon".to_owned()];
+        let direct = vec![
+            "pi".to_owned(),
+            "--model".to_owned(),
+            "gemini-4-neon".to_owned(),
+        ];
         assert!(is_excluded_wrapper_or_provider("pi", &direct));
         assert!(is_pi_provider_process("pi", &direct));
 
@@ -1916,7 +2177,11 @@ mod tests {
         tick(&store, &mut state).unwrap();
 
         let row = store.get_task(&task.task_ref).unwrap().unwrap();
-        assert_eq!(row.state, model::TASK_RUNNING, "active job must win over the stale terminal state");
+        assert_eq!(
+            row.state,
+            model::TASK_RUNNING,
+            "active job must win over the stale terminal state"
+        );
         assert_eq!(row.stage, model::STAGE_WAITING_JOBS);
         assert!(row.completed_at.is_none());
     }
@@ -1930,7 +2195,11 @@ mod tests {
         register(&store, &task, "job_bg", "RUNNING");
         // The tmux runner parked this turn on a provider background task while
         // keeping the same execution alive.
-        assert!(store.set_stage(&task.task_ref, model::STAGE_WAITING_JOBS).unwrap());
+        assert!(
+            store
+                .set_stage(&task.task_ref, model::STAGE_WAITING_JOBS)
+                .unwrap()
+        );
         store
             .finish_job("job_bg", model::JOB_COMPLETED, Some(0))
             .unwrap();
@@ -1976,10 +2245,13 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
 
-        assert!(adopted, "a one-second-old background process must be adopted immediately");
         assert!(
-            jobs.iter().any(|job| job.command.starts_with("dd ")
-                && model::job_active(&job.state)),
+            adopted,
+            "a one-second-old background process must be adopted immediately"
+        );
+        assert!(
+            jobs.iter()
+                .any(|job| job.command.starts_with("dd ") && model::job_active(&job.state)),
             "adopted jobs: {jobs:?}"
         );
     }
@@ -2105,7 +2377,12 @@ mod tests {
             "node /usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
             Some(900002),
         );
-        register("job_auto_pane_pid", "renamed-harness", "custom-title", Some(424242));
+        register(
+            "job_auto_pane_pid",
+            "renamed-harness",
+            "custom-title",
+            Some(424242),
+        );
         register(
             "job_auto_real",
             "microfm-replay",
@@ -2114,10 +2391,93 @@ mod tests {
         );
 
         let reaped = purge_adopted_sidecar_rows(&store).unwrap();
-        assert_eq!(reaped, 3, "pi, node pi, and pane_pid rows must all be purged");
+        assert_eq!(
+            reaped, 3,
+            "pi, node pi, and pane_pid rows must all be purged"
+        );
 
         let remaining = store.list_jobs_for_task(&task.task_ref).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].job_ref, "job_auto_real");
+    }
+
+    #[test]
+    fn starting_job_without_pid_times_out_and_unblocks_waiting_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let task = queued_task(&store, &dir);
+        assert!(store.claim(&task.task_ref, "exe_1").unwrap());
+
+        // 1. Fresh STARTING job without PID stays STARTING within the 60s grace window.
+        store
+            .register_job(&crate::engine::store::JobRegistration {
+                job_ref: "job_starting_fresh".into(),
+                task_ref: task.task_ref.clone(),
+                execution_ref: Some("exe_1".into()),
+                name: "fresh_unit_test".into(),
+                command: "cargo test --lib".into(),
+                cwd: dir.path().display().to_string(),
+                pid: None,
+                pgid: None,
+                state: model::JOB_STARTING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+
+        let mut state = WatchState::default();
+        tick(&store, &mut state).unwrap();
+        let fresh_row = store.get_job("job_starting_fresh").unwrap().unwrap();
+        assert_eq!(fresh_row.state, model::JOB_STARTING);
+
+        // Clean up the fresh job and simulate a wedged STARTING job (>60s old, pid=None)
+        // holding a WAITING_JOBS task hostage.
+        store
+            .finish_job("job_starting_fresh", model::JOB_COMPLETED, Some(0))
+            .unwrap();
+        store
+            .register_job(&crate::engine::store::JobRegistration {
+                job_ref: "job_starting_wedged".into(),
+                task_ref: task.task_ref.clone(),
+                execution_ref: Some("exe_1".into()),
+                name: "wedged_unit_test".into(),
+                command: "cargo test --lib lead_mm::".into(),
+                cwd: dir.path().display().to_string(),
+                pid: None,
+                pgid: None,
+                state: model::JOB_STARTING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: "2020-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+        assert!(store.set_waiting_jobs(&task.task_ref, "exe_1").unwrap());
+        // Age the WatchState entry past STARTING_NO_PID_TIMEOUT so deterministic tick trips immediately.
+        state.starting_no_pid_since.insert(
+            "job_starting_wedged".into(),
+            Instant::now() - STARTING_NO_PID_TIMEOUT - Duration::from_secs(1),
+        );
+
+        tick(&store, &mut state).unwrap();
+
+        let wedged_row = store.get_job("job_starting_wedged").unwrap().unwrap();
+        assert_eq!(wedged_row.state, model::JOB_FAILED);
+        assert_eq!(wedged_row.exit_code, Some(-1));
+
+        let resumed_task = store.get_task(&task.task_ref).unwrap().unwrap();
+        assert_eq!(
+            resumed_task.state,
+            model::TASK_QUEUED,
+            "WAITING_JOBS task must automatically unblock once wedged STARTING job times out"
+        );
     }
 }

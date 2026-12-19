@@ -344,10 +344,8 @@ pub fn archive_worktree_before_remove(
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_path_segment(s, &ts_slug))
         .unwrap_or(ts_slug);
-    let branch_slug = sanitize_path_segment(
-        state.branch.as_deref().unwrap_or("detached"),
-        "detached",
-    );
+    let branch_slug =
+        sanitize_path_segment(state.branch.as_deref().unwrap_or("detached"), "detached");
 
     let parent_dir = archive_root.join(&safe_project).join(&day);
     fs::create_dir_all(&parent_dir).map_err(|e| format!("ARCHIVE_DIR_CREATE:{e}"))?;
@@ -365,7 +363,11 @@ pub fn archive_worktree_before_remove(
         if state.commits_ahead > 0 {
             let bundle_path = archive_dir.join("branch.bundle");
             let tmp_bundle = archive_dir.join(".branch.bundle.tmp");
-            let mut args = vec!["bundle".to_owned(), "create".to_owned(), tmp_bundle.to_string_lossy().into_owned()];
+            let mut args = vec![
+                "bundle".to_owned(),
+                "create".to_owned(),
+                tmp_bundle.to_string_lossy().into_owned(),
+            ];
             if let Some(ref base) = base_sha {
                 args.push(format!("^{base}"));
             }
@@ -431,7 +433,10 @@ pub fn archive_worktree_before_remove(
 
         // 4. meta.json with restore instructions.
         let restore_branch = format!("recovered-{branch_slug}");
-        let mut restore_commands = vec![format!("cd {}", shell_quote(&main_repo_root.to_string_lossy()))];
+        let mut restore_commands = vec![format!(
+            "cd {}",
+            shell_quote(&main_repo_root.to_string_lossy())
+        )];
         if branch_bundle.is_some() {
             let bundle_abs = archive_dir.join("branch.bundle");
             restore_commands.push(format!(
@@ -476,8 +481,8 @@ pub fn archive_worktree_before_remove(
             restore_commands,
         };
 
-        let meta_json = serde_json::to_vec_pretty(&meta)
-            .map_err(|e| format!("ARCHIVE_META_ENCODE:{e}"))?;
+        let meta_json =
+            serde_json::to_vec_pretty(&meta).map_err(|e| format!("ARCHIVE_META_ENCODE:{e}"))?;
         let meta_path = archive_dir.join("meta.json");
         write_bytes_atomic(&meta_path, &meta_json)?;
         ensure_non_empty_file(&meta_path, "ARCHIVE_META_EMPTY")?;
@@ -603,7 +608,8 @@ pub fn converge_and_sweep_worktrees(
     let main_root = main_wt.path.clone();
     let base_branch = detect_default_branch(&main_root, main_wt.branch.as_deref());
     let protected = store.active_worktree_paths()?;
-    let dest = resolve_archive_destination(Some(store.path()), options.archive_root_override.as_deref());
+    let dest =
+        resolve_archive_destination(Some(store.path()), options.archive_root_override.as_deref());
 
     let ws_canon = canonical_or_raw(ws);
     let main_canon = canonical_or_raw(&main_root);
@@ -739,7 +745,9 @@ pub fn converge_and_sweep_worktrees(
                 );
             }
 
-            if remove_worktree_and_branch(&main_root, &wt.path, wt.branch.as_deref(), &base_branch).is_ok() {
+            if remove_worktree_and_branch(&main_root, &wt.path, wt.branch.as_deref(), &base_branch)
+                .is_ok()
+            {
                 cleanup_empty_managed_parents(&main_root, &wt.path);
                 swept_paths.push(wt.path);
             }
@@ -791,7 +799,12 @@ fn converge_single_task_worktree(
                 "reason": "empty",
             }),
         );
-        remove_worktree_and_branch(main_root, worktree_path, state.branch.as_deref(), base_branch)?;
+        remove_worktree_and_branch(
+            main_root,
+            worktree_path,
+            state.branch.as_deref(),
+            base_branch,
+        )?;
         cleanup_empty_managed_parents(main_root, worktree_path);
         return Ok(SingleConvergeResult {
             action: "removed_empty".into(),
@@ -820,7 +833,12 @@ fn converge_single_task_worktree(
                     "reason": "no_commits_ahead",
                 }),
             );
-            remove_worktree_and_branch(main_root, worktree_path, state.branch.as_deref(), base_branch)?;
+            remove_worktree_and_branch(
+                main_root,
+                worktree_path,
+                state.branch.as_deref(),
+                base_branch,
+            )?;
             cleanup_empty_managed_parents(main_root, worktree_path);
             return Ok(SingleConvergeResult {
                 action: "removed_empty".into(),
@@ -871,7 +889,12 @@ fn converge_single_task_worktree(
 
         match merge_ref_into_main(main_root, merge_ref) {
             Ok(strategy) => {
-                remove_worktree_and_branch(main_root, worktree_path, state.branch.as_deref(), base_branch)?;
+                remove_worktree_and_branch(
+                    main_root,
+                    worktree_path,
+                    state.branch.as_deref(),
+                    base_branch,
+                )?;
                 cleanup_empty_managed_parents(main_root, worktree_path);
                 let _ = store.append_event(
                     &task.task_ref,
@@ -959,7 +982,12 @@ fn converge_single_task_worktree(
         }
     };
 
-    remove_worktree_and_branch(main_root, worktree_path, state.branch.as_deref(), base_branch)?;
+    remove_worktree_and_branch(
+        main_root,
+        worktree_path,
+        state.branch.as_deref(),
+        base_branch,
+    )?;
     cleanup_empty_managed_parents(main_root, worktree_path);
     let _ = store.append_event(
         &task.task_ref,
@@ -1292,7 +1320,9 @@ fn auto_commit_worktree(worktree_path: &Path, title: &str, task_ref: &str) -> Re
         .output()
         .map_err(|e| format!("STEWARD_GIT_COMMIT_EXEC:{e}"))?;
     if !commit_out.status.success() {
-        let stderr = String::from_utf8_lossy(&commit_out.stderr).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&commit_out.stderr)
+            .trim()
+            .to_owned();
         return Err(format!("STEWARD_GIT_COMMIT_FAILED:{stderr}"));
     }
     Ok(())
@@ -1600,9 +1630,8 @@ pub fn heuristic_facts_changed(
     // Structural file additions/deletions or key manifest/schema/service changes.
     for entry in changed_files {
         let lower = entry.to_ascii_lowercase();
-        let is_add_or_delete = entry.starts_with("A\t")
-            || entry.starts_with("D\t")
-            || entry.starts_with("R");
+        let is_add_or_delete =
+            entry.starts_with("A\t") || entry.starts_with("D\t") || entry.starts_with("R");
         if is_add_or_delete
             && (lower.contains("src/")
                 || lower.contains("bin/")
@@ -1663,10 +1692,7 @@ pub fn heuristic_facts_changed(
 pub fn normalize_and_validate_facts_markdown(raw: &str) -> Result<String> {
     let mut text = raw.trim().to_owned();
     if let Some(rest) = text.strip_prefix("```") {
-        let rest = rest
-            .split_once('\n')
-            .map(|(_, body)| body)
-            .unwrap_or(rest);
+        let rest = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
         text = rest
             .trim_end()
             .strip_suffix("```")
@@ -1793,10 +1819,15 @@ pub fn write_and_commit_facts_md(repo_root: &Path, new_content: &str) -> Result<
         .output()
         .map_err(|e| format!("FACTS_GIT_STATUS_EXEC:{e}"))?;
     if !status_out.status.success() {
-        let stderr = String::from_utf8_lossy(&status_out.stderr).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&status_out.stderr)
+            .trim()
+            .to_owned();
         return Err(format!("FACTS_GIT_STATUS_FAILED:{stderr}"));
     }
-    if String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
+    if String::from_utf8_lossy(&status_out.stdout)
+        .trim()
+        .is_empty()
+    {
         return Ok(false);
     }
 
@@ -1822,7 +1853,9 @@ pub fn write_and_commit_facts_md(repo_root: &Path, new_content: &str) -> Result<
         .output()
         .map_err(|e| format!("FACTS_GIT_COMMIT_EXEC:{e}"))?;
     if !commit_out.status.success() {
-        let stderr = String::from_utf8_lossy(&commit_out.stderr).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&commit_out.stderr)
+            .trim()
+            .to_owned();
         return Err(format!("FACTS_GIT_COMMIT_FAILED:{stderr}"));
     }
     Ok(true)
@@ -1843,7 +1876,8 @@ pub fn spawn_background_facts_sync(
     std::thread::spawn(move || {
         let config = SupervisorConfig::load();
         let (diff_stat, changed_files) = collect_recent_repo_changes(&repo_root);
-        let existing_facts = fs::read_to_string(repo_root.join(FACTS_FILE_NAME)).unwrap_or_default();
+        let existing_facts =
+            fs::read_to_string(repo_root.join(FACTS_FILE_NAME)).unwrap_or_default();
         let clean_prompt = memory::strip_injected_memory_prefix(&prompt);
         let summary = if result_text.trim().is_empty() {
             clean_prompt.to_owned()
@@ -2043,7 +2077,12 @@ pub fn inspect_worktree_state(worktree_path: &Path, base_branch: &str) -> Result
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
         .unwrap_or(0);
 
     let tracked_status = Command::new("git")
@@ -2051,7 +2090,9 @@ pub fn inspect_worktree_state(worktree_path: &Path, base_branch: &str) -> Result
         .current_dir(worktree_path)
         .output()
         .map_err(|e| format!("GIT_STATUS_EXEC:{e}"))?;
-    let has_uncommitted = !String::from_utf8_lossy(&tracked_status.stdout).trim().is_empty();
+    let has_uncommitted = !String::from_utf8_lossy(&tracked_status.stdout)
+        .trim()
+        .is_empty();
 
     let untracked_out = Command::new("git")
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -2060,7 +2101,11 @@ pub fn inspect_worktree_state(worktree_path: &Path, base_branch: &str) -> Result
         .map_err(|e| format!("GIT_UNTRACKED_EXEC:{e}"))?;
     let mut untracked_files = Vec::new();
     if untracked_out.status.success() {
-        for raw in untracked_out.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+        for raw in untracked_out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|b| !b.is_empty())
+        {
             if let Ok(rel) = std::str::from_utf8(raw)
                 && !is_ignored_untracked_path(rel)
             {
@@ -2115,7 +2160,12 @@ fn git_rev_parse(dir: &Path, rev: &str) -> Option<String> {
 }
 
 fn is_git_operation_in_progress(repo_root: &Path) -> bool {
-    for sentinel in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "BISECT_LOG"] {
+    for sentinel in [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "BISECT_LOG",
+    ] {
         if git_rev_parse(repo_root, sentinel).is_some() {
             return true;
         }
@@ -2321,7 +2371,14 @@ mod tests {
         }
         run_git(
             repo,
-            &["worktree", "add", "-b", branch, &wt.to_string_lossy(), "main"],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                &wt.to_string_lossy(),
+                "main",
+            ],
         );
         fs::canonicalize(&wt).unwrap_or(wt)
     }
@@ -2330,7 +2387,12 @@ mod tests {
         Store::open(&dir.join("engine.sqlite3")).unwrap()
     }
 
-    fn create_finished_task(store: &Store, workspace: &Path, title: &str, state: &str) -> model::TaskRow {
+    fn create_finished_task(
+        store: &Store,
+        workspace: &Path,
+        title: &str,
+        state: &str,
+    ) -> model::TaskRow {
         let task = store
             .submit(SubmitRequest {
                 provider: "claude".into(),
@@ -2401,7 +2463,10 @@ mod tests {
         assert_eq!(outcome.task_worktree_action, "removed_empty");
         assert!(outcome.archive_dir.is_none());
         assert!(!wt.exists(), "empty worktree directory should be removed");
-        assert!(!archive_root.exists(), "no heavy archive should be created for empty worktree");
+        assert!(
+            !archive_root.exists(),
+            "no heavy archive should be created for empty worktree"
+        );
         let branches = run_git(&repo, &["branch", "--list", "feat/empty-run"]);
         assert!(branches.is_empty(), "temporary branch should be deleted");
     }
@@ -2513,7 +2578,8 @@ mod tests {
         run_git(&wt, &["commit", "-m", "part 1"]);
         fs::write(wt.join("auto_committed.txt"), "part 2\n").unwrap();
 
-        let task = create_finished_task(&store, &wt, "Implement repo steward", model::TASK_COMPLETED);
+        let task =
+            create_finished_task(&store, &wt, "Implement repo steward", model::TASK_COMPLETED);
 
         let outcome = converge_and_sweep_worktrees(
             &store,
@@ -2527,15 +2593,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.task_worktree_action, "merged_and_removed");
-        let arch = outcome.archive_dir.expect("must archive before merge/remove");
+        let arch = outcome
+            .archive_dir
+            .expect("must archive before merge/remove");
         assert!(arch.join("branch.bundle").is_file());
         assert!(arch.join("meta.json").is_file());
         assert!(!wt.exists(), "worktree should be destroyed after merge");
         assert!(run_git(&repo, &["branch", "--list", "feat/auto-merge"]).is_empty());
 
         // Main branch must now contain both files!
-        assert_eq!(fs::read_to_string(repo.join("committed.txt")).unwrap(), "part 1\n");
-        assert_eq!(fs::read_to_string(repo.join("auto_committed.txt")).unwrap(), "part 2\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("committed.txt")).unwrap(),
+            "part 1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("auto_committed.txt")).unwrap(),
+            "part 2\n"
+        );
         assert!(run_git(&repo, &["status", "--porcelain"]).is_empty());
     }
 
@@ -2569,9 +2643,15 @@ mod tests {
         assert!(arch_dir.join("uncommitted.patch").is_file());
         assert!(arch_dir.join("untracked.tar.gz").is_file());
         assert!(arch_dir.join("meta.json").is_file());
-        assert!(!wt_fail.exists(), "failed worktree should be removed after verified archive");
+        assert!(
+            !wt_fail.exists(),
+            "failed worktree should be removed after verified archive"
+        );
         assert!(run_git(&repo, &["branch", "--list", "feat/fail-case"]).is_empty());
-        assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# demo\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("README.md")).unwrap(),
+            "# demo\n"
+        );
 
         // Case 2: Archive destination is blocked (points to a regular file) -> MUST NOT delete worktree!
         let blocked_archive = tmp.path().join("not-a-directory");
@@ -2594,7 +2674,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(out_blocked.task_worktree_action, "archive_failed_kept");
-        assert!(wt_cancel.exists(), "worktree MUST be preserved when archive fails");
+        assert!(
+            wt_cancel.exists(),
+            "worktree MUST be preserved when archive fails"
+        );
         assert!(wt_cancel.join("important.txt").is_file());
     }
 
@@ -2641,7 +2724,9 @@ mod tests {
         // Verify repo_steward.merge_conflict event was recorded.
         let (events, _) = store.events_after(&task.task_ref, 0, 50).unwrap();
         assert!(
-            events.iter().any(|e| e.kind == "repo_steward.merge_conflict"),
+            events
+                .iter()
+                .any(|e| e.kind == "repo_steward.merge_conflict"),
             "expected repo_steward.merge_conflict event"
         );
     }
@@ -2654,7 +2739,11 @@ mod tests {
         let store = open_test_store(tmp.path());
 
         // 1. Active RUNNING task worktree -> MUST be skipped.
-        let wt_running = add_worktree(&repo, ".loop/worktrees/active-running", "feat/active-running");
+        let wt_running = add_worktree(
+            &repo,
+            ".loop/worktrees/active-running",
+            "feat/active-running",
+        );
         let active_task = store
             .submit(SubmitRequest {
                 provider: "claude".into(),
@@ -2706,10 +2795,12 @@ mod tests {
             .unwrap();
 
         // 3. Orphan clean worktree under .claude/worktrees/ -> swept & removed.
-        let wt_orphan_clean = add_worktree(&repo, ".claude/worktrees/stale-clean", "feat/stale-clean");
+        let wt_orphan_clean =
+            add_worktree(&repo, ".claude/worktrees/stale-clean", "feat/stale-clean");
 
         // 4. Orphan dirty (0 commits ahead) under .loop/worktrees/ -> archived then swept.
-        let wt_orphan_dirty = add_worktree(&repo, ".loop/worktrees/stale-dirty", "feat/stale-dirty");
+        let wt_orphan_dirty =
+            add_worktree(&repo, ".loop/worktrees/stale-dirty", "feat/stale-dirty");
         fs::write(wt_orphan_dirty.join("leftover.txt"), "keep in cold\n").unwrap();
 
         // Trigger convergence from a completed task on the main repo root.
@@ -2729,10 +2820,22 @@ mod tests {
         assert_eq!(outcome.task_worktree_action, "main_worktree");
         assert_eq!(outcome.skipped_active_count, 2);
         assert_eq!(outcome.swept_count, 2);
-        assert!(wt_running.exists(), "active RUNNING task worktree must be protected");
-        assert!(wt_camp.exists(), "active Campaign worktree must be protected");
-        assert!(!wt_orphan_clean.exists(), "orphan clean worktree should be swept");
-        assert!(!wt_orphan_dirty.exists(), "orphan dirty worktree should be archived & swept");
+        assert!(
+            wt_running.exists(),
+            "active RUNNING task worktree must be protected"
+        );
+        assert!(
+            wt_camp.exists(),
+            "active Campaign worktree must be protected"
+        );
+        assert!(
+            !wt_orphan_clean.exists(),
+            "orphan clean worktree should be swept"
+        );
+        assert!(
+            !wt_orphan_dirty.exists(),
+            "orphan dirty worktree should be archived & swept"
+        );
         assert!(
             count_staged_archive_dirs(&archive_root) >= 1,
             "dirty orphan worktree must be archived before sweeping"
@@ -2760,7 +2863,10 @@ mod tests {
         assert_eq!(committed_files, "FACTS.md");
 
         // Other staged file remains staged; dirty tracked file remains modified; scratch remains untracked.
-        assert_eq!(run_git(&repo, &["diff", "--cached", "--name-only"]), "other_staged.txt");
+        assert_eq!(
+            run_git(&repo, &["diff", "--cached", "--name-only"]),
+            "other_staged.txt"
+        );
         assert_eq!(run_git(&repo, &["diff", "--name-only"]), "shared.txt");
         assert!(repo.join("scratch.txt").is_file());
 
@@ -2777,7 +2883,10 @@ mod tests {
             run_git(&repo, &["show", "--name-only", "--pretty=format:", "HEAD"]),
             "FACTS.md"
         );
-        assert_eq!(run_git(&repo, &["diff", "--cached", "--name-only"]), "other_staged.txt");
+        assert_eq!(
+            run_git(&repo, &["diff", "--cached", "--name-only"]),
+            "other_staged.txt"
+        );
     }
 
     #[test]
@@ -2788,7 +2897,9 @@ mod tests {
         assert!(normalized.lines().count() <= MAX_FACTS_LINES);
 
         // Missing section rejected.
-        assert!(normalize_and_validate_facts_markdown("## Core Modules & Entry Points\n- a\n").is_err());
+        assert!(
+            normalize_and_validate_facts_markdown("## Core Modules & Entry Points\n- a\n").is_err()
+        );
 
         // Exceeding 60 lines rejected.
         let mut too_long = sample_valid_facts("ok");
@@ -2814,7 +2925,11 @@ mod tests {
                 .expect("root FACTS.md must pass schema & budget validation");
             let clamped = clamp_facts_for_prompt(&live_raw, MAX_FACTS_LINES, MAX_FACTS_CHARS)
                 .expect("clamped live FACTS.md");
-            assert_eq!(clamped, live_norm.trim(), "root FACTS.md must inject with zero truncation");
+            assert_eq!(
+                clamped,
+                live_norm.trim(),
+                "root FACTS.md must inject with zero truncation"
+            );
         }
 
         // Conservative heuristic gate.
@@ -2887,7 +3002,10 @@ mod tests {
             )
             .unwrap();
 
-        assert!(!wt.exists(), "Store::finish should converge & remove the worktree");
+        assert!(
+            !wt.exists(),
+            "Store::finish should converge & remove the worktree"
+        );
         assert_eq!(
             fs::read_to_string(repo.join("hook_output.txt")).unwrap(),
             "wired via Store::finish\n"
@@ -2936,7 +3054,11 @@ mod tests {
             "unified backtest base\n"
         );
         let (events, _) = store.events_after(&task.task_ref, 0, 50).unwrap();
-        assert!(events.iter().any(|e| e.kind == "repo_steward.auto_branch_merged"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "repo_steward.auto_branch_merged")
+        );
 
         // Case 2: empty loop-auto/* branch (0 commits ahead) -> switch to main & delete branch.
         run_git(&repo, &["checkout", "-b", "loop-auto/empty-check"]);
@@ -2981,7 +3103,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_out.task_worktree_action, "main_worktree");
-        assert_eq!(run_git(&repo, &["symbolic-ref", "--short", "HEAD"]), "feat/manual-review");
+        assert_eq!(
+            run_git(&repo, &["symbolic-ref", "--short", "HEAD"]),
+            "feat/manual-review"
+        );
         assert!(!run_git(&repo, &["branch", "--list", "feat/manual-review"]).is_empty());
 
         // loop-auto/* branch on TASK_FAILED -> untouched.
@@ -3002,7 +3127,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fail_out.task_worktree_action, "main_worktree");
-        assert_eq!(run_git(&repo, &["symbolic-ref", "--short", "HEAD"]), "loop-auto/failed-run");
+        assert_eq!(
+            run_git(&repo, &["symbolic-ref", "--short", "HEAD"]),
+            "loop-auto/failed-run"
+        );
         assert!(!run_git(&repo, &["branch", "--list", "loop-auto/failed-run"]).is_empty());
     }
 
@@ -3032,7 +3160,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dirty_out.task_worktree_action, "auto_branch_dirty_kept");
-        assert_eq!(run_git(&repo, &["symbolic-ref", "--short", "HEAD"]), "loop-auto/guarded-run");
+        assert_eq!(
+            run_git(&repo, &["symbolic-ref", "--short", "HEAD"]),
+            "loop-auto/guarded-run"
+        );
         fs::remove_file(repo.join("untracked.txt")).unwrap();
 
         // Case 2: concurrent active RUNNING task on same repo -> skipped.
@@ -3054,7 +3185,8 @@ mod tests {
             .unwrap();
         assert!(store.claim(&active.task_ref, "exec_concurrent_1").unwrap());
 
-        let task2 = create_finished_task(&store, &repo, "Clean but concurrent", model::TASK_COMPLETED);
+        let task2 =
+            create_finished_task(&store, &repo, "Clean but concurrent", model::TASK_COMPLETED);
         let conc_out = converge_and_sweep_worktrees(
             &store,
             &task2,
@@ -3065,10 +3197,20 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(conc_out.task_worktree_action, "auto_branch_protected_active");
-        assert_eq!(run_git(&repo, &["symbolic-ref", "--short", "HEAD"]), "loop-auto/guarded-run");
+        assert_eq!(
+            conc_out.task_worktree_action,
+            "auto_branch_protected_active"
+        );
+        assert_eq!(
+            run_git(&repo, &["symbolic-ref", "--short", "HEAD"]),
+            "loop-auto/guarded-run"
+        );
         let (events, _) = store.events_after(&task2.task_ref, 0, 50).unwrap();
-        assert!(events.iter().any(|e| e.kind == "repo_steward.auto_branch_skipped"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "repo_steward.auto_branch_skipped")
+        );
     }
 
     #[test]
@@ -3091,7 +3233,12 @@ mod tests {
 
         run_git(&repo, &["checkout", "loop-auto/conflict-run"]);
 
-        let task = create_finished_task(&store, &repo, "Conflicting auto branch", model::TASK_COMPLETED);
+        let task = create_finished_task(
+            &store,
+            &repo,
+            "Conflicting auto branch",
+            model::TASK_COMPLETED,
+        );
         let outcome = converge_and_sweep_worktrees(
             &store,
             &task,
@@ -3104,12 +3251,19 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.task_worktree_action, "merge_conflict_kept");
-        assert_eq!(run_git(&repo, &["symbolic-ref", "--short", "HEAD"]), "loop-auto/conflict-run");
+        assert_eq!(
+            run_git(&repo, &["symbolic-ref", "--short", "HEAD"]),
+            "loop-auto/conflict-run"
+        );
         assert!(git_rev_parse(&repo, "MERGE_HEAD").is_none());
         assert!(run_git(&repo, &["status", "--porcelain", "--untracked-files=no"]).is_empty());
         assert!(!run_git(&repo, &["branch", "--list", "loop-auto/conflict-run"]).is_empty());
         let (events, _) = store.events_after(&task.task_ref, 0, 50).unwrap();
-        assert!(events.iter().any(|e| e.kind == "repo_steward.merge_conflict"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "repo_steward.merge_conflict")
+        );
     }
 
     #[test]

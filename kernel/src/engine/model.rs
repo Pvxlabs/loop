@@ -644,7 +644,7 @@ pub const PI_DEFAULT_PROVIDER: &str = "google-ai-ultra";
 /// Provider that owns bare OpenCode Go DeepSeek model names under `pi`.
 pub const PI_OPENCODE_PROVIDER: &str = "opencode-go";
 /// Default `pi` model when a task does not select one.
-pub const PI_DEFAULT_MODEL: &str = "gemini-4-neon";
+pub const PI_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
 /// Map a stored Loop model selection to the `pi` CLI's `--provider`/`--model`
 /// pair.
@@ -658,7 +658,7 @@ pub fn pi_cli_model(model: Option<&str>) -> (Option<&'static str>, &str) {
         Some(model) if model.contains('/') => (None, model),
         Some(model) if model.starts_with("deepseek-") => (Some(PI_OPENCODE_PROVIDER), model),
         Some(model) => (Some(PI_DEFAULT_PROVIDER), model),
-        None => (Some(PI_DEFAULT_PROVIDER), PI_DEFAULT_MODEL),
+        None => (Some(PI_OPENCODE_PROVIDER), PI_DEFAULT_MODEL),
     }
 }
 
@@ -934,7 +934,7 @@ mod tests {
         assert!(!provider_supported("codex"));
         assert_eq!(
             pi_cli_model(None),
-            (Some(PI_DEFAULT_PROVIDER), PI_DEFAULT_MODEL)
+            (Some(PI_OPENCODE_PROVIDER), PI_DEFAULT_MODEL)
         );
         assert_eq!(
             pi_cli_model(Some("gemini-4-carbon")),
@@ -954,7 +954,7 @@ mod tests {
         );
         assert_eq!(
             pi_cli_model(Some("  ")),
-            (Some(PI_DEFAULT_PROVIDER), PI_DEFAULT_MODEL)
+            (Some(PI_OPENCODE_PROVIDER), PI_DEFAULT_MODEL)
         );
         assert_eq!(resolve_execution_mode("pi", None).unwrap(), MODE_TMUX);
         assert_eq!(

@@ -174,8 +174,8 @@ impl OpenCodeGoClient {
             "messages": messages,
         });
         if !tools.is_empty() {
-            payload["tools"] = serde_json::to_value(tools)
-                .map_err(|e| format!("OPENCODE_TOOLS_ENCODE:{e}"))?;
+            payload["tools"] =
+                serde_json::to_value(tools).map_err(|e| format!("OPENCODE_TOOLS_ENCODE:{e}"))?;
         }
         if let Some(limit) = max_tokens {
             payload["max_tokens"] = json!(limit);
@@ -253,11 +253,7 @@ fn parse_completion(raw: &str, elapsed_ms: u64) -> Result<ChatCompletion> {
         .unwrap_or_default();
 
     Ok(ChatCompletion {
-        id: v
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        id: v.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
         model: v
             .get("model")
             .and_then(Value::as_str)

@@ -138,13 +138,16 @@ impl Scheduler {
                 continue;
             }
             let read_only = crate::engine::tmux_runner::is_read_only_task(Some(&self.store), task);
-            let exclusive = !read_only && !crate::engine::workspace_memory::is_node_root(&task.workspace);
+            let exclusive =
+                !read_only && !crate::engine::workspace_memory::is_node_root(&task.workspace);
             let mut admitted = task.clone();
             if exclusive && busy.contains(&admitted.workspace) {
                 let can_auto_isolate = admitted.isolation_mode == model::ISOLATION_AUTO
                     && !admitted.is_worktree_isolated()
                     && !admitted.continue_session
-                    && crate::engine::campaigns::is_git_repo(std::path::Path::new(&admitted.workspace));
+                    && crate::engine::campaigns::is_git_repo(std::path::Path::new(
+                        &admitted.workspace,
+                    ));
                 if can_auto_isolate {
                     let origin = admitted.workspace.clone();
                     match crate::engine::campaigns::create_task_worktree(
@@ -162,7 +165,8 @@ impl Scheduler {
                                 ),
                                 Ok(true)
                             ) {
-                                if let Ok(Some(reloaded)) = self.store.get_task(&admitted.task_ref) {
+                                if let Ok(Some(reloaded)) = self.store.get_task(&admitted.task_ref)
+                                {
                                     admitted = reloaded;
                                 } else {
                                     admitted.workspace = wt_path.clone();
@@ -187,13 +191,16 @@ impl Scheduler {
             slots -= 1;
         }
         for task in &queued {
-            if selected.iter().any(|(item, _)| item.task_ref == task.task_ref)
+            if selected
+                .iter()
+                .any(|(item, _)| item.task_ref == task.task_ref)
                 || pending.contains_key(&task.task_ref)
             {
                 continue;
             }
             let read_only = crate::engine::tmux_runner::is_read_only_task(Some(&self.store), task);
-            let exclusive = !read_only && !crate::engine::workspace_memory::is_node_root(&task.workspace);
+            let exclusive =
+                !read_only && !crate::engine::workspace_memory::is_node_root(&task.workspace);
             let reason = if exclusive && busy.contains(&task.workspace) {
                 "WORKSPACE_BUSY"
             } else {
@@ -357,7 +364,10 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let store = Store::open(&tmp.path().join("engine.sqlite")).unwrap();
 
-        let ro_prompt = format!("{}\naudit code", crate::engine::tmux_runner::READONLY_MARKER);
+        let ro_prompt = format!(
+            "{}\naudit code",
+            crate::engine::tmux_runner::READONLY_MARKER
+        );
         let ro = store.submit(test_request(&ws, &ro_prompt)).unwrap();
         assert!(store.claim(&ro.task_ref, "exe_ro").unwrap());
 
@@ -407,7 +417,10 @@ mod tests {
         assert!(shared_text.contains("[Workspace Isolation] 未启用隔离（共享主工作区）"));
 
         // 2. Read-only task
-        let ro_prompt = format!("{}\nreadonly audit", crate::engine::tmux_runner::READONLY_MARKER);
+        let ro_prompt = format!(
+            "{}\nreadonly audit",
+            crate::engine::tmux_runner::READONLY_MARKER
+        );
         let ro = store.submit(test_request(&repo, &ro_prompt)).unwrap();
         assert!(store.claim(&ro.task_ref, "exe_r").unwrap());
         store
@@ -464,8 +477,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        let err = crate::engine::campaigns::create_task_worktree(&plain, "tsk_0123456789abcdef01234567")
-            .unwrap_err();
+        let err =
+            crate::engine::campaigns::create_task_worktree(&plain, "tsk_0123456789abcdef01234567")
+                .unwrap_err();
         assert_eq!(err, "WORKTREE_REQUIRES_GIT_REPO");
     }
 }

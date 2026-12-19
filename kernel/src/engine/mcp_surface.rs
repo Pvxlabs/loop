@@ -33,8 +33,9 @@ const PEEK_MAX_BYTES: usize = 32 * 1024;
 const COMPACT_TOOL_RESULT_BYTES: usize = 500;
 
 pub fn registry() -> Value {
-    let mut reg: Value = serde_json::from_str(include_str!("../../../loop/mcp/engine-registry.json"))
-        .expect("compiled engine MCP registry");
+    let mut reg: Value =
+        serde_json::from_str(include_str!("../../../loop/mcp/engine-registry.json"))
+            .expect("compiled engine MCP registry");
     if let Some(tools) = reg.get_mut("tools").and_then(Value::as_array_mut) {
         if let Some(read_tool) = tools.iter_mut().find(|t| t["name"] == "loop_memory_read")
             && let Some(props) = read_tool
@@ -217,6 +218,7 @@ fn default_tool_annotations(name: &str) -> Value {
                 | "loop_memory_sync"
                 | "loop_cruise_config"
                 | "loop_cruise_decide"
+                | "loop_routing_policy"
         );
     let open_world = matches!(
         name,
@@ -398,7 +400,8 @@ impl Surface {
     }
 
     fn is_process_read_only(&self) -> bool {
-        self.read_only_override.unwrap_or_else(env_read_only_enabled)
+        self.read_only_override
+            .unwrap_or_else(env_read_only_enabled)
     }
 
     fn enforce_read_only_firewall(&self, name: &str) -> Result<()> {
@@ -582,6 +585,7 @@ impl Surface {
             "loop_cruise_run" => self.cruise_run(arguments),
             "loop_cruise_config" => self.cruise_config(arguments),
             "loop_cruise_decide" => self.cruise_decide(arguments),
+            "loop_routing_policy" => self.routing_policy_update(arguments),
             _ => Err("TOOL_NOT_FOUND".into()),
         }
     }
@@ -616,8 +620,8 @@ impl Surface {
             Some(parent_ref) => self.store.get_task(parent_ref)?,
             None => None,
         };
-        let explicit_workspace = optional_str(arguments, "workspace")?
-            .filter(|w| !w.eq_ignore_ascii_case("auto"));
+        let explicit_workspace =
+            optional_str(arguments, "workspace")?.filter(|w| !w.eq_ignore_ascii_case("auto"));
         let explicit_project = optional_str(arguments, "project")?;
         let resolution = if let Some(ws) = explicit_workspace {
             let is_root = workspace_memory::is_node_root(&ws);
@@ -683,7 +687,10 @@ impl Surface {
                 opencode_rolling_remaining_pct: None,
             });
             if raw_model.is_none() {
-                raw_model = decision.wire_model.clone().or_else(|| decision.model.clone());
+                raw_model = decision
+                    .wire_model
+                    .clone()
+                    .or_else(|| decision.model.clone());
             }
             if raw_effort.is_none() && !decision.use_orchestrator {
                 raw_effort = decision.effort.clone();
@@ -726,7 +733,8 @@ impl Surface {
         )?;
         if requested_isolation == model::ISOLATION_WORKTREE {
             let origin = task.workspace.clone();
-            match crate::engine::campaigns::create_task_worktree(Path::new(&origin), &task.task_ref) {
+            match crate::engine::campaigns::create_task_worktree(Path::new(&origin), &task.task_ref)
+            {
                 Ok(allocation) => {
                     let wt_path = allocation.path.to_string_lossy().into_owned();
                     if let Err(error) = self.store.apply_task_worktree(
@@ -1211,7 +1219,8 @@ impl Surface {
             Some("loop_ask_user"),
         )
         .ok_or_else(|| "QUESTION_REQUIRED".to_owned())?;
-        self.store.ask_user_blocking(&task_ref, &question, timeout_s)
+        self.store
+            .ask_user_blocking(&task_ref, &question, timeout_s)
     }
 
     /// `loop_send_input`: answer a parked question. When the pending question
@@ -1250,23 +1259,17 @@ impl Surface {
             .pending_question
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-        let is_direct_ask = pending_json
-            .as_ref()
-            .and_then(|q| q["source"].as_str())
-            == Some("loop_ask_user");
+        let is_direct_ask =
+            pending_json.as_ref().and_then(|q| q["source"].as_str()) == Some("loop_ask_user");
         if is_direct_ask {
             let question_id = pending_json
                 .as_ref()
                 .and_then(|q| q["tool_use_id"].as_str());
             let bytes = input.len();
             let digest = model::sha(input.as_bytes());
-            let cleared = self.store.record_ask_answer(
-                &task.task_ref,
-                question_id,
-                input,
-                bytes,
-                &digest,
-            )?;
+            let cleared =
+                self.store
+                    .record_ask_answer(&task.task_ref, question_id, input, bytes, &digest)?;
             let current = self.store.get_task(&task.task_ref)?;
             return Ok(json!({
                 "task_ref": task.task_ref,
@@ -1456,8 +1459,8 @@ impl Surface {
     fn exec(&self, arguments: &Value) -> Result<Value> {
         let command = required_str(arguments, "command")?.to_owned();
         let cwd = optional_str(arguments, "cwd")?;
-        let timeout_ms = optional_u64(arguments, "timeout_ms")?
-            .unwrap_or(shell_exec::DEFAULT_TIMEOUT_MS);
+        let timeout_ms =
+            optional_u64(arguments, "timeout_ms")?.unwrap_or(shell_exec::DEFAULT_TIMEOUT_MS);
         if !(100..=shell_exec::MAX_TIMEOUT_MS).contains(&timeout_ms) {
             return Err("TIMEOUT_MS_INVALID".into());
         }
@@ -1479,8 +1482,8 @@ impl Surface {
         if wait_ms > shell_exec::MAX_READ_WAIT_MS {
             return Err("WAIT_MS_INVALID".into());
         }
-        let max_bytes = optional_usize(arguments, "max_bytes")?
-            .unwrap_or(shell_exec::DEFAULT_READ_MAX_BYTES);
+        let max_bytes =
+            optional_usize(arguments, "max_bytes")?.unwrap_or(shell_exec::DEFAULT_READ_MAX_BYTES);
         if !(256..=shell_exec::MAX_READ_BYTES).contains(&max_bytes) {
             return Err("MAX_BYTES_INVALID".into());
         }
@@ -1527,9 +1530,9 @@ impl Surface {
         let cwd = optional_str(arguments, "cwd")?.unwrap_or_else(default_home_dir);
         let session_id = optional_str(arguments, "session_id")?
             .unwrap_or_else(|| format!("loop-mcp-sup-{}", std::process::id()));
-        let outcome = self
-            .supervisor_harness()
-            .supervise_waiting_input(&session_id, state, &cwd)?;
+        let outcome =
+            self.supervisor_harness()
+                .supervise_waiting_input(&session_id, state, &cwd)?;
         serde_json::to_value(outcome).map_err(|e| format!("SUPERVISOR_ENCODE:{e}"))
     }
 
@@ -1541,8 +1544,7 @@ impl Surface {
         let prompt = required_str(arguments, "prompt")?.to_owned();
         let workspace = optional_str(arguments, "workspace")?;
         let project = optional_str(arguments, "project")?;
-        let host = optional_str(arguments, "host")?
-            .or_else(|| Some(self.store.host().to_owned()));
+        let host = optional_str(arguments, "host")?.or_else(|| Some(self.store.host().to_owned()));
         let opencode_rolling_remaining_pct = arguments
             .get("opencode_rolling_remaining_pct")
             .and_then(Value::as_f64);
@@ -1579,7 +1581,9 @@ impl Surface {
         let project = optional_str(arguments, "project")?;
         let bucket = optional_str(arguments, "bucket")?;
         let query = optional_str(arguments, "query")?;
-        let limit = optional_usize(arguments, "limit")?.unwrap_or(20).clamp(1, 100);
+        let limit = optional_usize(arguments, "limit")?
+            .unwrap_or(20)
+            .clamp(1, 100);
         let include_deleted = optional_bool(arguments, "include_deleted")?.unwrap_or(false);
         Ok(memory::read_summary_json_with_options(
             &memory::memory_root(),
@@ -1595,8 +1599,7 @@ impl Surface {
         let text = required_str(arguments, "text")?;
         let project = optional_str(arguments, "project")?;
         let bucket = optional_str(arguments, "bucket")?.unwrap_or_else(|| "decisions".into());
-        let host = optional_str(arguments, "host")?
-            .unwrap_or_else(memory::detect_host_label);
+        let host = optional_str(arguments, "host")?.unwrap_or_else(memory::detect_host_label);
         let task_ref = optional_str(arguments, "task_ref")?;
         let sync = optional_bool(arguments, "sync")?.unwrap_or(true);
         let peer = optional_str(arguments, "peer")?;
@@ -1624,8 +1627,7 @@ impl Surface {
     fn memory_edit(&self, arguments: &Value) -> Result<Value> {
         let id = required_str(arguments, "id")?;
         let text = required_str(arguments, "text")?;
-        let host = optional_str(arguments, "host")?
-            .unwrap_or_else(memory::detect_host_label);
+        let host = optional_str(arguments, "host")?.unwrap_or_else(memory::detect_host_label);
         let sync = optional_bool(arguments, "sync")?.unwrap_or(true);
         let peer = optional_str(arguments, "peer")?;
         let root = memory::memory_root();
@@ -1681,8 +1683,8 @@ impl Surface {
     fn memory_prompt_preview(&self, arguments: &Value) -> Result<Value> {
         let project = optional_str(arguments, "project")?;
         let query = optional_str(arguments, "query")?;
-        let max_chars = optional_usize(arguments, "max_chars")?
-            .unwrap_or(memory::DEFAULT_PROMPT_MEMORY_CHARS);
+        let max_chars =
+            optional_usize(arguments, "max_chars")?.unwrap_or(memory::DEFAULT_PROMPT_MEMORY_CHARS);
         let root = memory::memory_root();
         Ok(match query.as_deref() {
             Some(q) => memory::render_prompt_preview_with_query(
@@ -1824,6 +1826,19 @@ impl Surface {
         serde_json::to_value(snap).map_err(|e| format!("CRUISE_ENCODE:{e}"))
     }
 
+    fn routing_policy_update(&self, arguments: &Value) -> Result<Value> {
+        let peer_merge = optional_bool(arguments, "peer_merge")?.unwrap_or(false);
+        let policy: crate::engine::routing_policy::RoutingPolicy =
+            serde_json::from_value(arguments.clone())
+                .map_err(|_| "ROUTING_POLICY_INVALID".to_string())?;
+        let saved = if peer_merge {
+            crate::engine::routing_policy::merge_for_db(self.store.path(), policy)?
+        } else {
+            crate::engine::routing_policy::save_for_db(self.store.path(), policy)?
+        };
+        serde_json::to_value(saved).map_err(|e| format!("ROUTING_POLICY_ENCODE:{e}"))
+    }
+
     fn cruise_decide(&self, arguments: &Value) -> Result<Value> {
         let id = required_str(arguments, "id")?;
         let decision = required_str(arguments, "decision")?;
@@ -1910,6 +1925,7 @@ fn is_known_tool(name: &str) -> bool {
             | "loop_cruise_run"
             | "loop_cruise_config"
             | "loop_cruise_decide"
+            | "loop_routing_policy"
     )
 }
 
@@ -2167,7 +2183,9 @@ pub fn serve_stdio_with_config(
     tmux: tmux::Runtime,
     config: &EngineConfig,
 ) -> Result<()> {
-    serve(Arc::new(Surface::with_tmux(store, tmux).with_config(config)))
+    serve(Arc::new(
+        Surface::with_tmux(store, tmux).with_config(config),
+    ))
 }
 
 fn serve(surface: Arc<Surface>) -> Result<()> {
@@ -2559,7 +2577,9 @@ mod tests {
             );
         }
         assert!(
-            tools.iter().any(|t| t["name"].as_str() == Some("loop_rename_task")),
+            tools
+                .iter()
+                .any(|t| t["name"].as_str() == Some("loop_rename_task")),
             "missing MCP tool schema for loop_rename_task"
         );
         let read_tool = tools
@@ -2795,9 +2815,10 @@ esac
             .unwrap();
         assert!(row.effective_prompt.contains("leadmm slippage alpha only"));
         assert!(!row.effective_prompt.contains("ADR-007 Rust only"));
-        assert!(row
-            .effective_prompt
-            .contains("[Active Memory Capsule: 策略研发]"));
+        assert!(
+            row.effective_prompt
+                .contains("[Active Memory Capsule: 策略研发]")
+        );
 
         // Bare mode ("none")
         let bare = surface
@@ -3053,10 +3074,7 @@ esac
                 "loop_submit_task",
                 json!({"provider": "claude", "workspace": dir.path().to_string_lossy(), "prompt": "x"}),
             ),
-            (
-                "loop_exec",
-                json!({"command": "echo hi"}),
-            ),
+            ("loop_exec", json!({"command": "echo hi"})),
             (
                 "loop_cancel_task",
                 json!({"task_ref": "tsk_1", "approved": true}),
@@ -3065,14 +3083,8 @@ esac
                 "loop_send_input",
                 json!({"task_ref": "tsk_1", "input": "y", "approved": true}),
             ),
-            (
-                "loop_memory_write",
-                json!({"text": "blocked"}),
-            ),
-            (
-                "loop_cruise_run",
-                json!({"capsule_id": "loop-dev"}),
-            ),
+            ("loop_memory_write", json!({"text": "blocked"})),
+            ("loop_cruise_run", json!({"capsule_id": "loop-dev"})),
         ] {
             let err = surface.invoke(tool, &args).unwrap_err();
             assert_eq!(err, "READ_ONLY_MODE", "expected READ_ONLY_MODE for {tool}");
@@ -3080,7 +3092,9 @@ esac
 
         // Unknown tools still return TOOL_NOT_FOUND.
         assert_eq!(
-            surface.invoke("loop_nonexistent_tool", &json!({})).unwrap_err(),
+            surface
+                .invoke("loop_nonexistent_tool", &json!({}))
+                .unwrap_err(),
             "TOOL_NOT_FOUND"
         );
     }
@@ -3510,13 +3524,17 @@ esac
             json!(12_000)
         );
         assert_eq!(
-            clamp_remote_sync_wait("loop_exec", json!({"command": "echo hi", "timeout_ms": 30_000}))
-                ["timeout_ms"],
+            clamp_remote_sync_wait(
+                "loop_exec",
+                json!({"command": "echo hi", "timeout_ms": 30_000})
+            )["timeout_ms"],
             json!(12_000)
         );
         assert_eq!(
-            clamp_remote_sync_wait("loop_exec", json!({"command": "echo hi", "timeout_ms": 5_000}))
-                ["timeout_ms"],
+            clamp_remote_sync_wait(
+                "loop_exec",
+                json!({"command": "echo hi", "timeout_ms": 5_000})
+            )["timeout_ms"],
             json!(5_000)
         );
         assert_eq!(

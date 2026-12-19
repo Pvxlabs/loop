@@ -201,21 +201,62 @@ struct CLIModelPreset: Identifiable, Equatable {
         return (wireModel, wireEffort)
     }
 
-    /// Initial / reset model selection for each CLI.
-    /// `pi` defaults to `Gemini 4 Neon`; `agy` defaults to `Gemini 4 Carbon` (L3 highest reasoning).
+    static let routingPolicyDidChangeNotification = Notification.Name("LoopRoutingPolicyDidChange")
+    private static let policyLock = NSLock()
+    private nonisolated(unsafe) static var cachedRoutingPolicy: RoutingPolicy = .defaultPolicy
+
+    static func currentRoutingPolicy() -> RoutingPolicy {
+        policyLock.lock()
+        defer { policyLock.unlock() }
+        return cachedRoutingPolicy
+    }
+
+    static func applyRoutingPolicy(_ policy: RoutingPolicy) {
+        let changed: Bool = {
+            policyLock.lock()
+            defer { policyLock.unlock() }
+            guard cachedRoutingPolicy != policy else { return false }
+            cachedRoutingPolicy = policy
+            return true
+        }()
+        if changed {
+            NotificationCenter.default.post(name: routingPolicyDidChangeNotification, object: policy)
+        }
+    }
+
+    /// Initial / reset model selection for each CLI driven by hot-reloadable `RoutingPolicy`.
+    /// `pi` defaults to `opencode-go/deepseek-v4.1-flash`; `agy` defaults to `gemini-4-carbon`.
     static func initialModelID(for provider: String) -> String {
-        switch provider.lowercased() {
-        case "pi": return "gemini-4-neon"
+        let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let policy = currentRoutingPolicy()
+        if let rawDefault = policy.providers[key]?.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawDefault.isEmpty {
+            let normalized = key == "agy" ? RoutingPolicy.stripAgyEffortSuffix(rawDefault) : rawDefault
+            if policy.isModelAllowed(provider: key, modelID: normalized) {
+                return normalized
+            }
+        }
+        switch key {
+        case "pi": return "opencode-go/deepseek-v4.1-flash"
         case "agy": return "gemini-4-carbon"
         default: return ""
         }
     }
 
-    /// Exact model catalogs verified against `agy models` & `claude --help` on P620.
-    static func allPresets(for provider: String) -> [CLIModelPreset] {
+    /// Historical catalog used to resolve display badges of already-executed tasks in transcripts.
+    static func historicalCatalog(for provider: String) -> [CLIModelPreset] {
         switch provider.lowercased() {
         case "agy":
             return [
+                CLIModelPreset(
+                    id: "gemini-4-helium",
+                    label: "Gemini 4 Helium",
+                    shortBadge: "Gemini 4 Helium",
+                    compactBadge: "4 Helium",
+                    supportedEfforts: [.low, .medium, .high, .xhigh],
+                    usesAgyEffortSuffix: true,
+                    group: 1
+                ),
                 CLIModelPreset(
                     id: "gemini-4-neon",
                     label: "Gemini 4 Neon",
@@ -231,15 +272,6 @@ struct CLIModelPreset: Identifiable, Equatable {
                     shortBadge: "Gemini 4 Carbon",
                     compactBadge: "4 Carbon",
                     supportedEfforts: [.low, .medium, .high],
-                    usesAgyEffortSuffix: true,
-                    group: 1
-                ),
-                CLIModelPreset(
-                    id: "gemini-4-helium",
-                    label: "Gemini 4 Helium",
-                    shortBadge: "Gemini 4 Helium",
-                    compactBadge: "4 Helium",
-                    supportedEfforts: [.low, .medium, .high, .xhigh],
                     usesAgyEffortSuffix: true,
                     group: 1
                 ),
@@ -262,19 +294,19 @@ struct CLIModelPreset: Identifiable, Equatable {
                     group: 2
                 ),
                 CLIModelPreset(
-                    id: "gemini-pro-orchestrator-neon",
-                    label: "Orchestrator (Neon)",
-                    shortBadge: "Orchestrator (Neon)",
-                    compactBadge: "Orch Neon",
+                    id: "gemini-pro-orchestrator",
+                    label: "Orchestrator (Carbon)",
+                    shortBadge: "Orchestrator (Carbon)",
+                    compactBadge: "Orch Carbon",
                     supportedEfforts: [],
                     usesAgyEffortSuffix: false,
                     group: 3
                 ),
                 CLIModelPreset(
-                    id: "gemini-pro-orchestrator",
-                    label: "Orchestrator (Carbon)",
-                    shortBadge: "Orchestrator (Carbon)",
-                    compactBadge: "Orch Carbon",
+                    id: "gemini-pro-orchestrator-neon",
+                    label: "Orchestrator (Neon)",
+                    shortBadge: "Orchestrator (Neon)",
+                    compactBadge: "Orch Neon",
                     supportedEfforts: [],
                     usesAgyEffortSuffix: false,
                     group: 3
@@ -301,56 +333,20 @@ struct CLIModelPreset: Identifiable, Equatable {
         case "pi":
             return [
                 CLIModelPreset(
-                    id: "gemini-4-neon",
-                    label: "Gemini 4 Neon",
-                    shortBadge: "Gemini 4 Neon",
-                    compactBadge: "4 Neon",
-                    supportedEfforts: [.low, .medium, .high, .xhigh, .max],
-                    usesAgyEffortSuffix: false,
-                    group: 1
-                ),
-                CLIModelPreset(
-                    id: "gemini-4-carbon",
-                    label: "Gemini 4 Carbon",
-                    shortBadge: "Gemini 4 Carbon",
-                    compactBadge: "4 Carbon",
-                    supportedEfforts: [.low, .medium, .high, .xhigh, .max],
-                    usesAgyEffortSuffix: false,
-                    group: 1
-                ),
-                CLIModelPreset(
-                    id: "gemini-4-helium",
-                    label: "Gemini 4 Helium",
-                    shortBadge: "Gemini 4 Helium",
-                    compactBadge: "4 Helium",
-                    supportedEfforts: [.low, .medium, .high, .xhigh, .max],
-                    usesAgyEffortSuffix: false,
-                    group: 1
-                ),
-                CLIModelPreset(
                     id: "opencode-go/deepseek-v4.1-flash",
                     label: "DeepSeek V4.1 Flash",
                     shortBadge: "DeepSeek V4.1 Flash",
                     compactBadge: "DS V4.1",
                     supportedEfforts: [.low, .medium, .high],
                     usesAgyEffortSuffix: false,
-                    group: 2
-                ),
-                CLIModelPreset(
-                    id: "gemini-3.5-flash-lite",
-                    label: "Gemini 3.5 Flash Lite",
-                    shortBadge: "Gemini 3.5 Flash Lite",
-                    compactBadge: "3.5 Flash",
-                    supportedEfforts: [.low, .medium, .high],
-                    usesAgyEffortSuffix: false,
-                    group: 2
+                    group: 1
                 ),
                 CLIModelPreset(
                     id: "",
-                    label: "默认（Gemini 4 Neon）",
+                    label: "默认（DeepSeek V4.1 Flash）",
                     shortBadge: "Pi",
                     compactBadge: "Pi",
-                    supportedEfforts: [.low, .medium, .high, .xhigh, .max],
+                    supportedEfforts: [.low, .medium, .high],
                     usesAgyEffortSuffix: false,
                     group: 0
                 ),
@@ -411,26 +407,51 @@ struct CLIModelPreset: Identifiable, Equatable {
                     usesAgyEffortSuffix: false,
                     group: 2
                 ),
-                CLIModelPreset(
-                    id: "deepseek-v4-pro",
-                    label: "DeepSeek V4 Pro",
-                    shortBadge: "DeepSeek V4 Pro",
-                    compactBadge: "DS V4 Pro",
-                    supportedEfforts: [.low, .medium, .high],
-                    usesAgyEffortSuffix: false,
-                    group: 2
-                ),
-                CLIModelPreset(
-                    id: "deepseek-flash",
-                    label: "DeepSeek Flash",
-                    shortBadge: "DeepSeek Flash",
-                    compactBadge: "DS Flash",
-                    supportedEfforts: [.low, .medium, .high],
-                    usesAgyEffortSuffix: false,
-                    group: 2
-                ),
             ]
         }
+    }
+
+    /// Active selectable model presets filtered and augmented live by `RoutingPolicy` (`/v1/routing/policy`).
+    static func allPresets(for provider: String) -> [CLIModelPreset] {
+        let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let policy = currentRoutingPolicy()
+        var filtered = historicalCatalog(for: key).filter { preset in
+            policy.isModelAllowed(provider: key, modelID: preset.id)
+        }
+
+        if let providerPolicy = policy.providers[key] {
+            for rawAllowed in providerPolicy.allowedModels {
+                let clean = rawAllowed.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty, !policy.isModelBlocked(clean) else { continue }
+                let baseID = key == "agy" ? RoutingPolicy.stripAgyEffortSuffix(clean) : clean
+                let alreadyPresent = filtered.contains { !$0.id.isEmpty && matchesModelID($0.id, candidate: baseID) }
+                if !alreadyPresent {
+                    let isOrch = baseID.lowercased().contains("orchestrator")
+                    filtered.append(CLIModelPreset(
+                        id: baseID,
+                        label: baseID,
+                        shortBadge: baseID,
+                        compactBadge: baseID,
+                        supportedEfforts: isOrch ? [] : [.low, .medium, .high],
+                        usesAgyEffortSuffix: key == "agy" && !isOrch,
+                        group: 4
+                    ))
+                }
+            }
+        }
+
+        if filtered.isEmpty {
+            return [CLIModelPreset(
+                id: "",
+                label: "默认",
+                shortBadge: CLIProviderOption.displayName(for: key),
+                compactBadge: CLIProviderOption.displayName(for: key),
+                supportedEfforts: [.low, .medium, .high],
+                usesAgyEffortSuffix: false,
+                group: 0
+            )]
+        }
+        return filtered
     }
 
     private static func matchesModelID(_ presetID: String, candidate: String) -> Bool {
@@ -509,7 +530,7 @@ struct CLIModelPreset: Identifiable, Equatable {
             return TaskModelSelection(preset: cliDefaultPreset, effort: clamped, hasExplicitModel: false)
         }
 
-        let crossCatalogs = [list, allPresets(for: "pi"), allPresets(for: "agy"), allPresets(for: "claude")]
+        let crossCatalogs = [list, historicalCatalog(for: normalizedProvider), allPresets(for: "pi"), allPresets(for: "agy"), historicalCatalog(for: "agy"), historicalCatalog(for: "claude")]
         for catalog in crossCatalogs {
             if let exact = catalog.first(where: { !$0.id.isEmpty && matchesModelID($0.id, candidate: lowerModel) }) {
                 let clamped = parsedEffort.flatMap { exact.clampedEffort($0) }
@@ -2039,6 +2060,15 @@ final class DispatchStore: ObservableObject {
         self.isInitializing = false
         sanitizeModelAndEffortSelections()
         syncProjectAndCLIForSelectedTarget()
+        NotificationCenter.default.addObserver(
+            forName: CLIModelPreset.routingPolicyDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sanitizeModelAndEffortSelections()
+            }
+        }
     }
 
     private func sanitizeModelAndEffortSelections() {

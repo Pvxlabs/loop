@@ -155,7 +155,9 @@ pub fn fetch_usage_snapshot(config: &SupervisorConfig) -> Value {
     let oc_meter = ledger.opencode_go.get(&month).cloned().unwrap_or_default();
 
     let jev_budget = config.jev_monthly_budget.max(1);
-    let jev_used_tokens = jev_meter.input_tokens.saturating_add(jev_meter.output_tokens);
+    let jev_used_tokens = jev_meter
+        .input_tokens
+        .saturating_add(jev_meter.output_tokens);
     let jev_used_pct = ((jev_used_tokens as f64 / jev_budget as f64) * 100.0).clamp(0.0, 100.0);
     let jev_remaining_pct = (100.0 - jev_used_pct).clamp(0.0, 100.0);
 
@@ -190,9 +192,7 @@ pub fn fetch_usage_snapshot(config: &SupervisorConfig) -> Value {
         .and_then(|v| v.get("usage"))
         .cloned()
         .unwrap_or(Value::Null);
-    let oc_monthly_used = oc_usage
-        .pointer("/monthly/percent")
-        .and_then(Value::as_f64);
+    let oc_monthly_used = oc_usage.pointer("/monthly/percent").and_then(Value::as_f64);
     let oc_monthly_remaining = oc_monthly_used.map(|p| (100.0 - p).clamp(0.0, 100.0));
 
     json!({

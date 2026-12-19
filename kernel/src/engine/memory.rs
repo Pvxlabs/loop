@@ -204,7 +204,11 @@ fn local_system_hostname() -> Option<String> {
             return Some(trimmed.to_owned());
         }
     }
-    for bin in ["/bin/hostname", "/usr/bin/hostname", "/opt/homebrew/bin/hostname"] {
+    for bin in [
+        "/bin/hostname",
+        "/usr/bin/hostname",
+        "/opt/homebrew/bin/hostname",
+    ] {
         let p = Path::new(bin);
         if p.is_file()
             && let Ok(out) = Command::new(p).output()
@@ -454,12 +458,7 @@ pub fn append_entry(
 }
 
 /// Edit an existing entry's text in-place (preserving `id` and advancing `updated_at` for LWW).
-pub fn update_entry(
-    root: &Path,
-    id: &str,
-    text: &str,
-    host: Option<&str>,
-) -> Result<MemoryEntry> {
+pub fn update_entry(root: &Path, id: &str, text: &str, host: Option<&str>) -> Result<MemoryEntry> {
     let target_id = id.trim();
     if target_id.is_empty() {
         return Err("MEMORY_ID_REQUIRED".into());
@@ -549,7 +548,10 @@ where
                 } else {
                     preamble
                 };
-                write_atomic(&root.join(&rel), &format_markdown_document(&header, &entries))?;
+                write_atomic(
+                    &root.join(&rel),
+                    &format_markdown_document(&header, &entries),
+                )?;
             }
         }
         if updated_entry.is_some() {
@@ -869,7 +871,8 @@ pub fn render_prompt_context_for_projects(
     prompt: &str,
     max_chars: usize,
 ) -> Option<String> {
-    let entries = collect_ranked_whitelist_entries(root, projects, primary_project, Some(prompt), false);
+    let entries =
+        collect_ranked_whitelist_entries(root, projects, primary_project, Some(prompt), false);
     let outcome = format_prompt_render(entries, max_chars);
     (!outcome.included_ids.is_empty()).then_some(outcome.rendered_text)
 }
@@ -885,11 +888,29 @@ pub const LIVE_REPO_FACTS_HEADER: &str = "[Live Repo Facts (FACTS.md)]";
 pub const RUNTIME_CAPABILITIES_BLOCK: &str = "\
 [Loop Runtime Capabilities]
 - Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--detach] -- <cmd>` (auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE` which `hft-replay` auto-reports into, and renders the dedicated Experiment Card in Loop.app). Query/compare/annotate history via `loop-exp list|show|compare|note`.
-- Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--detach] -- <cmd>` only for non-experiment long tasks (>30s builds, data preprocessing, tape sealing, ops). Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
+- Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
 - Live repo snapshot (`[Live Repo Facts (FACTS.md)]`): automatically maintained in the background by Loop (JEV fact-change gate + DeepSeek in-place rewrite). Trust the paths, core modules, versions, and conclusions in `FACTS.md` to skip cold-start repo exploration (avoid redundant `ls`/`find` scans); do NOT manually append dated logs to `FACTS.md`, and do NOT put volatile runtime state into `AGENTS.md`.
 - Repo Steward & worktree hygiene: develop directly in your assigned workspace by default; NEVER create ad-hoc `git worktree` directories (e.g. `.claude/worktrees/`) on your own. If you need branch isolation in the main repo and want Loop to automatically archive to `/cold`, merge back into `main`, and delete the branch upon task completion, name the branch `loop-auto/<slug>` and leave the working tree clean/committed; use ordinary branch names (`fix/*`, `feat/*`) only when you intentionally want to keep the branch for manual review. If Loop assigned you an isolated worktree, leave changes clean/committed before finishing—Loop's Repo Steward automatically archives non-empty worktrees to `/cold` before merging back to the main branch and removing the worktree.
-- Structured & binary artifact inspection (`loop-pi-kit` on Pi CLI): always call `inspect_artifact` before writing `jq`/Python queries against unfamiliar `.json`, `.jsonl`, `.zst`, `.omfm`, `.osig`, or `.film` files so you never guess nested keys or zstd streaming frame headers, and batch multi-file read-only probes via `codemode`.
+- Structured & binary artifact inspection (`loop-pi-kit` on Pi CLI): always call `inspect_artifact` before writing `jq`/Python queries against unfamiliar `.json`, `.jsonl`, `.zst`, `.omfm`, `.osig`, or `.film` files so you never guess nested keys or zstd streaming frame headers, and batch multi-file read-only probes via `codemode`; prefer workspace `.venv/bin/python` when present.
 - Read-only audit isolation (`read_only: true` / `LOOP_READONLY=1`): when `LOOP_READONLY=1` is active (Campaign Critic rounds or `loop_submit_task(..., read_only: true)`), file-mutating tools (`write`/`edit`) are excluded and mutating shell/redirection/git commands are hard-blocked at the runtime boundary.";
+
+/// Provider-tailored runtime contract for non-Pi providers (`agy`, `claude`), omitting Pi-only
+/// `loop-pi-kit` (`inspect_artifact` / `codemode`) phantom tool instructions.
+pub const RUNTIME_CAPABILITIES_BLOCK_NON_PI: &str = "\
+[Loop Runtime Capabilities]
+- Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--detach] -- <cmd>` (auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE` which `hft-replay` auto-reports into, and renders the dedicated Experiment Card in Loop.app). Query/compare/annotate history via `loop-exp list|show|compare|note`.
+- Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
+- Live repo snapshot (`[Live Repo Facts (FACTS.md)]`): automatically maintained in the background by Loop (JEV fact-change gate + DeepSeek in-place rewrite). Trust the paths, core modules, versions, and conclusions in `FACTS.md` to skip cold-start repo exploration (avoid redundant `ls`/`find` scans); do NOT manually append dated logs to `FACTS.md`, and do NOT put volatile runtime state into `AGENTS.md`.
+- Repo Steward & worktree hygiene: develop directly in your assigned workspace by default; NEVER create ad-hoc `git worktree` directories (e.g. `.claude/worktrees/`) on your own. If you need branch isolation in the main repo and want Loop to automatically archive to `/cold`, merge back into `main`, and delete the branch upon task completion, name the branch `loop-auto/<slug>` and leave the working tree clean/committed; use ordinary branch names (`fix/*`, `feat/*`) only when you intentionally want to keep the branch for manual review. If Loop assigned you an isolated worktree, leave changes clean/committed before finishing—Loop's Repo Steward automatically archives non-empty worktrees to `/cold` before merging back to the main branch and removing the worktree.
+- Script & artifact hygiene: prefer workspace `.venv/bin/python` (when present) with quoted heredocs (`python3 - <<'PY' ... PY`) instead of nested-quote `python3 -c` one-liners, and inspect unfamiliar JSON/zstd frame schemas before aggregating.
+- Read-only audit isolation (`read_only: true` / `LOOP_READONLY=1`): when `LOOP_READONLY=1` is active (Campaign Critic rounds or `loop_submit_task(..., read_only: true)`), file-mutating tools (`write`/`edit`) are excluded and mutating shell/redirection/git commands are hard-blocked at the runtime boundary.";
+
+pub fn runtime_capabilities_block_for_provider(provider: Option<&str>) -> &'static str {
+    match provider.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) if !p.eq_ignore_ascii_case("pi") => RUNTIME_CAPABILITIES_BLOCK_NON_PI,
+        _ => RUNTIME_CAPABILITIES_BLOCK,
+    }
+}
 
 pub fn render_live_repo_facts_block(workspace: &Path) -> Option<String> {
     let body = crate::engine::repo_steward::read_live_repo_facts(workspace)?;
@@ -921,6 +942,31 @@ pub fn inject_memory_into_prompt_with_capsule(
     prompt: &str,
     max_chars: usize,
 ) -> String {
+    inject_memory_into_prompt_with_capsule_for_provider(
+        root,
+        project,
+        workspace,
+        capsule,
+        bare_mode,
+        known_workspaces,
+        prompt,
+        max_chars,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn inject_memory_into_prompt_with_capsule_for_provider(
+    root: &Path,
+    project: Option<&str>,
+    workspace: Option<&Path>,
+    capsule: Option<&crate::engine::capsules::MemoryCapsule>,
+    bare_mode: bool,
+    known_workspaces: &[workspace_memory::WorkspaceMemoryRow],
+    prompt: &str,
+    max_chars: usize,
+    provider: Option<&str>,
+) -> String {
     let lead = prompt.trim_start();
     if lead.starts_with(GLOBAL_IRON_RULES_HEADER)
         || lead.starts_with("[Loop Global Iron Rules")
@@ -935,9 +981,10 @@ pub fn inject_memory_into_prompt_with_capsule(
         return prompt.to_owned();
     }
     let Some(cap) = capsule else {
-        return inject_memory_into_prompt_with_workspace(root, project, workspace, prompt, max_chars);
+        return inject_memory_into_prompt_with_workspace_and_provider(
+            root, project, workspace, prompt, max_chars, provider,
+        );
     };
-    let global_block = render_global_iron_rules_context(root, prompt, DEFAULT_GLOBAL_IRON_RULES_CHARS);
     let domain_projects: Vec<String> = cap
         .memory_projects
         .iter()
@@ -950,24 +997,25 @@ pub fn inject_memory_into_prompt_with_capsule(
         render_prompt_context_for_projects(root, &domain_projects, project, prompt, max_chars)
     };
     let facts_block = workspace.and_then(render_live_repo_facts_block);
-    let (capsule_block, selected_skill_ids) = crate::engine::capsules::render_capsule_block_for_prompt(
-        cap,
-        workspace,
-        known_workspaces,
-        facts_block.is_some(),
-        Some(prompt),
-    );
+    let (capsule_block, selected_skill_ids) =
+        crate::engine::capsules::render_capsule_block_for_prompt_with_provider(
+            cap,
+            workspace,
+            known_workspaces,
+            facts_block.is_some(),
+            Some(prompt),
+            provider,
+        );
     if !cfg!(test) && !selected_skill_ids.is_empty() {
         let cap_root = crate::engine::capsules::capsules_root_for_memory_root(root);
         let cap_id = cap.id.clone();
         std::thread::spawn(move || {
-            let _ = crate::engine::capsules::record_skill_hits(&cap_root, &cap_id, &selected_skill_ids);
+            let _ =
+                crate::engine::capsules::record_skill_hits(&cap_root, &cap_id, &selected_skill_ids);
         });
     }
-    let mut sections: Vec<String> = Vec::with_capacity(6);
-    if let Some(global) = global_block {
-        sections.push(global);
-    }
+    let capabilities_block = runtime_capabilities_block_for_provider(provider);
+    let mut sections: Vec<String> = Vec::with_capacity(5);
     if let Some(mem) = memory_block {
         sections.push(mem);
     }
@@ -975,7 +1023,7 @@ pub fn inject_memory_into_prompt_with_capsule(
     if let Some(facts) = facts_block {
         sections.push(facts);
     }
-    sections.push(RUNTIME_CAPABILITIES_BLOCK.to_owned());
+    sections.push(capabilities_block.to_owned());
     sections.push(format!("[User Task]\n{prompt}"));
     sections.join("\n\n")
 }
@@ -988,6 +1036,19 @@ pub fn inject_memory_into_prompt_with_workspace(
     workspace: Option<&Path>,
     prompt: &str,
     max_chars: usize,
+) -> String {
+    inject_memory_into_prompt_with_workspace_and_provider(
+        root, project, workspace, prompt, max_chars, None,
+    )
+}
+
+pub fn inject_memory_into_prompt_with_workspace_and_provider(
+    root: &Path,
+    project: Option<&str>,
+    workspace: Option<&Path>,
+    prompt: &str,
+    max_chars: usize,
+    provider: Option<&str>,
 ) -> String {
     let lead = prompt.trim_start();
     if lead.starts_with(GLOBAL_IRON_RULES_HEADER)
@@ -1004,6 +1065,7 @@ pub fn inject_memory_into_prompt_with_workspace(
     if memory_block.is_none() && facts_block.is_none() {
         return prompt.to_owned();
     }
+    let capabilities_block = runtime_capabilities_block_for_provider(provider);
     let mut sections: Vec<String> = Vec::with_capacity(4);
     if let Some(mem) = memory_block {
         sections.push(mem);
@@ -1011,7 +1073,7 @@ pub fn inject_memory_into_prompt_with_workspace(
     if let Some(facts) = facts_block {
         sections.push(facts);
     }
-    sections.push(RUNTIME_CAPABILITIES_BLOCK.to_owned());
+    sections.push(capabilities_block.to_owned());
     sections.push(format!("[User Task]\n{prompt}"));
     sections.join("\n\n")
 }
@@ -1020,10 +1082,16 @@ pub fn with_runtime_capabilities(prompt: &str) -> String {
     with_runtime_capabilities_for_workspace(prompt, None)
 }
 
-pub fn with_runtime_capabilities_for_workspace(
+pub fn with_runtime_capabilities_for_workspace(prompt: &str, workspace: Option<&Path>) -> String {
+    with_runtime_capabilities_for_provider(prompt, workspace, None)
+}
+
+pub fn with_runtime_capabilities_for_provider(
     prompt: &str,
     workspace: Option<&Path>,
+    provider: Option<&str>,
 ) -> String {
+    let capabilities_block = runtime_capabilities_block_for_provider(provider);
     let lead = prompt.trim_start();
     let has_facts = lead.starts_with(LIVE_REPO_FACTS_HEADER)
         || find_standalone_line_marker(prompt, LIVE_REPO_FACTS_HEADER, 0).is_some();
@@ -1059,18 +1127,22 @@ pub fn with_runtime_capabilities_for_workspace(
         let head = prompt[..line_start].trim_end();
         let tail = &prompt[line_start..];
         return match facts_block {
-            Some(facts) => format!("{head}\n\n{facts}\n\n{RUNTIME_CAPABILITIES_BLOCK}\n\n{tail}"),
-            None => format!("{head}\n\n{RUNTIME_CAPABILITIES_BLOCK}\n\n{tail}"),
+            Some(facts) => format!("{head}\n\n{facts}\n\n{capabilities_block}\n\n{tail}"),
+            None => format!("{head}\n\n{capabilities_block}\n\n{tail}"),
         };
     }
 
     match facts_block {
-        Some(facts) => format!("{facts}\n\n{RUNTIME_CAPABILITIES_BLOCK}\n\n[User Task]\n{prompt}"),
-        None => format!("{RUNTIME_CAPABILITIES_BLOCK}\n\n[User Task]\n{prompt}"),
+        Some(facts) => format!("{facts}\n\n{capabilities_block}\n\n[User Task]\n{prompt}"),
+        None => format!("{capabilities_block}\n\n[User Task]\n{prompt}"),
     }
 }
 
-fn find_standalone_line_marker(text: &str, marker: &str, start_at: usize) -> Option<(usize, usize)> {
+fn find_standalone_line_marker(
+    text: &str,
+    marker: &str,
+    start_at: usize,
+) -> Option<(usize, usize)> {
     let mut offset = start_at.min(text.len());
     while offset < text.len() {
         let (line_end, next_offset) = match text[offset..].find('\n') {
@@ -1194,6 +1266,7 @@ pub fn merge_markdown_map_locked(
 
 const CAPSULE_SYNC_PREFIX: &str = "__capsules__/";
 const CAPSULE_SYNC_MANIFEST_KEY: &str = "__capsules__/.manifest";
+const ROUTING_POLICY_SYNC_KEY: &str = "__routing_policy__/routing-policy.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CapsuleSyncManifest {
@@ -1230,9 +1303,12 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
     let mut incoming_md = BTreeMap::new();
     let mut incoming_caps = BTreeMap::new();
     let mut incoming_tombstones = BTreeMap::new();
+    let mut incoming_routing_policy: Option<String> = None;
     let mut wants_capsules = false;
     for (key, value) in incoming {
-        if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
+        if key == ROUTING_POLICY_SYNC_KEY {
+            incoming_routing_policy = Some(value);
+        } else if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
             wants_capsules = true;
             if cap_name == ".manifest" {
                 incoming_tombstones = decode_capsule_sync_manifest(&value);
@@ -1259,6 +1335,14 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
         );
         for (name, content) in merged_caps {
             merged.insert(format!("{CAPSULE_SYNC_PREFIX}{name}"), content);
+        }
+    }
+    if let Some(ref raw_policy) = incoming_routing_policy {
+        let policy_dir = crate::engine::routing_policy::policy_dir_for_memory_root(root);
+        if let Ok(Some(merged_policy)) =
+            crate::engine::routing_policy::merge_policy_lww_in_dir(&policy_dir, raw_policy)
+        {
+            merged.insert(ROUTING_POLICY_SYNC_KEY.to_owned(), merged_policy);
         }
     }
     serde_json::to_string(&merged).map_err(|e| format!("MEMORY_MERGE_STDIN_ENCODE:{e}"))
@@ -1426,7 +1510,10 @@ struct ConsolidationDemote {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ConsolidationMerge {
-    #[serde(default = "default_decisions_bucket", deserialize_with = "deserialize_null_default")]
+    #[serde(
+        default = "default_decisions_bucket",
+        deserialize_with = "deserialize_null_default"
+    )]
     bucket: String,
     text: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -1461,8 +1548,7 @@ fn parse_consolidation_plan(raw: &str) -> ConsolidationPlan {
     ConsolidationPlan::default()
 }
 
-const CONSOLIDATE_GLOBAL_SYSTEM_PROMPT: &str =
-    "You consolidate Loop's `global` cross-project Iron Rules memory pool.\n\
+const CONSOLIDATE_GLOBAL_SYSTEM_PROMPT: &str = "You consolidate Loop's `global` cross-project Iron Rules memory pool.\n\
     `global` MUST stay ultra-compact (<= 1000 chars total, ~5-10 cross-project iron rules only: host topology, model routing, unified loop-job/loop-exp spine, universal coding/UI rules).\n\
     Any entry mentioning a specific repository, file path, service unit, strategy/symbol, or project bug MUST be demoted to its concrete project.\n\
     Return ONLY a valid JSON object:\n\
@@ -1474,8 +1560,7 @@ const CONSOLIDATE_GLOBAL_SYSTEM_PROMPT: &str =
     - Never invent facts or lose concrete numbers/paths when merging.\n\
     - Output valid JSON only.";
 
-pub const CONSOLIDATE_PROJECT_SYSTEM_PROMPT: &str =
-    "You consolidate a project's active Loop memory pool to remove bloat, merge fragmented findings, and archive superseded or reality-contradicted entries.\n\
+pub const CONSOLIDATE_PROJECT_SYSTEM_PROMPT: &str = "You consolidate a project's active Loop memory pool to remove bloat, merge fragmented findings, and archive superseded or reality-contradicted entries.\n\
     Goal: keep active entries crisp, high-signal, reality-grounded, non-overlapping, and written in concise Simplified Chinese (ideally <= 25 entries, <= 3200 chars).\n\
     Return ONLY a valid JSON object:\n\
     {\"merge\": [{\"bucket\": \"decisions|research\", \"text\": \"极简简体中文结论（<= 100字）\", \"replaces_ids\": [\"id1\", \"id2\"]}], \"archive_ids\": [\"superseded_or_duplicate_id\"], \"promote_to_global\": [{\"bucket\": \"decisions\", \"text\": \"极简简体中文跨项目铁律（<= 90字）\", \"replaces_ids\": [\"id\"]}], \"summary\": \"一句简短中文总结\"}\n\
@@ -1489,7 +1574,9 @@ pub const CONSOLIDATE_PROJECT_SYSTEM_PROMPT: &str =
     - Never drop verified metrics, file paths, or hard constraints when merging.\n\
     - Output valid JSON only.";
 
-fn load_known_workspaces_read_only(memory_root: &Path) -> Vec<workspace_memory::WorkspaceMemoryRow> {
+fn load_known_workspaces_read_only(
+    memory_root: &Path,
+) -> Vec<workspace_memory::WorkspaceMemoryRow> {
     let mut candidates = Vec::new();
     if let Some(parent) = memory_root.parent().filter(|p| !p.as_os_str().is_empty()) {
         candidates.push(parent.join("engine.sqlite3"));
@@ -1791,7 +1878,8 @@ pub fn consolidate_memory(
     })
     .map(|mut report| {
         if !opts.dry_run && report.scope != "global" {
-            let cap_root = crate::engine::capsules::capsules_root_for_memory_root(&opts.memory_root);
+            let cap_root =
+                crate::engine::capsules::capsules_root_for_memory_root(&opts.memory_root);
             if let Ok((updated, pruned)) =
                 consolidate_skills_for_project(config, &opts.memory_root, &cap_root, &report.scope)
             {
@@ -1827,7 +1915,8 @@ where
         .unwrap_or_else(|| "global".to_owned());
 
     let scope_vec = vec![scope_label.clone()];
-    let entries = collect_ranked_whitelist_entries(&opts.memory_root, &scope_vec, None, None, false);
+    let entries =
+        collect_ranked_whitelist_entries(&opts.memory_root, &scope_vec, None, None, false);
     let scanned_entries = entries.len();
     if entries.is_empty() {
         return Ok(ConsolidateReport {
@@ -1855,10 +1944,8 @@ where
     }
     let known_projects: Vec<String> = known_projects_set.into_iter().collect();
 
-    let by_id: BTreeMap<String, MemoryEntry> = entries
-        .iter()
-        .map(|e| (e.id.clone(), e.clone()))
-        .collect();
+    let by_id: BTreeMap<String, MemoryEntry> =
+        entries.iter().map(|e| (e.id.clone(), e.clone())).collect();
     let plan = planner(&scope_label, &known_projects, &entries)?;
 
     let host_label = if opts.host.trim().is_empty() {
@@ -1879,7 +1966,10 @@ where
         for item in plan.demote {
             let id = item.id.trim().to_owned();
             let target_proj = sanitize_project(&item.target_project);
-            if target_proj == "global" || !by_id.contains_key(&id) || !consumed_ids.insert(id.clone()) {
+            if target_proj == "global"
+                || !by_id.contains_key(&id)
+                || !consumed_ids.insert(id.clone())
+            {
                 continue;
             }
             let orig = &by_id[&id];
@@ -1887,7 +1977,11 @@ where
                 .bucket
                 .as_deref()
                 .and_then(|b| resolve_bucket(b).ok())
-                .unwrap_or(if orig.bucket == "research" { "research" } else { "decisions" });
+                .unwrap_or(if orig.bucket == "research" {
+                    "research"
+                } else {
+                    "decisions"
+                });
             if !opts.dry_run {
                 let _ = append_entry(
                     &opts.memory_root,
@@ -2378,7 +2472,8 @@ fn ingest_skill_source(opts: &LearnSkillOptions) -> Result<(String, String, Stri
         if !url.starts_with("https://") {
             return Err("LEARN_URL_MUST_BE_HTTPS".into());
         }
-        let fetched = crate::engine::supervisor::http_client::get_text(url, &[], 15, 256 * 1024)?.body;
+        let fetched =
+            crate::engine::supervisor::http_client::get_text(url, &[], 15, 256 * 1024)?.body;
         let plain = if fetched.contains('<') && fetched.contains('>') {
             strip_html_to_text(&fetched)
         } else {
@@ -2471,10 +2566,11 @@ fn merge_planned_skills(
 
     let mut out = Vec::new();
     for draft in planned {
-        let prev = by_id
-            .get(draft.id.trim())
-            .copied()
-            .or_else(|| by_title.get(&draft.title.trim().to_ascii_lowercase()).copied());
+        let prev = by_id.get(draft.id.trim()).copied().or_else(|| {
+            by_title
+                .get(&draft.title.trim().to_ascii_lowercase())
+                .copied()
+        });
         let changed = prev.is_none_or(|p| {
             p.title.trim() != draft.title.trim() || p.body.trim() != draft.body.trim()
         });
@@ -2557,7 +2653,7 @@ fn consolidate_skills_for_project(
         STRICT ANTI-BLOAT RULES:\n\
         - Total skills MUST be <= 6.\n\
         - MERGE OVER SPLIT: if a new pattern overlaps an existing skill's topic, REWRITE and enrich that existing skill in-place (keeping its `id`) instead of creating a new one.\n\
-        - Keep every skill ultra-crisp in Simplified Chinese: `title` <= 36 chars, `body` <= 120 chars. Preserve exact English CLI commands, file paths, flags, and numbers verbatim.\n\
+        - Keep every skill ultra-crisp in Simplified Chinese: `title` <= 36 chars, `body` <= 240 chars. Preserve exact English CLI commands, file paths, flags, and numbers verbatim.\n\
         - Do NOT turn one-off bug fixes or temporary status into skills. If no skill update is needed, return the existing skills unchanged.\n\
         Return ONLY valid JSON: {\"skills\": [{\"id\": \"existing-id-or-kebab-slug\", \"title\": \"...\", \"body\": \"...\"}], \"summary\": \"一句简短中文说明\"}";
 
@@ -2611,11 +2707,8 @@ fn consolidate_skills_for_project(
         })
         .count();
     if changed_count > 0 || pruned > 0 || merged.len() != active_skills.len() {
-        let _ = crate::engine::capsules::replace_capsule_skills(
-            capsules_root,
-            &capsule.id,
-            merged,
-        )?;
+        let _ =
+            crate::engine::capsules::replace_capsule_skills(capsules_root, &capsule.id, merged)?;
     }
     Ok((changed_count, pruned))
 }
@@ -2646,7 +2739,7 @@ pub fn learn_skill_from_input(
                 - Total skills returned MUST be <= 6.\n\
                 - MERGE OVER SPLIT: if the new material refines or overlaps an existing skill, REWRITE that existing skill in-place (preserving its `id`) instead of adding a duplicate.\n\
                 - If already at 6 skills and the new skill is distinct, merge the two closest existing skills or evict the least useful one so total stays <= 6.\n\
-                - Write every skill in crisp Simplified Chinese (`title` <= 36 chars, `body` <= 120 chars), keeping exact English commands, APIs, paths, flags, and numbers verbatim.\n\
+                - Write every skill in crisp Simplified Chinese (`title` <= 36 chars, `body` <= 240 chars), keeping exact English commands, APIs, paths, flags, and numbers verbatim.\n\
                 - Preserve all unrelated existing skills intact.\n\
                 Return ONLY valid JSON: {\"skills\": [{\"id\": \"existing-id-or-kebab-slug\", \"title\": \"...\", \"body\": \"...\"}], \"summary\": \"一句简短中文总结学到了什么\"}";
 
@@ -2870,6 +2963,26 @@ fn is_ephemeral_workspace(workspace: &str) -> bool {
         || trimmed.starts_with("/tmp/")
         || trimmed == "/private/tmp"
         || trimmed.starts_with("/private/tmp/")
+        || trimmed == "/var/tmp"
+        || trimmed.starts_with("/var/tmp/")
+        || trimmed.contains("/.loop/worktrees/")
+}
+
+/// True when a workspace or project name represents an ephemeral scratch path or
+/// bare user/node home directory that must not pollute shared project memory.
+pub fn should_skip_workspace_distill(workspace: &str, project: &str) -> bool {
+    let ws = workspace.trim();
+    if ws.is_empty()
+        || ws == "/"
+        || is_ephemeral_workspace(ws)
+        || workspace_memory::is_node_root(ws)
+    {
+        return true;
+    }
+    matches!(
+        project.trim().to_ascii_lowercase().as_str(),
+        "" | "tmp" | "pvxlabs"
+    )
 }
 
 fn resolve_backfill_target_project(
@@ -2907,10 +3020,9 @@ fn project_matches_filter(candidate: &BackfillCandidate, filter: &str) -> bool {
             || candidate.project.eq_ignore_ascii_case("global");
     }
     candidate.project.eq_ignore_ascii_case(wanted)
-        || candidate
-            .target_project
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case(wanted) || p.eq_ignore_ascii_case(&wanted_sanitized))
+        || candidate.target_project.as_deref().is_some_and(|p| {
+            p.eq_ignore_ascii_case(wanted) || p.eq_ignore_ascii_case(&wanted_sanitized)
+        })
 }
 
 /// Read-only query against `engine.sqlite3` returning recent `COMPLETED` tasks eligible for
@@ -2950,21 +3062,18 @@ pub fn query_backfill_candidates(
         .map_err(|e| format!("BACKFILL_QUERY_PREPARE:{e}"))?;
 
     let rows = stmt
-        .query_map(
-            rusqlite::params![min_result_chars as i64, cutoff],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            },
-        )
+        .query_map(rusqlite::params![min_result_chars as i64, cutoff], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })
         .map_err(|e| format!("BACKFILL_QUERY_RUN:{e}"))?;
 
     let effective_host = if host_override.trim().is_empty() {
@@ -3249,6 +3358,12 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
     for (filename, content) in local_caps {
         local_snapshot.insert(format!("{CAPSULE_SYNC_PREFIX}{filename}"), content);
     }
+    let policy_dir = crate::engine::routing_policy::policy_dir_for_memory_root(root);
+    if let Ok(raw_policy) =
+        fs::read_to_string(crate::engine::routing_policy::policy_path(&policy_dir))
+    {
+        local_snapshot.insert(ROUTING_POLICY_SYNC_KEY.to_owned(), raw_policy);
+    }
 
     let payload =
         serde_json::to_vec(&local_snapshot).map_err(|e| format!("MEMORY_SYNC_ENCODE:{e}"))?;
@@ -3283,9 +3398,12 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
         let mut remote_md = BTreeMap::new();
         let mut remote_caps = BTreeMap::new();
         let mut remote_tombstones = BTreeMap::new();
+        let mut remote_routing_policy: Option<String> = None;
         let mut remote_supports_capsules = false;
         for (key, value) in remote_merged {
-            if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
+            if key == ROUTING_POLICY_SYNC_KEY {
+                remote_routing_policy = Some(value);
+            } else if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
                 remote_supports_capsules = true;
                 if cap_name == ".manifest" {
                     remote_tombstones = decode_capsule_sync_manifest(&value);
@@ -3303,6 +3421,9 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
                 &remote_caps,
                 &remote_tombstones,
             )?;
+        }
+        if let Some(ref raw_policy) = remote_routing_policy {
+            let _ = crate::engine::routing_policy::merge_policy_lww_in_dir(&policy_dir, raw_policy);
         }
         let entries_total = count_active_entries_in_map(&final_map);
         return Ok(SyncReport {
@@ -3369,8 +3490,8 @@ print(json.dumps(out, ensure_ascii=False))'"#;
         return Err(format!("MEMORY_SYNC_PULL_FAILED:{err}"));
     }
 
-    let remote_map: BTreeMap<String, String> = serde_json::from_slice(&pull.stdout)
-        .map_err(|e| format!("MEMORY_SYNC_PULL_DECODE:{e}"))?;
+    let remote_map: BTreeMap<String, String> =
+        serde_json::from_slice(&pull.stdout).map_err(|e| format!("MEMORY_SYNC_PULL_DECODE:{e}"))?;
 
     let merged_map = merge_markdown_map_locked(root, &remote_map)?;
     let entries_total = count_active_entries_in_map(&merged_map);
@@ -3481,17 +3602,39 @@ pub fn sanitize_generated_title_for_project(raw: &str, project: Option<&str>) ->
             c.is_whitespace()
                 || matches!(
                     c,
-                    '"' | '\'' | '`' | '“' | '”' | '‘' | '’' | '《' | '》' | '【' | '】' | '「' | '」'
+                    '"' | '\''
+                        | '`'
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '《'
+                        | '》'
+                        | '【'
+                        | '】'
+                        | '「'
+                        | '」'
                 )
         })
         .to_owned()
     };
     let mut s = trim_wrappers(
         first_line
-            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '*' | '-' | '>' | '`'))
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '#' | '*' | '-' | '>' | '`')
+            })
             .trim(),
     );
-    for prefix in ["标题：", "标题:", "Title:", "title:", "任务：", "任务:", "Task:", "task:"] {
+    for prefix in [
+        "标题：",
+        "标题:",
+        "Title:",
+        "title:",
+        "任务：",
+        "任务:",
+        "Task:",
+        "task:",
+    ] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = trim_wrappers(rest.trim());
             break;
@@ -3520,7 +3663,8 @@ pub fn sanitize_generated_title_for_project(raw: &str, project: Option<&str>) ->
             if let Some(after_proj) = lower_s.strip_prefix(&variant) {
                 let rest_raw = &s[s.len() - after_proj.len()..];
                 let sep_trimmed = rest_raw.trim_start_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ':' | '：' | '-' | '—' | '·' | '/' | '「' | '【')
+                    c.is_whitespace()
+                        || matches!(c, ':' | '：' | '-' | '—' | '·' | '/' | '「' | '【')
                 });
                 if sep_trimmed.len() < rest_raw.len() && sep_trimmed.chars().count() >= 2 {
                     s = trim_wrappers(sep_trimmed);
@@ -3536,7 +3680,10 @@ pub fn sanitize_generated_title_for_project(raw: &str, project: Option<&str>) ->
         return None;
     }
     let lower = final_title.to_ascii_lowercase();
-    if matches!(lower.as_str(), "untitled" | "untitled task" | "new task" | "task" | "任务") {
+    if matches!(
+        lower.as_str(),
+        "untitled" | "untitled task" | "new task" | "task" | "任务"
+    ) {
         return None;
     }
     Some(final_title)
@@ -4055,9 +4202,7 @@ mod tests {
 
         // Default read and prompt rendering hide tombstones.
         assert!(read_entries(air_dir.path(), Some("loop"), None, None, 10).is_empty());
-        assert!(
-            render_prompt_context(air_dir.path(), Some("loop"), "旧版条目", 3200).is_none()
-        );
+        assert!(render_prompt_context(air_dir.path(), Some("loop"), "旧版条目", 3200).is_none());
         // UI `include_deleted` query sees the tombstone for inspection/restore.
         let with_deleted =
             read_entries_with_options(air_dir.path(), Some("loop"), None, None, 10, true);
@@ -4276,14 +4421,8 @@ mod tests {
         for node_root in [hub.path(), imac.path(), air.path()] {
             let loop_entries = read_entries(node_root, Some("loop"), Some("decisions"), None, 100);
             assert_eq!(loop_entries.len(), 28);
-            assert_eq!(
-                loop_entries.iter().filter(|e| e.host == "p620").count(),
-                12
-            );
-            assert_eq!(
-                loop_entries.iter().filter(|e| e.host == "imac").count(),
-                8
-            );
+            assert_eq!(loop_entries.iter().filter(|e| e.host == "p620").count(), 12);
+            assert_eq!(loop_entries.iter().filter(|e| e.host == "imac").count(), 8);
             assert_eq!(loop_entries.iter().filter(|e| e.host == "air").count(), 8);
 
             let quant_entries =
@@ -4394,8 +4533,14 @@ mod tests {
             "Loop「彻底清除 process.title 改写导致的 MCP 幽灵取消卡片」\n\n## 目标\n修复幽灵卡"
         );
         let nested_upstream = "[Loop Shared Memory — cross-host decisions & research]\n- item\n\n[User Task]\n[Upstream Task Context: tsk_abc]\nstatus: COMPLETED\nresult:\ndone\n\n[Your Task]\n继续推进第二阶段";
-        assert_eq!(strip_injected_memory_prefix(nested_upstream), "继续推进第二阶段");
-        assert_eq!(strip_injected_memory_prefix("普通任务提示词"), "普通任务提示词");
+        assert_eq!(
+            strip_injected_memory_prefix(nested_upstream),
+            "继续推进第二阶段"
+        );
+        assert_eq!(
+            strip_injected_memory_prefix("普通任务提示词"),
+            "普通任务提示词"
+        );
     }
 
     #[test]
@@ -4426,9 +4571,12 @@ mod tests {
         .unwrap();
 
         let now = DateTime::<Utc>::from(std::time::SystemTime::now());
-        let recent_1 = (now - ChronoDuration::hours(2)).to_rfc3339_opts(SecondsFormat::Millis, true);
-        let recent_2 = (now - ChronoDuration::hours(5)).to_rfc3339_opts(SecondsFormat::Millis, true);
-        let recent_3 = (now - ChronoDuration::hours(8)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let recent_1 =
+            (now - ChronoDuration::hours(2)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let recent_2 =
+            (now - ChronoDuration::hours(5)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let recent_3 =
+            (now - ChronoDuration::hours(8)).to_rfc3339_opts(SecondsFormat::Millis, true);
         let old_ts = (now - ChronoDuration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
         let long_result = "实测 OOS 结论：".to_owned() + &"详细指标数据".repeat(45);
         assert!(long_result.chars().count() >= 200);
@@ -4447,12 +4595,54 @@ mod tests {
             .unwrap();
         };
 
-        insert("tsk_new_orion", "/work/dev/orion-hft", "orion-hft", "COMPLETED", &recent_1, Some(&long_result));
-        insert("tsk_already_done", "/work/dev/loop", "loop", "COMPLETED", &recent_2, Some(&long_result));
-        insert("tsk_tmp_e2e", "/tmp/loop-e2e-suite", "loop-e2e-suite", "COMPLETED", &recent_3, Some(&long_result));
-        insert("tsk_short", "/work/dev/loop", "loop", "COMPLETED", &recent_1, Some("short"));
-        insert("tsk_failed", "/work/dev/orion-hft", "orion-hft", "FAILED", &recent_1, Some(&long_result));
-        insert("tsk_too_old", "/work/dev/orion-hft", "orion-hft", "COMPLETED", &old_ts, Some(&long_result));
+        insert(
+            "tsk_new_orion",
+            "/work/dev/orion-hft",
+            "orion-hft",
+            "COMPLETED",
+            &recent_1,
+            Some(&long_result),
+        );
+        insert(
+            "tsk_already_done",
+            "/work/dev/loop",
+            "loop",
+            "COMPLETED",
+            &recent_2,
+            Some(&long_result),
+        );
+        insert(
+            "tsk_tmp_e2e",
+            "/tmp/loop-e2e-suite",
+            "loop-e2e-suite",
+            "COMPLETED",
+            &recent_3,
+            Some(&long_result),
+        );
+        insert(
+            "tsk_short",
+            "/work/dev/loop",
+            "loop",
+            "COMPLETED",
+            &recent_1,
+            Some("short"),
+        );
+        insert(
+            "tsk_failed",
+            "/work/dev/orion-hft",
+            "orion-hft",
+            "FAILED",
+            &recent_1,
+            Some(&long_result),
+        );
+        insert(
+            "tsk_too_old",
+            "/work/dev/orion-hft",
+            "orion-hft",
+            "COMPLETED",
+            &old_ts,
+            Some(&long_result),
+        );
         drop(conn);
 
         // Pre-populate tsk_already_done so backfill must skip it for idempotency.
@@ -4476,9 +4666,10 @@ mod tests {
             dry_run: true,
             min_result_chars: MIN_BACKFILL_RESULT_CHARS,
         };
-        let dry_report =
-            backfill_from_engine_db_with_distiller(&dry_opts, |_| unreachable!("dry_run must not distill"))
-                .unwrap();
+        let dry_report = backfill_from_engine_db_with_distiller(&dry_opts, |_| {
+            unreachable!("dry_run must not distill")
+        })
+        .unwrap();
         assert_eq!(dry_report.scanned_tasks, 2);
         assert_eq!(dry_report.skipped_ephemeral, 1);
         assert_eq!(dry_report.skipped_existing, 1);
@@ -4695,9 +4886,9 @@ mod tests {
             DEFAULT_PROMPT_MEMORY_CHARS,
         );
 
-        // Two-tier independent injection: Global Iron Rules (<= 1.0k) + Exclusive Capsule Memory (<= 3.2k)
-        assert!(injected.contains(GLOBAL_IRON_RULES_HEADER));
-        assert!(injected.contains("global memory excluded unless whitelisted"));
+        // Control-plane Global Iron Rules live in routing-policy.json, never polluting worker prompts.
+        assert!(!injected.contains(GLOBAL_IRON_RULES_HEADER));
+        assert!(!injected.contains("global memory excluded unless whitelisted"));
         assert!(injected.contains("ADR-007 Rust is sole backend runtime"));
         assert!(!injected.contains("leadmm slippage alpha only for ORION"));
         assert!(injected.contains("[Active Memory Capsule: Loop 开发]"));
@@ -4768,7 +4959,11 @@ mod tests {
         let legacy_resp: BTreeMap<String, String> =
             serde_json::from_str(&merge_markdown_stdin_json(&hub_mem, &legacy_payload).unwrap())
                 .unwrap();
-        assert!(legacy_resp.keys().all(|k| !k.starts_with(CAPSULE_SYNC_PREFIX)));
+        assert!(
+            legacy_resp
+                .keys()
+                .all(|k| !k.starts_with(CAPSULE_SYNC_PREFIX))
+        );
         assert!(legacy_resp.contains_key("projects/loop/decisions.md"));
 
         // 2. Capsule-aware caller includes `__capsules__/` -> bidirectional capsule merge occurs.
@@ -4886,7 +5081,11 @@ mod tests {
         let global_active = read_whitelist_entries(root, &["global".to_owned()], None, None, 20);
         assert_eq!(global_active.len(), 2);
         assert!(global_active.iter().any(|e| e.id == iron.id));
-        assert!(global_active.iter().any(|e| e.text.contains("loop-job & loop-exp")));
+        assert!(
+            global_active
+                .iter()
+                .any(|e| e.text.contains("loop-job & loop-exp"))
+        );
         assert!(!global_active.iter().any(|e| e.text.contains("cruise.rs")));
 
         // Verify leaked entry moved to `loop` project
@@ -4914,7 +5113,11 @@ mod tests {
         let mem_root = dir.path().join("memory");
         let cap_root = dir.path().join("capsules");
         let doc_file = dir.path().join("guide.md");
-        fs::write(&doc_file, "# SQLite WAL 指南\n每次打开连接设置 busy_timeout=5000ms").unwrap();
+        fs::write(
+            &doc_file,
+            "# SQLite WAL 指南\n每次打开连接设置 busy_timeout=5000ms",
+        )
+        .unwrap();
 
         crate::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
         crate::engine::capsules::replace_capsule_skills(
@@ -5131,8 +5334,8 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
 
-        let make_entry = |id: &str, bucket: &str, ts: &str, updated_at: &str, text: &str| {
-            MemoryEntry {
+        let make_entry =
+            |id: &str, bucket: &str, ts: &str, updated_at: &str, text: &str| MemoryEntry {
                 id: id.to_owned(),
                 timestamp: ts.to_owned(),
                 updated_at: updated_at.to_owned(),
@@ -5142,8 +5345,7 @@ mod tests {
                 task_ref: None,
                 text: text.to_owned(),
                 deleted: false,
-            }
-        };
+            };
 
         // >14d research (14d + 1s ago) -> marked stale_research=true (>14d).
         let stale_research = make_entry(
@@ -5223,12 +5425,10 @@ mod tests {
             "[falsified] lowercase dead-end marker",
         );
         assert!(
-            !format_consolidation_entry_line(&falsified_upper, now)
-                .contains("stale_research=true")
+            !format_consolidation_entry_line(&falsified_upper, now).contains("stale_research=true")
         );
         assert!(
-            !format_consolidation_entry_line(&falsified_lower, now)
-                .contains("stale_research=true")
+            !format_consolidation_entry_line(&falsified_lower, now).contains("stale_research=true")
         );
     }
 
@@ -5257,9 +5457,10 @@ mod tests {
         let mem_root = dir.path().join("memory");
         let cap_root = dir.path().join("capsules");
         crate::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
-        let builtin_files: BTreeSet<String> = crate::engine::capsules::collect_local_capsules(&cap_root)
-            .into_keys()
-            .collect();
+        let builtin_files: BTreeSet<String> =
+            crate::engine::capsules::collect_local_capsules(&cap_root)
+                .into_keys()
+                .collect();
 
         let opts = LearnSkillOptions {
             memory_root: mem_root.clone(),
@@ -5272,13 +5473,14 @@ mod tests {
         };
 
         // 1. Planner error -> candidate is never `note`/`[Note]`, and no new `.json` persists on disk.
-        let err = learn_skill_with_planner(&opts, false, |cap, _existing, _kind, _hint, material| {
-            assert_ne!(cap.id, "note");
-            assert_ne!(cap.name, "[Note]");
-            assert!(material.starts_with("[Note]\n"));
-            Err("PLANNER_BOOM".into())
-        })
-        .unwrap_err();
+        let err =
+            learn_skill_with_planner(&opts, false, |cap, _existing, _kind, _hint, material| {
+                assert_ne!(cap.id, "note");
+                assert_ne!(cap.name, "[Note]");
+                assert!(material.starts_with("[Note]\n"));
+                Err("PLANNER_BOOM".into())
+            })
+            .unwrap_err();
         assert_eq!(err, "PLANNER_BOOM");
         let after_err_files: BTreeSet<String> =
             crate::engine::capsules::collect_local_capsules(&cap_root)
@@ -5397,7 +5599,9 @@ mod tests {
         assert!(!resp.contains_key("__capsules__/stale-note.json"));
         assert!(!hub_caps.join("stale-note.json").is_file());
         let resp_tombstones = decode_capsule_sync_manifest(
-            resp.get(CAPSULE_SYNC_MANIFEST_KEY).map(String::as_str).unwrap_or("{}"),
+            resp.get(CAPSULE_SYNC_MANIFEST_KEY)
+                .map(String::as_str)
+                .unwrap_or("{}"),
         );
         assert!(resp_tombstones.contains_key("stale-note"));
 
@@ -5416,5 +5620,29 @@ mod tests {
         .unwrap();
         assert!(!legacy_resp.contains_key("__capsules__/stale-note.json"));
         assert!(!hub_caps.join("stale-note.json").is_file());
+    }
+
+    #[test]
+    fn provider_capabilities_and_ephemeral_distill_guards_match_cli_surface() {
+        let pi_prompt = with_runtime_capabilities_for_provider("分析分片", None, Some("pi"));
+        assert!(pi_prompt.contains("inspect_artifact"));
+        assert!(pi_prompt.contains("codemode"));
+
+        let agy_prompt = with_runtime_capabilities_for_provider("修复状态机", None, Some("agy"));
+        assert!(!agy_prompt.contains("inspect_artifact"));
+        assert!(!agy_prompt.contains("codemode"));
+        assert!(agy_prompt.contains(".venv/bin/python"));
+        assert!(agy_prompt.contains("cargo test --lib"));
+
+        assert!(should_skip_workspace_distill(
+            "/tmp/loop-ab-20261215/t1-neon",
+            "t1-neon"
+        ));
+        assert!(should_skip_workspace_distill("/private/tmp", "tmp"));
+        assert!(should_skip_workspace_distill("/home/pvxlabs", "pvxlabs"));
+        assert!(!should_skip_workspace_distill(
+            "/Users/tinzleung/github/loop",
+            "loop"
+        ));
     }
 }

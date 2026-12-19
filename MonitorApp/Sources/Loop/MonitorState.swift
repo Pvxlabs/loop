@@ -169,6 +169,9 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var capsules: [MemoryCapsule] = MemoryCapsule.builtinDefaults
     @Published private(set) var isMutatingCapsule = false
     @Published private(set) var capsuleError: String? = nil
+    /// Hot-reloadable control-plane model routing policy (`/v1/routing/policy`).
+    @Published private(set) var routingPolicy: RoutingPolicy = .defaultPolicy
+    @Published private(set) var routingPolicyError: String? = nil
     /// Proactive Cruise configuration, proposals, and per-capsule run status (`/v1/cruise`).
     @Published private(set) var cruiseConfig: CruiseConfig = .defaultConfig
     @Published private(set) var cruiseProposals: [CruiseProposal] = []
@@ -205,6 +208,7 @@ final class MonitorStore: ObservableObject {
     var appUpdateService: (any AppUpdateServing)? { service as? any AppUpdateServing }
     var capsuleService: (any CapsuleServing)? { service as? any CapsuleServing }
     var cruiseService: (any CruiseServing)? { service as? any CruiseServing }
+    var routingPolicyService: (any RoutingPolicyServing)? { service as? any RoutingPolicyServing }
     var isCruiseActiveOrRunning: Bool { cruiseActivated || !cruiseRunningCapsules.isEmpty }
     var activitySource: String { archiveSource }
 
@@ -640,6 +644,45 @@ final class MonitorStore: ObservableObject {
                 guard !Task.isCancelled else { return }
                 await self.triggerCruiseRun(capsuleID: capsuleID)
             }
+        }
+    }
+
+    func refreshRoutingPolicy() async {
+        guard let service else { return }
+        await syncRoutingPolicy(using: service)
+    }
+
+    private func syncRoutingPolicy(using service: any ObserverServing) async {
+        guard syntheticScenario == nil,
+              let provider = service as? any RoutingPolicyServing else {
+            return
+        }
+        do {
+            let fetched = try await provider.fetchRoutingPolicy()
+            if routingPolicy != fetched {
+                routingPolicy = fetched
+            }
+            routingPolicyError = nil
+            CLIModelPreset.applyRoutingPolicy(fetched)
+        } catch {
+            // Older Observers without /v1/routing/policy keep built-in defaultPolicy.
+        }
+    }
+
+    func updateRoutingPolicy(_ next: RoutingPolicy) async {
+        let previous = routingPolicy
+        routingPolicy = next
+        routingPolicyError = nil
+        CLIModelPreset.applyRoutingPolicy(next)
+        guard let provider = routingPolicyService, syntheticScenario == nil else { return }
+        do {
+            let saved = try await provider.updateRoutingPolicy(next)
+            routingPolicy = saved
+            CLIModelPreset.applyRoutingPolicy(saved)
+        } catch {
+            routingPolicy = previous
+            CLIModelPreset.applyRoutingPolicy(previous)
+            routingPolicyError = Self.category(error)
         }
     }
 
@@ -2158,6 +2201,7 @@ final class MonitorStore: ObservableObject {
                 await syncCapsules(using: service)
                 guard token == sourceToken, requestGeneration == listRequestGeneration else { return }
                 await syncCruise(using: service)
+                await syncRoutingPolicy(using: service)
                 guard token == sourceToken, requestGeneration == listRequestGeneration else { return }
             }
             if syntheticScenario == nil && !endpointText.isEmpty && (fullRefreshDue || activeSetChanged) {

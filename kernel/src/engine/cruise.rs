@@ -821,7 +821,8 @@ pub fn run_cruise_for_capsule_with_deps(
         };
 
         // Filter 1: must be anchored & concrete (no empty placeholders).
-        if title.is_empty() || (why_now.is_empty() && impact.is_none()) || action_prompt.is_empty() {
+        if title.is_empty() || (why_now.is_empty() && impact.is_none()) || action_prompt.is_empty()
+        {
             continue;
         }
         let resolved_why_now = if why_now.is_empty() {
@@ -3032,8 +3033,8 @@ mod tests {
             why_now: "跨胶囊互不影响".into(),
             action_prompt: "只读分析".into(),
             demo_hint: None,
-                source_url: None,
-                source_label: None,
+            source_url: None,
+            source_label: None,
             status: CruiseProposalStatus::Pending,
             created_at: "2026-12-11T01:00:00Z".into(),
             decided_at: None,
@@ -3122,8 +3123,8 @@ mod tests {
             why_now: "验证 decide 触发裁剪".into(),
             action_prompt: "只读".into(),
             demo_hint: None,
-                source_url: None,
-                source_label: None,
+            source_url: None,
+            source_label: None,
             status: CruiseProposalStatus::Pending,
             created_at: "2026-12-11T05:00:00Z".into(),
             decided_at: None,
@@ -3231,7 +3232,11 @@ mod tests {
             parsed_arxiv[0].title,
             "Orderbook Imbalance & Microstructure Hawkes Models"
         );
-        assert!(parsed_arxiv[0].summary.contains("liquidity spread dynamics"));
+        assert!(
+            parsed_arxiv[0]
+                .summary
+                .contains("liquidity spread dynamics")
+        );
         assert_eq!(
             parsed_arxiv[0].published_at.as_deref(),
             Some("2026-12-10T18:00:00Z")
@@ -3353,7 +3358,11 @@ mod tests {
         );
 
         let captured_first = llm.captured.lock().unwrap();
-        assert!(captured_first[0].1.contains("[外部信号：前沿论文与交易所动态"));
+        assert!(
+            captured_first[0]
+                .1
+                .contains("[外部信号：前沿论文与交易所动态")
+        );
         assert!(captured_first[0].1.contains(&paper_url));
         drop(captured_first);
 
@@ -3378,7 +3387,11 @@ mod tests {
         .unwrap();
         let captured_second = llm2.captured.lock().unwrap();
         assert!(!captured_second[0].1.contains(&paper_url));
-        assert!(!captured_second[0].1.contains("[外部信号：前沿论文与交易所动态"));
+        assert!(
+            !captured_second[0]
+                .1
+                .contains("[外部信号：前沿论文与交易所动态")
+        );
     }
 
     #[test]
@@ -3540,7 +3553,9 @@ mod tests {
         let (sys_prompt, user_prompt) = (&captured[0].0, &captured[0].1);
         assert!(sys_prompt.contains("git log"));
         assert!(sys_prompt.contains("Adopted / Dismissed"));
-        assert!(user_prompt.contains("[关联仓库近期提交（git log -n 10 --oneline，已落地项严禁再提）]"));
+        assert!(
+            user_prompt.contains("[关联仓库近期提交（git log -n 10 --oneline，已落地项严禁再提）]")
+        );
         assert!(user_prompt.contains("commit-12"));
         assert!(user_prompt.contains("commit-03"));
         assert!(!user_prompt.contains("commit-02"));
@@ -3646,7 +3661,11 @@ mod tests {
         assert!(!decided_list.iter().any(|t| t.contains("已处理议题 02")));
         assert!(!decided_list.iter().any(|t| t.contains("已处理议题 01")));
         assert!(!decided_list.iter().any(|t| t.contains("当前活跃待决提案")));
-        assert!(!decided_list.iter().any(|t| t.contains("策略研发已采纳议题")));
+        assert!(
+            !decided_list
+                .iter()
+                .any(|t| t.contains("策略研发已采纳议题"))
+        );
 
         save_proposals_file(cruise_root, &seeded).unwrap();
         let llm = CapturingLlm {
@@ -3679,7 +3698,9 @@ mod tests {
         assert_eq!(decided_lines[9], "- [Dismissed] 已处理议题 03");
         assert!(!decided_section.contains("已处理议题 02"));
         assert!(!decided_section.contains("策略研发已采纳议题"));
-        assert!(user_prompt.contains("[已存在的 pending 提案标题（避免重复）]\n- 当前活跃待决提案"));
+        assert!(
+            user_prompt.contains("[已存在的 pending 提案标题（避免重复）]\n- 当前活跃待决提案")
+        );
     }
 
     #[test]
@@ -3704,7 +3725,9 @@ mod tests {
         };
 
         // 1. Only unanchored auto shell present -> returns None.
-        assert!(select_auto_cruise_capsule(&[empty_shell.clone()], &[], &BTreeMap::new()).is_none());
+        assert!(
+            select_auto_cruise_capsule(&[empty_shell.clone()], &[], &BTreeMap::new()).is_none()
+        );
 
         // 2. Even with much higher `use_count`, unanchored auto shell is skipped in favor of real capsule.
         let mut loop_cap = capsules::builtin_capsules()

@@ -1627,6 +1627,7 @@
     "kernel/src/engine/projection.rs",
     "kernel/src/engine/providers.rs",
     "kernel/src/engine/repo_steward.rs",
+    "kernel/src/engine/routing_policy.rs",
     "kernel/src/engine/runner.rs",
     "kernel/src/engine/scheduler.rs",
     "kernel/src/engine/shell_exec.rs",
@@ -1717,6 +1718,12 @@
    ]
   },
   "kernel/src/engine/repo_steward.rs": {
+   "role": "runtime",
+   "dependencies": [
+    "kernel/src/engine/mod.rs"
+   ]
+  },
+  "kernel/src/engine/routing_policy.rs": {
    "role": "runtime",
    "dependencies": [
     "kernel/src/engine/mod.rs"

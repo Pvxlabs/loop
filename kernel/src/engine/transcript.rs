@@ -717,9 +717,7 @@ fn extract_task_notification_ids(text: &str) -> Vec<String> {
         let still_running = tag_value(block, "status")
             .as_deref()
             .is_some_and(is_running_bg_status);
-        if !still_running
-            && let Some(id) = tag_value(block, "task-id")
-        {
+        if !still_running && let Some(id) = tag_value(block, "task-id") {
             ids.push(id);
         }
         if block_end >= text.len() {
@@ -1110,8 +1108,14 @@ mod tests {
         .unwrap();
         let mut tailer = Tailer::new(session);
         let batch = tailer.poll(dir.path()).unwrap();
-        assert!(batch.end_turn, "the assistant phase summary still ends the turn");
-        assert!(tailer.has_pending_bg_tasks(), "the background task was not tracked");
+        assert!(
+            batch.end_turn,
+            "the assistant phase summary still ends the turn"
+        );
+        assert!(
+            tailer.has_pending_bg_tasks(),
+            "the background task was not tracked"
+        );
         assert!(!tailer.pending_tool_use());
 
         append(

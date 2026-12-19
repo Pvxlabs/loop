@@ -962,11 +962,7 @@ fn activity_item_opts(
         ),
         "provider.tmux.prompt_submit_retry" => (
             "feedback",
-            detail_line(
-                "retrying prompt submit",
-                &payload,
-                &["retry", "elapsed_ms"],
-            ),
+            detail_line("retrying prompt submit", &payload, &["retry", "elapsed_ms"]),
             ItemMeta {
                 role: "system",
                 item_type: "status",
@@ -1449,7 +1445,14 @@ fn command_text(input: &Value, block: &Value) -> Option<String> {
     for source in [input, block] {
         if let Some(command) = text_field(
             source,
-            &["command", "cmd", "script", "code", "CommandLine", "command_line"],
+            &[
+                "command",
+                "cmd",
+                "script",
+                "code",
+                "CommandLine",
+                "command_line",
+            ],
         ) {
             return Some(command.to_owned());
         }
@@ -1597,8 +1600,7 @@ fn tool_use_text(payload: &Value, workspace: Option<&str>) -> String {
                             .unwrap_or(""),
                     );
                     removed += line_count(
-                        text_field(edit, &["old_string", "oldText", "TargetContent"])
-                            .unwrap_or(""),
+                        text_field(edit, &["old_string", "oldText", "TargetContent"]).unwrap_or(""),
                     );
                 }
             } else {

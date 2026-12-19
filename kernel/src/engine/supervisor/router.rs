@@ -12,7 +12,10 @@
 //!   or `gemini-pro-orchestrator` (Carbon planner + Helium executor)
 
 use super::jev::{JevAnswer, JevClient, JevQuestion, JevResponse, NoulCriteria};
-use crate::engine::Result;
+use crate::engine::{
+    Result,
+    routing_policy::{self, RouteTarget, RoutingPolicy},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -96,7 +99,7 @@ pub struct RouteDecision {
     pub elapsed_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EscalationRequest {
     pub current_provider: String,
     #[serde(default)]
@@ -150,7 +153,9 @@ pub fn route_with_jev(client: &JevClient, req: &RouteRequest) -> Result<RouteDec
     questions.insert(
         "workload".to_owned(),
         JevQuestion::Choice {
-            instructions: json!("Classify the primary workload type of this engineering/research task."),
+            instructions: json!(
+                "Classify the primary workload type of this engineering/research task."
+            ),
             criteria: workload_criteria,
         },
     );
@@ -175,7 +180,9 @@ pub fn route_with_jev(client: &JevClient, req: &RouteRequest) -> Result<RouteDec
     questions.insert(
         "complexity_tier".to_owned(),
         JevQuestion::Choice {
-            instructions: json!("Assign the complexity tier (L0..L3) to pick the optimal model tier."),
+            instructions: json!(
+                "Assign the complexity tier (L0..L3) to pick the optimal model tier."
+            ),
             criteria: tier_criteria,
         },
     );
@@ -204,6 +211,15 @@ pub fn route_with_jev(client: &JevClient, req: &RouteRequest) -> Result<RouteDec
 
 /// Deterministic Rust mapping from JEV probabilities + quota state to an exact CLI/model/effort tuple.
 pub fn resolve_from_jev_response(resp: &JevResponse, req: &RouteRequest) -> RouteDecision {
+    let policy = routing_policy::load_default();
+    resolve_from_jev_response_with_policy(resp, req, &policy)
+}
+
+pub fn resolve_from_jev_response_with_policy(
+    resp: &JevResponse,
+    req: &RouteRequest,
+    policy: &RoutingPolicy,
+) -> RouteDecision {
     let workload = match resp.answers.get("workload") {
         Some(JevAnswer::Choice { choice, .. }) => WorkloadKind::from_choice(choice),
         _ => WorkloadKind::General,
@@ -225,7 +241,7 @@ pub fn resolve_from_jev_response(resp: &JevResponse, req: &RouteRequest) -> Rout
     }
     let use_orchestrator = matches!(tier, RoutingTier::L3) && orch_prob >= 0.65;
 
-    let mut decision = materialize_tier(
+    let mut decision = materialize_tier_with_policy(
         tier,
         workload,
         use_orchestrator,
@@ -233,6 +249,7 @@ pub fn resolve_from_jev_response(resp: &JevResponse, req: &RouteRequest) -> Rout
         req.opencode_rolling_remaining_pct,
         "jev",
         resp.elapsed_ms,
+        policy,
     );
     decision.reason = format!(
         "{} (jev={}, conf={confidence:.2}, orch={orch_prob:.2}, {}ms)",
@@ -243,44 +260,114 @@ pub fn resolve_from_jev_response(resp: &JevResponse, req: &RouteRequest) -> Rout
 
 /// Deterministic offline fallback when JEV API key is absent or unreachable.
 pub fn route_heuristic(req: &RouteRequest) -> RouteDecision {
+    let policy = routing_policy::load_default();
+    route_heuristic_with_policy(req, &policy)
+}
+
+pub fn route_heuristic_with_policy(req: &RouteRequest, policy: &RoutingPolicy) -> RouteDecision {
     let lower = req.prompt.to_ascii_lowercase();
 
     let is_strategy = contains_any(
         &lower,
         &[
-            "策略", "因子", "回测", "alpha", "sharpe", "滑点", "微结构", "盘口", "归因",
-            "leadmm", "backtest", "signal", "strategy",
+            "策略",
+            "因子",
+            "回测",
+            "alpha",
+            "sharpe",
+            "滑点",
+            "微结构",
+            "盘口",
+            "归因",
+            "leadmm",
+            "backtest",
+            "signal",
+            "strategy",
         ],
     );
     let is_l3_deep = contains_any(
         &lower,
         &[
-            "架构设计", "底层架构", "从零设计", "死锁", "竞态", "内存泄漏", "根因",
-            "疑难", "并发", "状态机", "安全审计", "race condition", "deadlock",
-            "architecture", "root cause", "memory leak",
+            "架构设计",
+            "底层架构",
+            "从零设计",
+            "死锁",
+            "竞态",
+            "内存泄漏",
+            "根因",
+            "疑难",
+            "并发",
+            "状态机",
+            "安全审计",
+            "race condition",
+            "deadlock",
+            "architecture",
+            "root cause",
+            "memory leak",
         ],
     );
     let is_bug = contains_any(
         &lower,
-        &["bug", "报错", "修复", "崩溃", "crash", "panic", "失败", "error", "异常", "修一下"],
+        &[
+            "bug",
+            "报错",
+            "修复",
+            "崩溃",
+            "crash",
+            "panic",
+            "失败",
+            "error",
+            "异常",
+            "修一下",
+        ],
     );
     let is_data_ops = contains_any(
         &lower,
         &[
-            "数据整理", "清洗", "csv", "parquet", "日志", "统计", "清理", "worktree",
-            "同步", "磁盘", "目录", "git status", "cleanup", "etl",
+            "数据整理",
+            "清洗",
+            "csv",
+            "parquet",
+            "日志",
+            "统计",
+            "清理",
+            "worktree",
+            "同步",
+            "磁盘",
+            "目录",
+            "git status",
+            "cleanup",
+            "etl",
         ],
     );
     let is_l1_fast = contains_any(
         &lower,
         &[
-            "单测", "unit test", "文档", "readme", "配置", "升级依赖", "typo",
-            "格式化", "文案", "微调", "小改",
+            "单测",
+            "unit test",
+            "文档",
+            "readme",
+            "配置",
+            "升级依赖",
+            "typo",
+            "格式化",
+            "文案",
+            "微调",
+            "小改",
         ],
     );
     let broad_impl = contains_any(
         &lower,
-        &["重构", "多文件", "跨模块", "完整实现", "端到端", "refactor", "implement", "迁移"],
+        &[
+            "重构",
+            "多文件",
+            "跨模块",
+            "完整实现",
+            "端到端",
+            "refactor",
+            "implement",
+            "迁移",
+        ],
     );
 
     let workload = if is_strategy {
@@ -310,7 +397,7 @@ pub fn route_heuristic(req: &RouteRequest) -> RouteDecision {
     };
 
     let use_orchestrator = matches!(tier, RoutingTier::L3) && broad_impl && !is_strategy;
-    materialize_tier(
+    materialize_tier_with_policy(
         tier,
         workload,
         use_orchestrator,
@@ -318,10 +405,37 @@ pub fn route_heuristic(req: &RouteRequest) -> RouteDecision {
         req.opencode_rolling_remaining_pct,
         "heuristic_fallback",
         0,
+        policy,
     )
 }
 
-fn materialize_tier(
+fn target_tuple(
+    target: &RouteTarget,
+    label: &str,
+) -> (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+) {
+    let wire = target.resolved_wire_model();
+    let eff_desc = target.effort.as_deref().unwrap_or("default");
+    let reason = format!(
+        "{label} routed to {} {} ({eff_desc})",
+        target.provider, wire
+    );
+    (
+        target.provider.clone(),
+        Some(target.model.clone()),
+        target.effort.clone(),
+        Some(wire),
+        reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_tier_with_policy(
     tier: RoutingTier,
     workload: WorkloadKind,
     use_orchestrator: bool,
@@ -329,97 +443,56 @@ fn materialize_tier(
     opencode_rolling_remaining_pct: Option<f64>,
     source: &str,
     elapsed_ms: u64,
+    policy: &RoutingPolicy,
 ) -> RouteDecision {
     let mut quota_adjusted = false;
+    let l0_min = policy.quota_thresholds.opencode_5h_l0_min_pct;
+    let l2_min = policy.quota_thresholds.opencode_5h_l2_min_pct;
 
     let (provider, model, effort, wire_model, reason) = match tier {
         RoutingTier::L0 => {
-            if opencode_rolling_remaining_pct
-                .is_some_and(|rem| rem < OPENCODE_ROLLING_MIN_REMAINING_PCT)
-            {
+            if opencode_rolling_remaining_pct.is_some_and(|rem| !rem.is_finite() || rem < l0_min) {
                 quota_adjusted = true;
-                (
-                    "agy".to_owned(),
-                    Some("gemini-4-helium".to_owned()),
-                    Some("medium".to_owned()),
-                    Some("gemini-4-helium-medium".to_owned()),
-                    "L0 shifted to AGY CLI Gemini 4 Helium (medium) due to low OpenCode Go 5h quota"
-                        .to_owned(),
+                target_tuple(
+                    &policy.tiers.l0_fallback,
+                    "L0 shifted due to low OpenCode Go 5h quota and",
                 )
             } else {
-                (
-                    "pi".to_owned(),
-                    Some("opencode-go/deepseek-v4.1-flash".to_owned()),
-                    None,
-                    Some("opencode-go/deepseek-v4.1-flash".to_owned()),
-                    "L0 batch/housekeeping routed to Pi CLI (OpenCode Go DeepSeek V4.1 Flash)"
-                        .to_owned(),
-                )
+                target_tuple(&policy.tiers.l0_primary, "L0 batch/housekeeping")
             }
         }
         RoutingTier::L1 => {
-            let eff = if workload == WorkloadKind::BugFix {
-                "high"
+            if workload == WorkloadKind::BugFix {
+                target_tuple(&policy.tiers.l1_bugfix, "L1 bugfix execution")
             } else {
-                "medium"
-            };
-            (
-                "agy".to_owned(),
-                Some("gemini-4-helium".to_owned()),
-                Some(eff.to_owned()),
-                Some(format!("gemini-4-helium-{eff}")),
-                format!("L1 fast execution routed to AGY CLI Gemini 4 Helium ({eff})"),
-            )
+                target_tuple(&policy.tiers.l1_default, "L1 fast execution")
+            }
         }
         RoutingTier::L2 => {
             if workload == WorkloadKind::StrategyResearch {
-                (
-                    "agy".to_owned(),
-                    Some("gemini-4-neon".to_owned()),
-                    Some("high".to_owned()),
-                    Some("gemini-4-neon-high".to_owned()),
-                    "L2 strategy research routed to AGY CLI Gemini 4 Neon (high)".to_owned(),
-                )
+                target_tuple(&policy.tiers.l2_research, "L2 strategy research")
             } else if opencode_rolling_remaining_pct
-                .is_some_and(|rem| rem < OPENCODE_L2_MIN_REMAINING_PCT)
+                .is_some_and(|rem| !rem.is_finite() || rem < l2_min)
             {
                 quota_adjusted = true;
-                (
-                    "agy".to_owned(),
-                    Some("gemini-4-neon".to_owned()),
-                    Some("high".to_owned()),
-                    Some("gemini-4-neon-high".to_owned()),
-                    "L2 engineering shifted to AGY CLI Gemini 4 Neon (high) due to low OpenCode Go 5h quota"
-                        .to_owned(),
+                target_tuple(
+                    &policy.tiers.l2_eng_fallback,
+                    "L2 engineering shifted due to low OpenCode Go 5h quota and",
                 )
             } else {
-                (
-                    "pi".to_owned(),
-                    Some("opencode-go/deepseek-v4.1-flash".to_owned()),
-                    None,
-                    Some("opencode-go/deepseek-v4.1-flash".to_owned()),
-                    "L2 engineering/bugfix routed to Pi CLI (OpenCode Go DeepSeek V4.1 Flash)"
-                        .to_owned(),
-                )
+                target_tuple(&policy.tiers.l2_eng_primary, "L2 engineering/bugfix")
             }
         }
         RoutingTier::L3 => {
             if use_orchestrator {
-                (
-                    "agy".to_owned(),
-                    Some("gemini-pro-orchestrator".to_owned()),
-                    None,
-                    Some("gemini-pro-orchestrator".to_owned()),
-                    "L3 deep architecture + broad implementation routed to AGY Orchestrator (Carbon + Helium)".to_owned(),
+                target_tuple(
+                    &policy.tiers.l3_orchestrator,
+                    "L3 deep architecture + broad implementation",
                 )
             } else {
-                (
-                    "agy".to_owned(),
-                    Some("gemini-4-carbon".to_owned()),
-                    Some("high".to_owned()),
-                    Some("gemini-4-carbon-high".to_owned()),
-                    "L3 deepest reasoning/bug/research routed to AGY Gemini 4 Carbon (high)"
-                        .to_owned(),
+                target_tuple(
+                    &policy.tiers.l3_primary,
+                    "L3 deepest reasoning/bug/research",
                 )
             }
         }
@@ -441,11 +514,16 @@ fn materialize_tier(
     }
 }
 
-/// Deterministic escalation ladder when a task fails or stalls.
-/// - `pi` (`opencode-go/deepseek-v4.1-flash`) / `claude` / `gemini-4-helium` -> `agy` `gemini-4-neon-high` (`high`)
-/// - `gemini-4-neon` / `Orchestrator (Neon)` -> `agy` `gemini-4-carbon-high` (or `Orchestrator (Carbon)`)
-/// - `gemini-4-carbon` / `Orchestrator (Carbon)` -> already at ceiling, escalate to human
+/// Deterministic escalation ladder driven by hot-reloadable `RoutingPolicy`.
 pub fn compute_escalation(req: &EscalationRequest) -> EscalationDecision {
+    let policy = routing_policy::load_default();
+    compute_escalation_with_policy(req, &policy)
+}
+
+pub fn compute_escalation_with_policy(
+    req: &EscalationRequest,
+    policy: &RoutingPolicy,
+) -> EscalationDecision {
     let provider = req.current_provider.trim().to_ascii_lowercase();
     let model = req
         .current_model
@@ -466,62 +544,106 @@ pub fn compute_escalation(req: &EscalationRequest) -> EscalationDecision {
         };
     }
 
-    if provider == "claude"
+    let l2_mid = &policy.tiers.l2_eng_fallback;
+    let top = if req.broad_implementation {
+        &policy.tiers.l3_orchestrator
+    } else {
+        &policy.tiers.l3_primary
+    };
+    let ceiling = &policy.tiers.l3_primary;
+
+    // Top-down exact tier identity resolution prevents substring collisions (e.g. L2 fallback
+    // containing "deepseek"/"helium" or L3 containing "neon") from self-looping.
+    let at_l3 = !model.is_empty()
+        && (policy.target_matches(&policy.tiers.l3_primary, &provider, &model)
+            || policy.target_matches(&policy.tiers.l3_orchestrator, &provider, &model));
+    if at_l3 {
+        return EscalationDecision {
+            escalate: false,
+            needs_human: true,
+            next_provider: ceiling.provider.clone(),
+            next_model: Some(ceiling.model.clone()),
+            next_effort: ceiling.effort.clone(),
+            next_wire_model: Some(ceiling.resolved_wire_model()),
+            reason: "already at top-tier L3 model; needs human inspection".to_owned(),
+        };
+    }
+
+    let at_l2_high = !model.is_empty()
+        && (policy.target_matches(l2_mid, &provider, &model)
+            || policy.target_matches(&policy.tiers.l2_research, &provider, &model));
+    let at_lower = (!model.is_empty()
+        && (policy.target_matches(&policy.tiers.l0_primary, &provider, &model)
+            || policy.target_matches(&policy.tiers.l0_fallback, &provider, &model)
+            || policy.target_matches(&policy.tiers.l1_default, &provider, &model)
+            || policy.target_matches(&policy.tiers.l1_bugfix, &provider, &model)
+            || policy.target_matches(&policy.tiers.l2_eng_primary, &provider, &model)))
+        || (model.is_empty() && (provider == "pi" || provider == "claude"));
+
+    let mut candidate = if at_l2_high {
+        Some((top, true))
+    } else if at_lower {
+        Some((l2_mid, false))
+    } else if provider == "claude"
         || model.contains("helium")
         || model.contains("hydrogen")
         || model.contains("deepseek")
     {
-        return EscalationDecision {
-            escalate: true,
-            needs_human: false,
-            next_provider: "agy".to_owned(),
-            next_model: Some("gemini-4-neon".to_owned()),
-            next_effort: Some("high".to_owned()),
-            next_wire_model: Some("gemini-4-neon-high".to_owned()),
-            reason: format!(
-                "escalated from {provider}/{} after {} failure(s) to AGY CLI Gemini 4 Neon (high)",
-                if model.is_empty() { "default" } else { &model },
-                req.failure_count
-            ),
-        };
+        Some((l2_mid, false))
+    } else if model.contains("neon") {
+        Some((top, true))
+    } else {
+        None
+    };
+
+    // Hard anti-cycle guard: never escalate to an identical `(provider, base_model)`.
+    if let Some((target, false)) = candidate
+        && !model.is_empty()
+        && policy.target_matches(target, &provider, &model)
+    {
+        candidate = Some((top, true));
+    }
+    if let Some((target, _)) = candidate
+        && !model.is_empty()
+        && policy.target_matches(target, &provider, &model)
+    {
+        candidate = None;
     }
 
-    if model.contains("neon") {
-        let (next_model, next_effort, next_wire) = if req.broad_implementation {
-            (
-                "gemini-pro-orchestrator".to_owned(),
-                None,
-                "gemini-pro-orchestrator".to_owned(),
+    if let Some((target, is_top)) = candidate {
+        let next_wire = target.resolved_wire_model();
+        let reason = if is_top {
+            format!(
+                "escalated after {} failure(s) to top-tier {} ({next_wire})",
+                req.failure_count, target.provider
             )
         } else {
-            (
-                "gemini-4-carbon".to_owned(),
-                Some("high".to_owned()),
-                "gemini-4-carbon-high".to_owned(),
+            format!(
+                "escalated from {provider}/{} after {} failure(s) to {} {next_wire}",
+                if model.is_empty() { "default" } else { &model },
+                req.failure_count,
+                target.provider
             )
         };
         return EscalationDecision {
             escalate: true,
             needs_human: false,
-            next_provider: "agy".to_owned(),
-            next_model: Some(next_model),
-            next_effort,
-            next_wire_model: Some(next_wire.clone()),
-            reason: format!(
-                "escalated from Neon after {} failure(s) to top-tier Carbon ({next_wire})",
-                req.failure_count
-            ),
+            next_provider: target.provider.clone(),
+            next_model: Some(target.model.clone()),
+            next_effort: target.effort.clone(),
+            next_wire_model: Some(next_wire),
+            reason,
         };
     }
 
     EscalationDecision {
         escalate: false,
         needs_human: true,
-        next_provider: "agy".to_owned(),
-        next_model: Some("gemini-4-carbon".to_owned()),
-        next_effort: Some("high".to_owned()),
-        next_wire_model: Some("gemini-4-carbon-high".to_owned()),
-        reason: "already at top-tier Gemini 4 Carbon; needs human inspection".to_owned(),
+        next_provider: ceiling.provider.clone(),
+        next_model: Some(ceiling.model.clone()),
+        next_effort: ceiling.effort.clone(),
+        next_wire_model: Some(ceiling.resolved_wire_model()),
+        reason: "already at top-tier L3 model; needs human inspection".to_owned(),
     }
 }
 
@@ -601,7 +723,8 @@ mod tests {
 
         // L2-Research -> AGY Neon (high)
         let d2_res = resolve_from_jev_response(
-            &mock_jev("strategy_research", "l2_standard", 0.9, 0.2), &req,
+            &mock_jev("strategy_research", "l2_standard", 0.9, 0.2),
+            &req,
         );
         assert_eq!(d2_res.tier, RoutingTier::L2);
         assert_eq!(d2_res.provider, "agy");
@@ -718,5 +841,79 @@ mod tests {
         });
         assert_eq!(arch.tier, RoutingTier::L3);
         assert_eq!(arch.wire_model.as_deref(), Some("gemini-4-carbon-high"));
+    }
+
+    #[test]
+    fn custom_routing_policy_overrides_tiers_and_quota_watermarks() {
+        let mut policy = RoutingPolicy::default();
+        policy.quota_thresholds.opencode_5h_l0_min_pct = 22.0;
+        policy.quota_thresholds.opencode_5h_l2_min_pct = 40.0;
+        policy.tiers.l1_default.model = "gemini-4-neon".into();
+        policy.tiers.l1_default.effort = Some("medium".into());
+        policy.tiers.l1_default.wire_model = Some("gemini-4-neon-medium".into());
+
+        // 20% remaining is above default 15% but below custom 22%, triggering L0 fallback.
+        let l0 = resolve_from_jev_response_with_policy(
+            &mock_jev("data_ops", "l0_batch", 0.9, 0.1),
+            &RouteRequest {
+                prompt: "clean logs".into(),
+                opencode_rolling_remaining_pct: Some(20.0),
+                ..Default::default()
+            },
+            &policy,
+        );
+        assert!(l0.quota_adjusted);
+        assert_eq!(l0.provider, "agy");
+        assert_eq!(l0.wire_model.as_deref(), Some("gemini-4-helium-medium"));
+
+        // Custom L1 target takes effect immediately without code recompilation.
+        let l1 = resolve_from_jev_response_with_policy(
+            &mock_jev("engineering", "l1_fast", 0.9, 0.1),
+            &RouteRequest {
+                prompt: "add unit test".into(),
+                ..Default::default()
+            },
+            &policy,
+        );
+        assert_eq!(l1.wire_model.as_deref(), Some("gemini-4-neon-medium"));
+
+        // Anti-cycle escalation guard: even if L2 fallback has "deepseek" and L3 has "neon",
+        // escalation strictly advances without ever self-looping.
+        policy.tiers.l2_eng_fallback = crate::engine::routing_policy::RouteTarget {
+            provider: "pi".into(),
+            model: "opencode-go/deepseek-v4.1-flash".into(),
+            effort: None,
+            wire_model: Some("opencode-go/deepseek-v4.1-flash".into()),
+        };
+        policy.tiers.l3_primary = crate::engine::routing_policy::RouteTarget {
+            provider: "agy".into(),
+            model: "gemini-4-neon".into(),
+            effort: Some("high".into()),
+            wire_model: Some("gemini-4-neon-high".into()),
+        };
+        let step1 = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "pi".into(),
+                current_model: Some("opencode-go/deepseek-v4.1-flash".into()),
+                failure_count: 1,
+                ..Default::default()
+            },
+            &policy,
+        );
+        assert!(step1.escalate);
+        assert_eq!(step1.next_provider, "agy");
+        assert_eq!(step1.next_wire_model.as_deref(), Some("gemini-4-neon-high"));
+
+        let step2 = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "agy".into(),
+                current_model: Some("gemini-4-neon-high".into()),
+                failure_count: 2,
+                ..Default::default()
+            },
+            &policy,
+        );
+        assert!(!step2.escalate);
+        assert!(step2.needs_human);
     }
 }

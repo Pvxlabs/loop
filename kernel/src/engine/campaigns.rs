@@ -615,7 +615,7 @@ pub fn reconcile_campaign(store: &Store, campaign_ref: &str) -> Result<CampaignR
 pub fn reconcile_active_campaigns(store: &Store) -> Result<usize> {
     let mut reconciled = 0usize;
     for state in [model::CAMPAIGN_RUNNING, model::CAMPAIGN_WAITING_CRITIC] {
-        let active = store.list_campaigns(& crate::engine::store::CampaignFilter {
+        let active = store.list_campaigns(&crate::engine::store::CampaignFilter {
             state: Some(state.into()),
             workspace: None,
             limit: 64,
@@ -623,16 +623,12 @@ pub fn reconcile_active_campaigns(store: &Store) -> Result<usize> {
         for cmp in active {
             let rounds = store.list_campaign_rounds(&cmp.campaign_ref)?;
             let has_stalled = rounds.iter().filter(|r| r.completed_at.is_none()).any(|r| {
-                store
-                    .get_task(&r.task_ref)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|t| {
-                        matches!(
-                            t.state.as_str(),
-                            model::TASK_COMPLETED | model::TASK_FAILED | model::TASK_CANCELLED
-                        )
-                    })
+                store.get_task(&r.task_ref).ok().flatten().is_some_and(|t| {
+                    matches!(
+                        t.state.as_str(),
+                        model::TASK_COMPLETED | model::TASK_FAILED | model::TASK_CANCELLED
+                    )
+                })
             });
             if has_stalled {
                 let _ = reconcile_campaign(store, &cmp.campaign_ref)?;
@@ -683,14 +679,13 @@ fn handle_researcher_finished(
         }
     }
 
-    let action_label = decision
-        .as_ref()
-        .map(|d| d.action.as_str())
-        .unwrap_or(if task.state == model::TASK_COMPLETED {
+    let action_label = decision.as_ref().map(|d| d.action.as_str()).unwrap_or(
+        if task.state == model::TASK_COMPLETED {
             "RUN_NEXT"
         } else {
             "TASK_FAILED"
-        });
+        },
+    );
     let decision_json = decision.as_ref().map(|d| d.raw_json.as_str());
 
     store.complete_campaign_round(
@@ -718,15 +713,24 @@ fn handle_researcher_finished(
             Some(acc.map_or(v, |cur| cur.max(v)))
         });
 
-    let (next_best_metric, next_best_exp, next_streak) = match (campaign.best_metric, round_best_metric) {
-        (None, Some(v)) => (Some(v), observed_exp_ref.or_else(|| campaign.best_exp_ref.clone()), 0),
-        (Some(prev), Some(v)) if v > prev + 1e-9 => (
-            Some(v),
-            observed_exp_ref.or_else(|| campaign.best_exp_ref.clone()),
-            0,
-        ),
-        (prev, _) => (prev, campaign.best_exp_ref.clone(), campaign.no_improve_streak + 1),
-    };
+    let (next_best_metric, next_best_exp, next_streak) =
+        match (campaign.best_metric, round_best_metric) {
+            (None, Some(v)) => (
+                Some(v),
+                observed_exp_ref.or_else(|| campaign.best_exp_ref.clone()),
+                0,
+            ),
+            (Some(prev), Some(v)) if v > prev + 1e-9 => (
+                Some(v),
+                observed_exp_ref.or_else(|| campaign.best_exp_ref.clone()),
+                0,
+            ),
+            (prev, _) => (
+                prev,
+                campaign.best_exp_ref.clone(),
+                campaign.no_improve_streak + 1,
+            ),
+        };
 
     // 1. Explicit STOP_NOGO from Researcher.
     if let Some(dec) = decision.as_ref()
@@ -957,7 +961,12 @@ fn enqueue_next_research_round(
         let mut first_task_ref: Option<String> = None;
         for arm in &dec.arms {
             let slug = format!("r{next_round}-{}", arm.id);
-            let alloc = create_worktree(Path::new(&campaign.workspace), &campaign.campaign_ref, &slug).ok();
+            let alloc = create_worktree(
+                Path::new(&campaign.workspace),
+                &campaign.campaign_ref,
+                &slug,
+            )
+            .ok();
             let arm_workspace = alloc
                 .as_ref()
                 .map(|a| a.path.to_string_lossy().into_owned())
@@ -989,7 +998,7 @@ fn enqueue_next_research_round(
                 tmux_tag: None,
                 continue_session: false,
                 capsule_id: None,
-        callback_chat: None,
+                callback_chat: None,
             })?;
             if first_task_ref.is_none() {
                 first_task_ref = Some(task.task_ref.clone());
@@ -1000,7 +1009,9 @@ fn enqueue_next_research_round(
                 stage: next_stage,
                 role: model::CAMPAIGN_ROLE_RESEARCHER.into(),
                 task_ref: task.task_ref,
-                worktree_path: alloc.as_ref().map(|a| a.path.to_string_lossy().into_owned()),
+                worktree_path: alloc
+                    .as_ref()
+                    .map(|a| a.path.to_string_lossy().into_owned()),
                 git_branch: alloc.map(|a| a.branch),
             })?;
         }
@@ -1021,26 +1032,25 @@ fn enqueue_next_research_round(
     }
 
     // Single-arm continuation; allocate an isolated worktree on MUTATE_CODE.
-    let (target_workspace, wt_path, wt_branch) = if decision
-        .is_some_and(|d| d.action == DecisionAction::MutateCode)
-    {
-        if let Some(existing) = current_worktree {
+    let (target_workspace, wt_path, wt_branch) =
+        if decision.is_some_and(|d| d.action == DecisionAction::MutateCode) {
+            if let Some(existing) = current_worktree {
+                (existing.to_owned(), Some(existing.to_owned()), None)
+            } else if let Ok(alloc) = create_worktree(
+                Path::new(&campaign.workspace),
+                &campaign.campaign_ref,
+                &format!("r{next_round}-mutate"),
+            ) {
+                let p = alloc.path.to_string_lossy().into_owned();
+                (p.clone(), Some(p), Some(alloc.branch))
+            } else {
+                (campaign.workspace.clone(), None, None)
+            }
+        } else if let Some(existing) = current_worktree {
             (existing.to_owned(), Some(existing.to_owned()), None)
-        } else if let Ok(alloc) = create_worktree(
-            Path::new(&campaign.workspace),
-            &campaign.campaign_ref,
-            &format!("r{next_round}-mutate"),
-        ) {
-            let p = alloc.path.to_string_lossy().into_owned();
-            (p.clone(), Some(p), Some(alloc.branch))
         } else {
             (campaign.workspace.clone(), None, None)
-        }
-    } else if let Some(existing) = current_worktree {
-        (existing.to_owned(), Some(existing.to_owned()), None)
-    } else {
-        (campaign.workspace.clone(), None, None)
-    };
+        };
 
     let next_hint = decision.and_then(|d| d.next_prompt.as_deref());
     let prompt = compose_researcher_prompt(
@@ -1612,10 +1622,7 @@ pub fn render_list_markdown(rows: &[CampaignRow]) -> String {
             row.current_stage,
             best,
             row.title.replace('|', "/"),
-            row.stop_reason
-                .as_deref()
-                .unwrap_or("-")
-                .replace('|', "/"),
+            row.stop_reason.as_deref().unwrap_or("-").replace('|', "/"),
         ));
     }
     out
@@ -1840,8 +1847,8 @@ Analysis complete.
         assert_eq!(waiting_human.state, model::CAMPAIGN_WAITING_APPROVAL);
 
         // Human approves -> PROMOTED!
-        let promoted = approve_campaign(&store, &cmp.campaign_ref, Some("deploy to pulse-B"))
-            .unwrap();
+        let promoted =
+            approve_campaign(&store, &cmp.campaign_ref, Some("deploy to pulse-B")).unwrap();
         assert_eq!(promoted.state, model::CAMPAIGN_PROMOTED);
         assert!(
             promoted
@@ -1995,7 +2002,7 @@ Analysis complete.
   ]
 }
 ```"#
-                        .into(),
+                            .into(),
                     ),
                     error_code: None,
                     error_message: None,
@@ -2077,6 +2084,9 @@ Analysis complete.
         on_task_finished(&store, &t1.task_ref).unwrap();
         let reconciled = reconcile_campaign(&store, &cmp.campaign_ref).unwrap();
         assert_eq!(reconciled.current_round, 2);
-        assert_eq!(store.list_campaign_rounds(&cmp.campaign_ref).unwrap().len(), 2);
+        assert_eq!(
+            store.list_campaign_rounds(&cmp.campaign_ref).unwrap().len(),
+            2
+        );
     }
 }

@@ -16,7 +16,7 @@ fn truth(v: &Value) -> bool {
     }
 }
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -24,8 +24,8 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -369,7 +369,12 @@ fn cruise(
                 json!(s)
             }
         };
-        return read(call, "store", "cruise_state", json!({"capsule_id": capsule_id}));
+        return read(
+            call,
+            "store",
+            "cruise_state",
+            json!({"capsule_id": capsule_id}),
+        );
     }
     if !query.is_empty() {
         return Err(Failure::api(400, "INVALID_QUERY"));
@@ -384,7 +389,12 @@ fn cruise(
         if capsule_id.is_empty() || !IDENTIFIER.is_match(capsule_id) {
             return Err(Failure::api(400, "INVALID_QUERY"));
         }
-        return write(call, "store", "cruise_run", json!({"capsule_id": capsule_id}));
+        return write(
+            call,
+            "store",
+            "cruise_run",
+            json!({"capsule_id": capsule_id}),
+        );
     }
     if method == "POST"
         && let Some(c) = CRUISE_DECIDE.captures(path)
@@ -450,6 +460,27 @@ fn flywheel_dataprep_route(
     }
 }
 
+fn routing_policy_route(
+    call: &Callback,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, Value>,
+    body: &Value,
+) -> Response {
+    if !query.is_empty() {
+        return Err(Failure::api(400, "INVALID_QUERY"));
+    }
+    match (method, path) {
+        ("GET", "/v1/routing/policy") => read(call, "store", "routing_policy", json!({})),
+        ("POST", "/v1/routing/policy") => {
+            let parsed = cruise_json_body(body)?;
+            write(call, "store", "routing_policy", parsed)
+        }
+        (_, "/v1/routing/policy") => Err(Failure::api(405, "READ_ONLY")),
+        _ => Err(Failure::api(404, "NOT_FOUND")),
+    }
+}
+
 fn capsules_route(
     call: &Callback,
     method: &str,
@@ -486,11 +517,7 @@ fn optional_json_object_body(body: &Value) -> std::result::Result<Value, Failure
     cruise_json_body(body)
 }
 
-fn remote_nodes_route(
-    call: &Callback,
-    method: &str,
-    query: &BTreeMap<String, Value>,
-) -> Response {
+fn remote_nodes_route(call: &Callback, method: &str, query: &BTreeMap<String, Value>) -> Response {
     if method != "GET" {
         return Err(Failure::api(405, "READ_ONLY"));
     }
@@ -714,6 +741,9 @@ fn request(a: &Value, call: &Callback) -> Response {
     }
     if path == "/v1/capsules" || path.starts_with("/v1/capsules/") {
         return capsules_route(call, method, &path, &query, &a["body"]);
+    }
+    if path == "/v1/routing/policy" || path.starts_with("/v1/routing/") {
+        return routing_policy_route(call, method, &path, &query, &a["body"]);
     }
     if path == "/v1/nodes" {
         return remote_nodes_route(call, method, &query);
@@ -1825,7 +1855,9 @@ mod tests {
                 bytes,
                 disposition,
             }) => (200, content_type, bytes, disposition),
-            Ok(RouteBody::Json(_) | RouteBody::ActivityStream { .. }) => panic!("expected binary body"),
+            Ok(RouteBody::Json(_) | RouteBody::ActivityStream { .. }) => {
+                panic!("expected binary body")
+            }
             Err(failure) => (failure.status, "", Vec::new(), None),
         }
     }
@@ -1967,13 +1999,7 @@ mod tests {
             (405, "READ_ONLY".into())
         );
         assert_eq!(
-            status(&dispatch(
-                &call,
-                "POST",
-                "/v1/capsules",
-                Some(TOKEN),
-                "[]"
-            )),
+            status(&dispatch(&call, "POST", "/v1/capsules", Some(TOKEN), "[]")),
             (400, "INVALID_QUERY".into())
         );
         assert_eq!(
@@ -2010,7 +2036,13 @@ mod tests {
             (401, "UNAUTHORIZED".into())
         );
         assert_eq!(
-            status(&dispatch(&call, "POST", "/v1/tasks", None, r#"{"prompt":"hi"}"#)),
+            status(&dispatch(
+                &call,
+                "POST",
+                "/v1/tasks",
+                None,
+                r#"{"prompt":"hi"}"#
+            )),
             (401, "UNAUTHORIZED".into())
         );
 
@@ -2019,7 +2051,13 @@ mod tests {
             (200, String::new())
         );
         assert_eq!(
-            status(&dispatch(&call, "GET", "/v1/nodes?node=imac", Some(TOKEN), "")),
+            status(&dispatch(
+                &call,
+                "GET",
+                "/v1/nodes?node=imac",
+                Some(TOKEN),
+                ""
+            )),
             (200, String::new())
         );
         assert_eq!(
@@ -2027,7 +2065,13 @@ mod tests {
             (405, "READ_ONLY".into())
         );
         assert_eq!(
-            status(&dispatch(&call, "GET", "/v1/nodes?foo=bar", Some(TOKEN), "")),
+            status(&dispatch(
+                &call,
+                "GET",
+                "/v1/nodes?foo=bar",
+                Some(TOKEN),
+                ""
+            )),
             (400, "INVALID_QUERY".into())
         );
 
@@ -2061,12 +2105,24 @@ mod tests {
             (200, String::new())
         );
         assert_eq!(
-            status(&dispatch(&call, "GET", "/v1/tasks/tsk_42/input", Some(TOKEN), "")),
+            status(&dispatch(
+                &call,
+                "GET",
+                "/v1/tasks/tsk_42/input",
+                Some(TOKEN),
+                ""
+            )),
             (405, "READ_ONLY".into())
         );
 
         assert_eq!(
-            status(&dispatch(&call, "POST", "/v1/tasks/tsk_42/cancel", Some(TOKEN), "")),
+            status(&dispatch(
+                &call,
+                "POST",
+                "/v1/tasks/tsk_42/cancel",
+                Some(TOKEN),
+                ""
+            )),
             (200, String::new())
         );
         assert_eq!(
@@ -2080,7 +2136,13 @@ mod tests {
             (200, String::new())
         );
         assert_eq!(
-            status(&dispatch(&call, "GET", "/v1/tasks/tsk_42/cancel", Some(TOKEN), "")),
+            status(&dispatch(
+                &call,
+                "GET",
+                "/v1/tasks/tsk_42/cancel",
+                Some(TOKEN),
+                ""
+            )),
             (405, "READ_ONLY".into())
         );
 
@@ -2095,11 +2157,23 @@ mod tests {
             (200, String::new())
         );
         assert_eq!(
-            status(&dispatch(&call, "GET", "/v1/tasks/tsk_42/pane?lines=999", Some(TOKEN), "")),
+            status(&dispatch(
+                &call,
+                "GET",
+                "/v1/tasks/tsk_42/pane?lines=999",
+                Some(TOKEN),
+                ""
+            )),
             (400, "INVALID_QUERY".into())
         );
         assert_eq!(
-            status(&dispatch(&call, "POST", "/v1/tasks/tsk_42/pane", Some(TOKEN), "")),
+            status(&dispatch(
+                &call,
+                "POST",
+                "/v1/tasks/tsk_42/pane",
+                Some(TOKEN),
+                ""
+            )),
             (405, "READ_ONLY".into())
         );
 

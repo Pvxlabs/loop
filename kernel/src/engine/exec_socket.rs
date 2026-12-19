@@ -47,8 +47,8 @@ const ASK_USER_READ_TIMEOUT_SECS: u64 = 3615;
 /// `<db_dir>/engine-exec.sock` (e.g. `~/.local/share/loop/engine-exec.sock`),
 /// overridable via `LOOP_ENGINE_EXEC_SOCKET`.
 pub fn socket_path_for_db(db_path: &Path) -> PathBuf {
-    if let Some(override_path) = std::env::var_os("LOOP_ENGINE_EXEC_SOCKET")
-        .filter(|v| !v.is_empty())
+    if let Some(override_path) =
+        std::env::var_os("LOOP_ENGINE_EXEC_SOCKET").filter(|v| !v.is_empty())
     {
         return PathBuf::from(override_path);
     }
@@ -273,7 +273,8 @@ fn write_response(writer: &mut UnixStream, outcome: Result<Value>) -> std::io::R
         Ok(result) => json!({"ok": true, "result": result}),
         Err(error) => json!({"ok": false, "error": error}),
     };
-    let mut bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"ENCODE_FAILED\"}".to_vec());
+    let mut bytes = serde_json::to_vec(&payload)
+        .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"ENCODE_FAILED\"}".to_vec());
     bytes.push(b'\n');
     writer.write_all(&bytes)?;
     writer.flush()
@@ -315,6 +316,7 @@ fn dispatch_with_memory_root(
         "loop_cruise_run" => cruise_run(mem_root, arguments),
         "loop_cruise_config" => cruise_config(mem_root, arguments),
         "loop_cruise_decide" => cruise_decide(mem_root, arguments),
+        "loop_routing_policy" => routing_policy_update(mem_root, arguments),
         _ => Err("TOOL_NOT_FOUND".into()),
     }
 }
@@ -322,7 +324,8 @@ fn dispatch_with_memory_root(
 fn exec_cmd(shell: &Arc<shell_exec::Manager>, arguments: &Value) -> Result<Value> {
     let command = required_str(arguments, "command")?.to_owned();
     let cwd = optional_str(arguments, "cwd")?;
-    let timeout_ms = optional_u64(arguments, "timeout_ms")?.unwrap_or(shell_exec::DEFAULT_TIMEOUT_MS);
+    let timeout_ms =
+        optional_u64(arguments, "timeout_ms")?.unwrap_or(shell_exec::DEFAULT_TIMEOUT_MS);
     if !(100..=shell_exec::MAX_TIMEOUT_MS).contains(&timeout_ms) {
         return Err("TIMEOUT_MS_INVALID".into());
     }
@@ -344,7 +347,8 @@ fn exec_read(shell: &Arc<shell_exec::Manager>, arguments: &Value) -> Result<Valu
     if wait_ms > shell_exec::MAX_READ_WAIT_MS {
         return Err("WAIT_MS_INVALID".into());
     }
-    let max_bytes = optional_usize(arguments, "max_bytes")?.unwrap_or(shell_exec::DEFAULT_READ_MAX_BYTES);
+    let max_bytes =
+        optional_usize(arguments, "max_bytes")?.unwrap_or(shell_exec::DEFAULT_READ_MAX_BYTES);
     if !(256..=shell_exec::MAX_READ_BYTES).contains(&max_bytes) {
         return Err("MAX_BYTES_INVALID".into());
     }
@@ -437,7 +441,9 @@ fn memory_read(root: &Path, arguments: &Value) -> Result<Value> {
     let project = optional_str(arguments, "project")?;
     let bucket = optional_str(arguments, "bucket")?;
     let query = optional_str(arguments, "query")?;
-    let limit = optional_usize(arguments, "limit")?.unwrap_or(20).clamp(1, 100);
+    let limit = optional_usize(arguments, "limit")?
+        .unwrap_or(20)
+        .clamp(1, 100);
     let include_deleted = optional_bool(arguments, "include_deleted")?.unwrap_or(false);
     Ok(memory::read_summary_json_with_options(
         root,
@@ -533,10 +539,12 @@ fn memory_restore(root: &Path, arguments: &Value) -> Result<Value> {
 fn memory_prompt_preview(root: &Path, arguments: &Value) -> Result<Value> {
     let project = optional_str(arguments, "project")?;
     let query = optional_str(arguments, "query")?;
-    let max_chars = optional_usize(arguments, "max_chars")?
-        .unwrap_or(memory::DEFAULT_PROMPT_MEMORY_CHARS);
+    let max_chars =
+        optional_usize(arguments, "max_chars")?.unwrap_or(memory::DEFAULT_PROMPT_MEMORY_CHARS);
     Ok(match query.as_deref() {
-        Some(q) => memory::render_prompt_preview_with_query(root, project.as_deref(), Some(q), max_chars),
+        Some(q) => {
+            memory::render_prompt_preview_with_query(root, project.as_deref(), Some(q), max_chars)
+        }
         None => memory::render_prompt_preview(root, project.as_deref(), max_chars),
     })
 }
@@ -624,13 +632,8 @@ fn cruise_run(mem_root: &Path, arguments: &Value) -> Result<Value> {
         .map(Path::to_path_buf)
         .unwrap_or_else(cruise::cruise_dir);
     let capsules_root = capsules::capsules_root_for_memory_root(mem_root);
-    let outcome = cruise::run_cruise_for_capsule(
-        &cruise_root,
-        &capsules_root,
-        mem_root,
-        &capsule_id,
-        &[],
-    )?;
+    let outcome =
+        cruise::run_cruise_for_capsule(&cruise_root, &capsules_root, mem_root, &capsule_id, &[])?;
     serde_json::to_value(outcome).map_err(|e| format!("CRUISE_ENCODE:{e}"))
 }
 
@@ -645,6 +648,15 @@ fn cruise_config(mem_root: &Path, arguments: &Value) -> Result<Value> {
     cruise::save_config(&cruise_root, &cfg)?;
     let snap = cruise::get_cruise_state(&cruise_root, None)?;
     serde_json::to_value(snap).map_err(|e| format!("CRUISE_ENCODE:{e}"))
+}
+
+fn routing_policy_update(mem_root: &Path, arguments: &Value) -> Result<Value> {
+    let policy: crate::engine::routing_policy::RoutingPolicy =
+        serde_json::from_value(arguments.clone())
+            .map_err(|_| "ROUTING_POLICY_INVALID".to_string())?;
+    let dir = crate::engine::routing_policy::policy_dir_for_memory_root(mem_root);
+    let saved = crate::engine::routing_policy::save_policy(&dir, policy)?;
+    serde_json::to_value(saved).map_err(|e| format!("ROUTING_POLICY_ENCODE:{e}"))
 }
 
 fn cruise_decide(mem_root: &Path, arguments: &Value) -> Result<Value> {
@@ -828,7 +840,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(preview["active_count"], 1);
-        assert!(preview["rendered_text"].as_str().unwrap().contains("flock + LWW"));
+        assert!(
+            preview["rendered_text"]
+                .as_str()
+                .unwrap()
+                .contains("flock + LWW")
+        );
 
         let deleted = dispatch_with_memory_root(
             &shell,

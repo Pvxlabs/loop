@@ -200,12 +200,10 @@ impl Manager {
         });
 
         let log_writer = Arc::new(Mutex::new(log_file));
-        let out_handle = stdout_pipe.map(|pipe| {
-            spawn_stream_reader(pipe, session.clone(), log_writer.clone(), true)
-        });
-        let err_handle = stderr_pipe.map(|pipe| {
-            spawn_stream_reader(pipe, session.clone(), log_writer.clone(), false)
-        });
+        let out_handle = stdout_pipe
+            .map(|pipe| spawn_stream_reader(pipe, session.clone(), log_writer.clone(), true));
+        let err_handle = stderr_pipe
+            .map(|pipe| spawn_stream_reader(pipe, session.clone(), log_writer.clone(), false));
         spawn_reaper(child, session.clone(), out_handle, err_handle);
 
         {
@@ -428,12 +426,7 @@ impl Manager {
         }))
     }
 
-    fn stop_persisted(
-        &self,
-        exec_id: &str,
-        signal_name: &str,
-        signal: Signal,
-    ) -> Result<Value> {
+    fn stop_persisted(&self, exec_id: &str, signal_name: &str, signal: Signal) -> Result<Value> {
         let meta_path = self
             .meta_path_for(exec_id)
             .ok_or_else(|| "EXEC_NOT_FOUND".to_owned())?;
@@ -601,10 +594,7 @@ fn wait_for_finish(session: &ExecSession, timeout: Duration) -> bool {
 
 fn read_log_slice(path: &Path, cursor: usize, max_bytes: usize) -> Result<(Vec<u8>, usize)> {
     let mut file = File::open(path).map_err(|_| "EXEC_LOG_READ_FAILED")?;
-    let len = file
-        .metadata()
-        .map(|meta| meta.len() as usize)
-        .unwrap_or(0);
+    let len = file.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
     let start = cursor.min(len);
     file.seek(SeekFrom::Start(start as u64))
         .map_err(|_| "EXEC_LOG_READ_FAILED")?;
@@ -622,12 +612,9 @@ fn evict_old_finished(map: &mut HashMap<String, Arc<ExecSession>>) {
         .iter()
         .filter_map(|(id, session)| {
             let guard = session.state.lock().ok()?;
-            guard.finished.then(|| {
-                (
-                    id.clone(),
-                    guard.finished_at.unwrap_or(session.started_at),
-                )
-            })
+            guard
+                .finished
+                .then(|| (id.clone(), guard.finished_at.unwrap_or(session.started_at)))
         })
         .collect();
     if finished.len() < MAX_RETAINED_SESSIONS {
@@ -801,7 +788,12 @@ mod tests {
         // `loop-mcp` stdio process or daemon reconnect) reads and stops `exec_id`.
         let manager_b = Manager::new(log_dir, default_child_path());
         let chunk = manager_b.read(&exec_id, 0, 500, 4096).unwrap();
-        assert!(chunk["output"].as_str().unwrap().contains("persisted-hello"));
+        assert!(
+            chunk["output"]
+                .as_str()
+                .unwrap()
+                .contains("persisted-hello")
+        );
 
         let stopped = manager_b.stop(&exec_id, "SIGTERM").unwrap();
         assert_eq!(stopped["delivered"], true);

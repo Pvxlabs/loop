@@ -29,8 +29,8 @@ pub fn capture_git_snapshot(cwd: &Path) -> GitSnapshot {
     if sha.is_none() {
         return GitSnapshot::default();
     }
-    let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .filter(|value| value != "HEAD");
+    let branch =
+        git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|value| value != "HEAD");
     let dirty = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -222,10 +222,7 @@ pub fn extract_metric(metrics_json: Option<&str>, key: &str) -> Option<f64> {
         return Some(v);
     }
     let needle = key.trim().to_ascii_lowercase();
-    if let Some((_, &v)) = flat
-        .iter()
-        .find(|(k, _)| k.to_ascii_lowercase() == needle)
-    {
+    if let Some((_, &v)) = flat.iter().find(|(k, _)| k.to_ascii_lowercase() == needle) {
         return Some(v);
     }
     let suffix = format!(".{needle}");
@@ -464,7 +461,13 @@ pub fn render_compare_markdown(a: &model::ExperimentRow, b: &model::ExperimentRo
                 .as_f64()
                 .map(|v| format_signed_delta(key, v))
                 .unwrap_or_else(|| "-".to_owned());
-            out.push_str(&format!("| `{}` | {} | {} | {} |\n", escape_md(key), va, vb, vd));
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} |\n",
+                escape_md(key),
+                va,
+                vb,
+                vd
+            ));
         }
     }
     out
@@ -504,10 +507,9 @@ fn pick_summary_metric_columns(
         if cols.len() >= 4 {
             break;
         }
-        if let Some(found) = seen_keys
-            .iter()
-            .find(|k| k.eq_ignore_ascii_case(pref) || k.to_ascii_lowercase().ends_with(&format!(".{pref}")))
-            && !cols.contains(found)
+        if let Some(found) = seen_keys.iter().find(|k| {
+            k.eq_ignore_ascii_case(pref) || k.to_ascii_lowercase().ends_with(&format!(".{pref}"))
+        }) && !cols.contains(found)
         {
             cols.push(found.clone());
         }
@@ -945,7 +947,10 @@ mod tests {
     fn extracts_flat_and_nested_metrics() {
         let json = r#"{"net_bp": 0.42, "lat_2_5ms": {"boot_p05": -0.02, "inflight_pct": 8.1}}"#;
         assert_eq!(extract_metric(Some(json), "net_bp"), Some(0.42));
-        assert_eq!(extract_metric(Some(json), "lat_2_5ms.boot_p05"), Some(-0.02));
+        assert_eq!(
+            extract_metric(Some(json), "lat_2_5ms.boot_p05"),
+            Some(-0.02)
+        );
         assert_eq!(extract_metric(Some(json), "inflight_pct"), Some(8.1));
         assert_eq!(extract_metric(Some(json), "missing"), None);
     }
@@ -1045,20 +1050,40 @@ tag = "regime-x"
 
     #[test]
     fn experiment_classifier_filters_build_and_shell_noise() {
-        assert!(!is_experiment_command("cargo", "cargo build --release -p hft-replay", None));
-        assert!(!is_experiment_command("cargo", "cargo test --lib leadmm", None));
-        assert!(!is_experiment_command("rustc", "/usr/bin/rustc --crate-name hft_replay", None));
+        assert!(!is_experiment_command(
+            "cargo",
+            "cargo build --release -p hft-replay",
+            None
+        ));
+        assert!(!is_experiment_command(
+            "cargo",
+            "cargo test --lib leadmm",
+            None
+        ));
+        assert!(!is_experiment_command(
+            "rustc",
+            "/usr/bin/rustc --crate-name hft_replay",
+            None
+        ));
         assert!(!is_experiment_command("jq", "jq . metrics.json", None));
         assert!(!is_experiment_command("pi", "pi --model gemini", None));
-        assert!(is_experiment_command("hft-replay", "hft-replay --leadmm --symbol MU", None));
+        assert!(is_experiment_command(
+            "hft-replay",
+            "hft-replay --leadmm --symbol MU",
+            None
+        ));
         assert!(is_experiment_command(
             "custom",
             "python3 scripts/run.py",
             Some(r#"{"kind":"experiment"}"#)
         ));
-        assert_eq!(infer_strategy_tag("cargo", "cargo build -p leadmm", "/work/dev/orion-hft"), None);
         assert_eq!(
-            infer_strategy_tag("hft-replay", "hft-replay --leadmm", "/work/dev/orion-hft").as_deref(),
+            infer_strategy_tag("cargo", "cargo build -p leadmm", "/work/dev/orion-hft"),
+            None
+        );
+        assert_eq!(
+            infer_strategy_tag("hft-replay", "hft-replay --leadmm", "/work/dev/orion-hft")
+                .as_deref(),
             Some("leadmm")
         );
     }

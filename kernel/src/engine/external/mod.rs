@@ -440,10 +440,7 @@ fn observe_post_completion_tmux(
             .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
             .and_then(|dt| u64::try_from(dt.timestamp()).ok())
             .unwrap_or(0);
-        let has_user_input = poll
-            .events
-            .iter()
-            .any(|event| event.kind == "user.message");
+        let has_user_input = poll.events.iter().any(|event| event.kind == "user.message");
         let is_running = match row.provider.as_str() {
             "agy" => {
                 let summary = tailers
@@ -458,11 +455,9 @@ fn observe_post_completion_tmux(
                         && s.status.eq_ignore_ascii_case("CASCADE_RUN_STATUS_IDLE")
                         && poll.activity != agy::Activity::ToolCall
                     {
-                        let newest = s.last_modified_unix.max(
-                            poll.last_event_unix
-                                .map(|value| value as i64)
-                                .unwrap_or(0),
-                        );
+                        let newest = s
+                            .last_modified_unix
+                            .max(poll.last_event_unix.map(|value| value as i64).unwrap_or(0));
                         let age = (now_unix as i64).saturating_sub(newest);
                         if age >= 3 {
                             false
@@ -489,10 +484,8 @@ fn observe_post_completion_tmux(
                 if row.state == model::TASK_RUNNING {
                     poll.stage == model::TASK_RUNNING
                 } else {
-                    let has_meaningful_event = poll
-                        .events
-                        .iter()
-                        .any(|event| event.kind != "system.event");
+                    let has_meaningful_event =
+                        poll.events.iter().any(|event| event.kind != "system.event");
                     poll.grew && has_meaningful_event && poll.stage == model::TASK_RUNNING
                 }
             }

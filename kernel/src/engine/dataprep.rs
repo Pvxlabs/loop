@@ -356,35 +356,32 @@ pub fn resolve_window(
     req: &DataPrepRunRequest,
     now_utc: chrono::DateTime<Utc>,
 ) -> Result<(String, String, String), String> {
-    let (start_utc, end_utc) =
-        if let (Some(s), Some(e)) = (req.start_utc.as_deref(), req.end_utc.as_deref()) {
-            let s_dt = chrono::DateTime::parse_from_rfc3339(s.trim())
-                .map_err(|_| "INVALID_WINDOW_START".to_string())?;
-            let e_dt = chrono::DateTime::parse_from_rfc3339(e.trim())
-                .map_err(|_| "INVALID_WINDOW_END".to_string())?;
-            if e_dt <= s_dt {
-                return Err("INVALID_WINDOW_RANGE".to_string());
-            }
-            (
-                s_dt.with_timezone(&Utc).to_rfc3339(),
-                e_dt.with_timezone(&Utc).to_rfc3339(),
-            )
-        } else {
-            let target_date = match req.date_utc.as_deref().map(str::trim) {
-                None | Some("") | Some("yesterday") => {
-                    now_utc.date_naive() - ChronoDuration::days(1)
-                }
-                Some("today") => now_utc.date_naive(),
-                Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-                    .map_err(|_| "INVALID_DATE_UTC".to_string())?,
-            };
-            let next_date = target_date + ChronoDuration::days(1);
-            let start_dt = Utc
-                .from_utc_datetime(&target_date.and_hms_opt(0, 0, 0).unwrap());
-            let end_dt = Utc
-                .from_utc_datetime(&next_date.and_hms_opt(0, 0, 0).unwrap());
-            (start_dt.to_rfc3339(), end_dt.to_rfc3339())
+    let (start_utc, end_utc) = if let (Some(s), Some(e)) =
+        (req.start_utc.as_deref(), req.end_utc.as_deref())
+    {
+        let s_dt = chrono::DateTime::parse_from_rfc3339(s.trim())
+            .map_err(|_| "INVALID_WINDOW_START".to_string())?;
+        let e_dt = chrono::DateTime::parse_from_rfc3339(e.trim())
+            .map_err(|_| "INVALID_WINDOW_END".to_string())?;
+        if e_dt <= s_dt {
+            return Err("INVALID_WINDOW_RANGE".to_string());
+        }
+        (
+            s_dt.with_timezone(&Utc).to_rfc3339(),
+            e_dt.with_timezone(&Utc).to_rfc3339(),
+        )
+    } else {
+        let target_date = match req.date_utc.as_deref().map(str::trim) {
+            None | Some("") | Some("yesterday") => now_utc.date_naive() - ChronoDuration::days(1),
+            Some("today") => now_utc.date_naive(),
+            Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map_err(|_| "INVALID_DATE_UTC".to_string())?,
         };
+        let next_date = target_date + ChronoDuration::days(1);
+        let start_dt = Utc.from_utc_datetime(&target_date.and_hms_opt(0, 0, 0).unwrap());
+        let end_dt = Utc.from_utc_datetime(&next_date.and_hms_opt(0, 0, 0).unwrap());
+        (start_dt.to_rfc3339(), end_dt.to_rfc3339())
+    };
 
     let dataset_id = match req.dataset_id.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => validate_dataset_id(raw)?,
@@ -458,9 +455,7 @@ fn probe_cold_sync(cold_dir: &Path) -> ColdSyncStatus {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let date_str = name.strip_suffix(".tar.zst").unwrap_or(&name);
-                if date_str.len() == 10
-                    && NaiveDate::parse_from_str(date_str, "%Y-%m-%d").is_ok()
-                {
+                if date_str.len() == 10 && NaiveDate::parse_from_str(date_str, "%Y-%m-%d").is_ok() {
                     let is_dir = entry.path().is_dir();
                     dates.push((date_str.to_string(), entry.path(), is_dir));
                 }
@@ -611,7 +606,11 @@ fn scan_hot_datasets(hot_dir: &Path) -> Vec<HotDatasetInfo> {
         let bytes = qa_json
             .as_ref()
             .and_then(|v| v["bytes"].as_u64())
-            .or_else(|| manifest_json.as_ref().and_then(|v| v["total_bytes"].as_u64()));
+            .or_else(|| {
+                manifest_json
+                    .as_ref()
+                    .and_then(|v| v["total_bytes"].as_u64())
+            });
         let unreadable = qa_json.as_ref().and_then(|v| v["unreadable"].as_u64());
         let generated_at_utc = qa_json
             .as_ref()
@@ -747,7 +746,10 @@ fn install_systemd_daily_timer(sched: &DataPrepSchedule) -> Result<(), String> {
     fs::create_dir_all(&unit_dir).map_err(|e| format!("SYSTEMD_DIR_CREATE_FAILED: {e}"))?;
 
     let port = std::env::var("LOOP_ENGINE_PORT").unwrap_or_else(|_| "18788".to_string());
-    let endpoint = format!("{}://{}:{}/v1/flywheel/dataprep/run", "http", "127.0.0.1", port);
+    let endpoint = format!(
+        "{}://{}:{}/v1/flywheel/dataprep/run",
+        "http", "127.0.0.1", port
+    );
     let payload = serde_json::json!({
         "dataset_id": CANONICAL_DATASET_ID,
         "date_utc": "yesterday",
@@ -805,7 +807,11 @@ fn install_systemd_daily_timer(sched: &DataPrepSchedule) -> Result<(), String> {
     Ok(())
 }
 
-fn initial_steps(include_parquet: bool, include_tape: bool, is_canonical: bool) -> Vec<DataPrepStep> {
+fn initial_steps(
+    include_parquet: bool,
+    include_tape: bool,
+    is_canonical: bool,
+) -> Vec<DataPrepStep> {
     let mk = |key: &str, label: &str, enabled: bool| DataPrepStep {
         key: key.to_string(),
         label: label.to_string(),
@@ -834,10 +840,7 @@ fn initial_steps(include_parquet: bool, include_tape: bool, is_canonical: bool) 
     steps
 }
 
-pub fn start_run(
-    data_dir: &Path,
-    req: DataPrepRunRequest,
-) -> Result<DataPrepSnapshot, String> {
+pub fn start_run(data_dir: &Path, req: DataPrepRunRequest) -> Result<DataPrepSnapshot, String> {
     let recorder_bin =
         resolve_bin("orion-mkt-recorder").ok_or_else(|| "RECORDER_BIN_NOT_FOUND".to_string())?;
     let c_root = cold_root();
@@ -849,7 +852,9 @@ pub fn start_run(
     let now_utc = chrono::DateTime::<Utc>::from(std::time::SystemTime::now());
     let (dataset_id, start_utc, end_utc) = resolve_window(&req, now_utc)?;
     let sched_defaults = load_schedule_file(data_dir);
-    let include_parquet = req.include_parquet.unwrap_or(sched_defaults.include_parquet);
+    let include_parquet = req
+        .include_parquet
+        .unwrap_or(sched_defaults.include_parquet);
     let include_tape = req.include_tape.unwrap_or(sched_defaults.include_tape);
     let replay_bin = resolve_bin("hft-replay");
     if include_tape && replay_bin.is_none() {
@@ -898,14 +903,7 @@ pub fn start_run(
 
     let bg_dir = data_dir.to_path_buf();
     std::thread::spawn(move || {
-        execute_pipeline_bg(
-            bg_dir,
-            run,
-            recorder_bin,
-            replay_bin,
-            c_root,
-            h_root,
-        );
+        execute_pipeline_bg(bg_dir, run, recorder_bin, replay_bin, c_root, h_root);
     });
 
     Ok(get_snapshot(data_dir))
@@ -1080,12 +1078,10 @@ fn merge_tree_hardlink(src: &Path, dst: &Path) -> Result<(u64, u64), String> {
     if !src.exists() {
         return Ok((0, 0));
     }
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
     let mut files = 0u64;
     let mut bytes = 0u64;
-    let entries = fs::read_dir(src)
-        .map_err(|e| format!("read dir {}: {e}", src.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("read entry {}: {e}", src.display()))?;
         let name = entry.file_name();
@@ -1262,7 +1258,8 @@ fn write_canonical_manifest(canonical_root: &Path) -> Result<(), String> {
     let raw_bytes = scan_tree_dates_and_bytes(&canonical_root.join("raw"), &mut raw_dates);
 
     let mut parquet_dates = BTreeSet::new();
-    let parquet_bytes = scan_tree_dates_and_bytes(&canonical_root.join("parquet"), &mut parquet_dates);
+    let parquet_bytes =
+        scan_tree_dates_and_bytes(&canonical_root.join("parquet"), &mut parquet_dates);
 
     let mut tape_dates = BTreeSet::new();
     let tape_bytes = scan_tree_dates_and_bytes(&canonical_root.join("tape"), &mut tape_dates);
@@ -1305,8 +1302,8 @@ fn write_canonical_manifest(canonical_root: &Path) -> Result<(), String> {
     });
 
     let tmp = canonical_root.join(format!(".manifest.json.tmp.{}", std::process::id()));
-    let body = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("serialize manifest: {e}"))?;
+    let body =
+        serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
     fs::write(&tmp, body).map_err(|e| format!("write manifest: {e}"))?;
     fs::rename(&tmp, canonical_root.join("manifest.json"))
         .map_err(|e| format!("rename manifest: {e}"))
@@ -1339,19 +1336,14 @@ fn merge_and_prune_canonical(
     total_bytes += b;
 
     if include_parquet {
-        let (f, b) = merge_tree_hardlink(
-            &stage_root.join("parquet"),
-            &canonical_root.join("parquet"),
-        )?;
+        let (f, b) =
+            merge_tree_hardlink(&stage_root.join("parquet"), &canonical_root.join("parquet"))?;
         total_files += f;
         total_bytes += b;
     }
 
     if include_tape {
-        let (f, b) = merge_tree_hardlink(
-            &stage_root.join("tape"),
-            &canonical_root.join("tape"),
-        )?;
+        let (f, b) = merge_tree_hardlink(&stage_root.join("tape"), &canonical_root.join("tape"))?;
         total_files += f;
         total_bytes += b;
     }
@@ -1462,7 +1454,12 @@ fn execute_pipeline_bg(
         stage_cmd.arg("--symbols-file").arg(sf);
     }
     if let Err(err) = run_step_cmd(&data_dir, "stage", stage_cmd, run_started) {
-        finalize_active_run(&data_dir, "failed", Some(err), run_started.elapsed().as_secs());
+        finalize_active_run(
+            &data_dir,
+            "failed",
+            Some(err),
+            run_started.elapsed().as_secs(),
+        );
         return;
     }
 
@@ -1481,7 +1478,12 @@ fn execute_pipeline_bg(
         gaps_cmd.arg("--gaps").arg(&cold_gaps);
     }
     if let Err(err) = run_step_cmd(&data_dir, "gaps", gaps_cmd, run_started) {
-        finalize_active_run(&data_dir, "failed", Some(err), run_started.elapsed().as_secs());
+        finalize_active_run(
+            &data_dir,
+            "failed",
+            Some(err),
+            run_started.elapsed().as_secs(),
+        );
         return;
     }
 
@@ -1497,7 +1499,12 @@ fn execute_pipeline_bg(
             .arg(&parquet_dir)
             .args(["--threads", &run.threads.to_string()]);
         if let Err(err) = run_step_cmd(&data_dir, "convert", convert_cmd, run_started) {
-            finalize_active_run(&data_dir, "failed", Some(err), run_started.elapsed().as_secs());
+            finalize_active_run(
+                &data_dir,
+                "failed",
+                Some(err),
+                run_started.elapsed().as_secs(),
+            );
             return;
         }
     }
@@ -1512,7 +1519,12 @@ fn execute_pipeline_bg(
         .arg("--out")
         .arg(&qa_out);
     if let Err(err) = run_step_cmd(&data_dir, "qa", qa_cmd, run_started) {
-        finalize_active_run(&data_dir, "failed", Some(err), run_started.elapsed().as_secs());
+        finalize_active_run(
+            &data_dir,
+            "failed",
+            Some(err),
+            run_started.elapsed().as_secs(),
+        );
         return;
     }
 
@@ -1529,7 +1541,12 @@ fn execute_pipeline_bg(
         .arg("--gaps-window")
         .arg(&gaps_out);
     if let Err(err) = run_step_cmd(&data_dir, "seal", seal_cmd, run_started) {
-        finalize_active_run(&data_dir, "failed", Some(err), run_started.elapsed().as_secs());
+        finalize_active_run(
+            &data_dir,
+            "failed",
+            Some(err),
+            run_started.elapsed().as_secs(),
+        );
         return;
     }
 
@@ -1584,12 +1601,22 @@ fn execute_pipeline_bg(
                 today_utc,
             )
         }) {
-            finalize_active_run(&data_dir, "failed", Some(err), run_started.elapsed().as_secs());
+            finalize_active_run(
+                &data_dir,
+                "failed",
+                Some(err),
+                run_started.elapsed().as_secs(),
+            );
             return;
         }
     }
 
-    finalize_active_run(&data_dir, "completed", None, run_started.elapsed().as_secs());
+    finalize_active_run(
+        &data_dir,
+        "completed",
+        None,
+        run_started.elapsed().as_secs(),
+    );
 }
 
 #[cfg(test)]
@@ -1605,7 +1632,10 @@ mod tests {
         assert!(validate_utc_hhmm("12:60").is_err());
 
         assert_eq!(validate_dataset_id("canonical").unwrap(), "canonical");
-        assert_eq!(validate_dataset_id("daily-20261210").unwrap(), "daily-20261210");
+        assert_eq!(
+            validate_dataset_id("daily-20261210").unwrap(),
+            "daily-20261210"
+        );
         assert!(validate_dataset_id("../escape").is_err());
         assert!(validate_dataset_id("bad/slash").is_err());
         assert!(validate_dataset_id("").is_err());
@@ -1668,7 +1698,8 @@ mod tests {
         // Pre-populate an expired raw date (2026-11-25, >7d), a 10d-old raw date (2026-12-02,
         // now expired under 7d raw TTL), and a recent raw date (2026-12-09, 3d).
         let old_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-11-25");
-        let expired_10d_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-02");
+        let expired_10d_raw =
+            hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-02");
         let keep_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-09");
         fs::create_dir_all(&old_raw).unwrap();
         fs::create_dir_all(&expired_10d_raw).unwrap();
@@ -1720,27 +1751,48 @@ mod tests {
         fs::write(staged_meta.join("QA.json"), r#"{"files":1,"rows":10}"#).unwrap();
 
         let today = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
-        let msg = merge_and_prune_canonical(
-            hot,
-            &stage,
-            "2026-12-11T00:00:00+00:00",
-            true,
-            true,
-            today,
-        )
-        .unwrap();
+        let msg =
+            merge_and_prune_canonical(hot, &stage, "2026-12-11T00:00:00+00:00", true, true, today)
+                .unwrap();
         assert!(msg.contains("canonical/2026-12-11"));
         assert!(!old_raw.exists(), "expired (>7d) raw date should be pruned");
-        assert!(!expired_10d_raw.exists(), "10d raw date should be pruned under 7d TTL");
+        assert!(
+            !expired_10d_raw.exists(),
+            "10d raw date should be pruned under 7d TTL"
+        );
         assert!(keep_raw.exists(), "within-7d raw date (3d) should remain");
-        assert!(!old_pq.exists(), "expired (>14d) parquet date should be pruned");
-        assert!(keep_pq.exists(), "at-cutoff (14d) parquet date should remain");
-        assert!(!old_tape.exists(), "expired (>14d) tape date should be pruned");
-        assert!(keep_tape.exists(), "at-cutoff (14d) tape date should remain");
-        assert!(!stale_scratch.exists(), "expired (>5d) scratch entry should be pruned");
-        assert!(fresh_scratch.exists(), "within-5d scratch entry (4d) should remain");
-        assert!(hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-11/00.bin").is_file());
-        assert!(hot.join("canonical/parquet/2026-12-11/data.parquet").is_file());
+        assert!(
+            !old_pq.exists(),
+            "expired (>14d) parquet date should be pruned"
+        );
+        assert!(
+            keep_pq.exists(),
+            "at-cutoff (14d) parquet date should remain"
+        );
+        assert!(
+            !old_tape.exists(),
+            "expired (>14d) tape date should be pruned"
+        );
+        assert!(
+            keep_tape.exists(),
+            "at-cutoff (14d) tape date should remain"
+        );
+        assert!(
+            !stale_scratch.exists(),
+            "expired (>5d) scratch entry should be pruned"
+        );
+        assert!(
+            fresh_scratch.exists(),
+            "within-5d scratch entry (4d) should remain"
+        );
+        assert!(
+            hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-11/00.bin")
+                .is_file()
+        );
+        assert!(
+            hot.join("canonical/parquet/2026-12-11/data.parquet")
+                .is_file()
+        );
         assert!(hot.join("canonical/tape/2026-12-11/BTC.tape").is_file());
         assert!(hot.join("canonical/meta/2026-12-11/_SEALED").is_file());
         let manifest_path = hot.join("canonical/manifest.json");

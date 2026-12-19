@@ -252,11 +252,7 @@ fn short_host_token(raw: &str) -> String {
         .to_owned()
 }
 
-fn resolve_local_node_id(
-    explicit: Option<&str>,
-    local_host: &str,
-    nodes: &[NodeSpec],
-) -> String {
+fn resolve_local_node_id(explicit: Option<&str>, local_host: &str, nodes: &[NodeSpec]) -> String {
     if let Some(exp) = explicit
         && let Some(matched) = match_node_spec(exp, nodes)
     {
@@ -749,9 +745,7 @@ impl PeerPool {
             .unwrap_or(false);
         let payload = if let Some(structured) = result.get("structuredContent") {
             structured.clone()
-        } else if let Some(text) = result
-            .pointer("/content/0/text")
-            .and_then(Value::as_str)
+        } else if let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str)
             && let Ok(parsed) = serde_json::from_str::<Value>(text)
         {
             parsed
@@ -904,6 +898,7 @@ impl Router {
                 "loop_cruise_list" => self.aggregate_cruise_list(surface, &clean_args),
                 "loop_cruise_config" => self.broadcast_cruise_config(surface, &clean_args),
                 "loop_cruise_decide" => self.federated_cruise_decide(surface, &clean_args),
+                "loop_routing_policy" => self.broadcast_routing_policy(surface, &clean_args),
                 _ => Err("NODE_ALL_UNSUPPORTED_FOR_TOOL".into()),
             },
             TargetMode::Node(target_id) => {
@@ -924,7 +919,10 @@ impl Router {
         if raw.is_null() {
             return Ok(TargetMode::Implicit);
         }
-        let text = raw.as_str().ok_or_else(|| "NODE_INVALID".to_owned())?.trim();
+        let text = raw
+            .as_str()
+            .ok_or_else(|| "NODE_INVALID".to_owned())?
+            .trim();
         if text.is_empty() {
             return Ok(TargetMode::Implicit);
         }
@@ -1442,10 +1440,7 @@ impl Router {
                     }
                 }
                 Err(code) => {
-                    nodes_status.insert(
-                        node_id,
-                        json!({ "online": false, "error_code": code }),
-                    );
+                    nodes_status.insert(node_id, json!({ "online": false, "error_code": code }));
                 }
             }
         }
@@ -1571,6 +1566,12 @@ impl Router {
             obj.insert("config".into(), local_snap["config"].clone());
         }
         Ok(merged)
+    }
+
+    fn broadcast_routing_policy(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {
+        let local_saved = surface.invoke_local("loop_routing_policy", clean_args)?;
+        let _ = self.fanout_call_all("loop_routing_policy", &local_saved);
+        Ok(local_saved)
     }
 
     fn federated_cruise_decide(&self, surface: &Surface, clean_args: &Value) -> Result<Value> {

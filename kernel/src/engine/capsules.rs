@@ -90,9 +90,9 @@ impl CapsuleOrigin {
 pub const MAX_CAPSULE_PREFERENCES: usize = 20;
 pub const MAX_CAPSULE_SKILLS: usize = 6;
 pub const MAX_SKILL_TITLE_CHARS: usize = 36;
-pub const MAX_SKILL_BODY_CHARS: usize = 120;
+pub const MAX_SKILL_BODY_CHARS: usize = 240;
 pub const MAX_INJECTED_SKILLS_PER_PROMPT: usize = 4;
-pub const MAX_INJECTED_SKILLS_CHARS: usize = 700;
+pub const MAX_INJECTED_SKILLS_CHARS: usize = 1000;
 pub const SKILL_DECAY_DAYS: i64 = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,7 +1042,14 @@ pub fn resolve_capsule_for_prompt(
     workspace: Option<&Path>,
     allow_jev: bool,
 ) -> Result<CapsuleResolution> {
-    resolve_capsule_internal(capsules_root, capsule_id, prompt, workspace, allow_jev, true)
+    resolve_capsule_internal(
+        capsules_root,
+        capsule_id,
+        prompt,
+        workspace,
+        allow_jev,
+        true,
+    )
 }
 
 /// Resolve a candidate Memory Capsule for direct skill learning without prematurely
@@ -1055,7 +1062,14 @@ pub fn resolve_capsule_for_learning(
     workspace: Option<&Path>,
     allow_jev: bool,
 ) -> Result<CapsuleResolution> {
-    resolve_capsule_internal(capsules_root, capsule_id, prompt, workspace, allow_jev, false)
+    resolve_capsule_internal(
+        capsules_root,
+        capsule_id,
+        prompt,
+        workspace,
+        allow_jev,
+        false,
+    )
 }
 
 fn resolve_capsule_internal(
@@ -1659,6 +1673,63 @@ pub fn render_capsule_block_for_prompt(
     current_workspace_has_facts: bool,
     prompt: Option<&str>,
 ) -> (String, Vec<String>) {
+    render_capsule_block_for_prompt_with_provider(
+        capsule,
+        current_workspace,
+        known_workspaces,
+        current_workspace_has_facts,
+        prompt,
+        None,
+    )
+}
+
+fn adapt_skill_for_provider(skill: &CapsuleSkill, provider: Option<&str>) -> Option<CapsuleSkill> {
+    let is_non_pi = provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some_and(|p| !p.eq_ignore_ascii_case("pi"));
+    if !is_non_pi {
+        return Some(skill.clone());
+    }
+    let has_pi_only = |text: &str| {
+        let low = text.to_ascii_lowercase();
+        low.contains("inspect_artifact") || low.contains("codemode") || low.contains("loop-pi-kit")
+    };
+    if !has_pi_only(&skill.title) && !has_pi_only(&skill.body) {
+        return Some(skill.clone());
+    }
+    let kept_clauses: Vec<&str> = skill
+        .body
+        .split(['；', ';'])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty() && !has_pi_only(clause))
+        .collect();
+    if kept_clauses.is_empty() {
+        return None;
+    }
+    let cleaned_title = skill
+        .title
+        .replace("（loop-pi-kit）", "")
+        .replace("(loop-pi-kit)", "")
+        .replace("Pi 套件与", "")
+        .trim()
+        .to_owned();
+    let mut adapted = skill.clone();
+    if !cleaned_title.is_empty() {
+        adapted.title = cleaned_title;
+    }
+    adapted.body = kept_clauses.join("；");
+    Some(adapted)
+}
+
+pub fn render_capsule_block_for_prompt_with_provider(
+    capsule: &MemoryCapsule,
+    current_workspace: Option<&Path>,
+    known_workspaces: &[WorkspaceMemoryRow],
+    current_workspace_has_facts: bool,
+    prompt: Option<&str>,
+    provider: Option<&str>,
+) -> (String, Vec<String>) {
     let mut lines = vec![format!("[Active Memory Capsule: {}]", capsule.name)];
     lines.push(format!(
         "- Capsule: {} ({}) — {}",
@@ -1668,21 +1739,28 @@ pub fn render_capsule_block_for_prompt(
     ));
 
     let cur_repo_name = current_workspace.map(model::project_name);
-    let mut primary_facts_attached = false;
+    let repo_entries: Vec<(&str, Option<PathBuf>, bool)> = capsule
+        .repos
+        .iter()
+        .map(|repo| {
+            let resolved_path = resolve_repo_path(repo, current_workspace, known_workspaces);
+            let is_current = cur_repo_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(repo))
+                || resolved_path
+                    .as_ref()
+                    .zip(current_workspace)
+                    .is_some_and(|(rp, cw)| rp == cw);
+            (repo.as_str(), resolved_path, is_current)
+        })
+        .collect();
+    let primary_idx = repo_entries
+        .iter()
+        .position(|(_, _, is_current)| *is_current)
+        .or_else(|| (!current_workspace_has_facts && !repo_entries.is_empty()).then_some(0));
 
-    for (idx, repo) in capsule.repos.iter().enumerate() {
-        let resolved_path = resolve_repo_path(repo, current_workspace, known_workspaces);
-        let is_current = cur_repo_name
-            .as_deref()
-            .is_some_and(|n| n.eq_ignore_ascii_case(repo))
-            || resolved_path
-                .as_ref()
-                .zip(current_workspace)
-                .is_some_and(|(rp, cw)| rp == cw);
-        let is_primary = is_current || (idx == 0 && !primary_facts_attached);
-
-        if is_primary {
-            primary_facts_attached = true;
+    for (idx, (repo, resolved_path, is_current)) in repo_entries.into_iter().enumerate() {
+        if Some(idx) == primary_idx {
             if is_current && current_workspace_has_facts {
                 let path_note = resolved_path
                     .as_ref()
@@ -1739,7 +1817,10 @@ pub fn render_capsule_block_for_prompt(
     let selected_skills = select_skills_for_prompt(capsule, prompt.unwrap_or(""));
     let mut selected_ids = Vec::with_capacity(selected_skills.len());
     for skill in selected_skills {
-        let line = format_skill_prompt_line(&skill);
+        let Some(adapted) = adapt_skill_for_provider(&skill, provider) else {
+            continue;
+        };
+        let line = format_skill_prompt_line(&adapted);
         selected_ids.push(skill.id);
         lines.push(line);
     }
@@ -1755,35 +1836,66 @@ fn format_skill_prompt_line(skill: &CapsuleSkill) -> String {
     if skill.body.trim().is_empty() {
         format!("- Skill/Runbook: {}", skill.title.trim())
     } else {
-        format!("- Skill/Runbook: {}：{}", skill.title.trim(), skill.body.trim())
+        format!(
+            "- Skill/Runbook: {}：{}",
+            skill.title.trim(),
+            skill.body.trim()
+        )
     }
+}
+
+/// Clip whitespace-normalized skill text on a natural punctuation/word boundary within
+/// `max_chars`, ensuring unclosed inline backticks or dangling open brackets are stripped.
+pub fn clip_skill_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= max_chars {
+        return collapsed;
+    }
+    let min_cut = max_chars.saturating_sub((max_chars / 3).clamp(12, 48));
+    let mut cut = max_chars;
+    for idx in (min_cut..max_chars).rev() {
+        if matches!(chars[idx], '。' | '；' | ';' | '，' | ',' | ' ') {
+            let candidate = if matches!(chars[idx], '。') {
+                idx + 1
+            } else {
+                idx
+            };
+            if candidate >= min_cut {
+                cut = candidate;
+                break;
+            }
+        }
+    }
+    let mut out: String = chars[..cut].iter().collect();
+    if out.chars().filter(|&c| c == '`').count() % 2 == 1
+        && let Some(last_tick) = out.rfind('`')
+    {
+        out.truncate(last_tick);
+    }
+    out.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '，' | ',' | '；' | ';' | ':' | '：' | '(' | '（' | '[' | '【' | '`'
+            )
+    })
+    .trim()
+    .to_owned()
 }
 
 /// Normalize and sanitize a single `CapsuleSkill` within hard title/body budgets.
 pub fn normalize_skill(skill: CapsuleSkill) -> Option<CapsuleSkill> {
-    let clean_title: String = skill
-        .title
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_SKILL_TITLE_CHARS)
-        .collect();
-    let title = clean_title.trim().to_owned();
-    let clean_body: String = skill
-        .body
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_SKILL_BODY_CHARS)
-        .collect();
-    let body = clean_body.trim().to_owned();
+    let title = clip_skill_text(&skill.title, MAX_SKILL_TITLE_CHARS);
+    let body = clip_skill_text(&skill.body, MAX_SKILL_BODY_CHARS);
     if title.is_empty() && body.is_empty() {
         return None;
     }
     let final_title = if title.is_empty() {
-        body.chars().take(MAX_SKILL_TITLE_CHARS).collect()
+        clip_skill_text(&body, MAX_SKILL_TITLE_CHARS)
     } else {
         title
     };
@@ -1940,7 +2052,10 @@ pub fn select_skills_for_prompt(capsule: &MemoryCapsule, prompt: &str) -> Vec<Ca
 }
 
 /// Prune skills that have `hits == 0` and have been unused for more than `SKILL_DECAY_DAYS` days.
-pub fn prune_stale_skills(skills: Vec<CapsuleSkill>, now: DateTime<Utc>) -> (Vec<CapsuleSkill>, usize) {
+pub fn prune_stale_skills(
+    skills: Vec<CapsuleSkill>,
+    now: DateTime<Utc>,
+) -> (Vec<CapsuleSkill>, usize) {
     let mut kept = Vec::with_capacity(skills.len());
     let mut pruned = 0usize;
     for skill in skills {
@@ -2024,12 +2139,10 @@ pub fn commit_learned_capsule_skills(
     let mut cap = if let Some(existing) = load_capsule_unlocked(root, &candidate.id)? {
         if is_new_auto {
             let same_repo = !candidate.repos.is_empty()
-                && existing.repos.iter().any(|r| {
-                    candidate
-                        .repos
-                        .iter()
-                        .any(|cr| r.eq_ignore_ascii_case(cr))
-                });
+                && existing
+                    .repos
+                    .iter()
+                    .any(|r| candidate.repos.iter().any(|cr| r.eq_ignore_ascii_case(cr)));
             if same_repo {
                 let mut c = existing;
                 c.use_count = c.use_count.saturating_add(1);
@@ -2200,11 +2313,9 @@ pub fn upsert_external_source(
     if cap.external_sources.is_empty() {
         cap.external_sources = cap.effective_external_sources();
     }
-    if let Some(existing) = cap
-        .external_sources
-        .iter_mut()
-        .find(|s| s.id == norm.id || (s.kind == norm.kind && s.target.eq_ignore_ascii_case(&norm.target)))
-    {
+    if let Some(existing) = cap.external_sources.iter_mut().find(|s| {
+        s.id == norm.id || (s.kind == norm.kind && s.target.eq_ignore_ascii_case(&norm.target))
+    }) {
         *existing = norm;
     } else {
         cap.external_sources.push(norm);
@@ -3125,8 +3236,13 @@ mod tests {
         }
 
         // 2. Prompt selection respects Top-4 and MAX_INJECTED_SKILLS_CHARS (700), boosting keyword match
-        let (rendered, selected_ids) =
-            render_capsule_block_for_prompt(&updated, None, &[], false, Some("请处理 keyword0 问题"));
+        let (rendered, selected_ids) = render_capsule_block_for_prompt(
+            &updated,
+            None,
+            &[],
+            false,
+            Some("请处理 keyword0 问题"),
+        );
         assert!(!selected_ids.is_empty());
         assert!(selected_ids.len() <= MAX_INJECTED_SKILLS_PER_PROMPT);
         assert_eq!(selected_ids[0], "skill-0");
@@ -3190,7 +3306,11 @@ mod tests {
         // 6. CRDT merge takes max hits and latest body
         let mut peer_copy = after_del.clone();
         peer_copy.updated_at = "2099-01-01T00:00:00Z".to_owned();
-        if let Some(s0) = peer_copy.learned_skills.iter_mut().find(|s| s.id == "skill-0") {
+        if let Some(s0) = peer_copy
+            .learned_skills
+            .iter_mut()
+            .find(|s| s.id == "skill-0")
+        {
             s0.hits = 9;
             s0.last_used_at = "2099-01-01T00:00:00Z".to_owned();
             s0.body = "远端升级后的精简技能正文".to_owned();
@@ -3275,7 +3395,12 @@ mod tests {
             .expect("tombstone should be recorded")
             .clone();
         assert!(!deleted_at.is_empty());
-        assert!(list_capsules(&root).unwrap().iter().all(|c| c.id != "temp-domain"));
+        assert!(
+            list_capsules(&root)
+                .unwrap()
+                .iter()
+                .all(|c| c.id != "temp-domain")
+        );
         assert!(!collect_local_capsules(&root).contains_key(".tombstones.json"));
 
         // 2. Merging an older remote version must NOT resurrect the deleted capsule.
@@ -3319,5 +3444,108 @@ mod tests {
         .unwrap();
         assert!(final_caps.contains_key("temp-domain.json"));
         assert!(!final_tombstones.contains_key("temp-domain"));
+    }
+
+    #[test]
+    fn secondary_and_unlisted_workspaces_do_not_double_inject_first_repo_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let hft = dir.path().join("orion-hft");
+        let microfm = dir.path().join("orion-microfm");
+        let sandbox = dir.path().join("sandbox");
+        fs::create_dir_all(&hft).unwrap();
+        fs::create_dir_all(&microfm).unwrap();
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(
+            hft.join("FACTS.md"),
+            "# ORION-HFT Facts\n- live prod only\n",
+        )
+        .unwrap();
+        fs::write(
+            microfm.join("FACTS.md"),
+            "# Orion-MicroFM Facts\n- research\n",
+        )
+        .unwrap();
+        fs::write(sandbox.join("FACTS.md"), "# Sandbox Facts\n- isolated\n").unwrap();
+
+        let mut cap = builtin_capsules()
+            .into_iter()
+            .find(|c| c.id == "strategy-dev")
+            .unwrap();
+        cap.repos = vec!["orion-hft".to_owned(), "orion-microfm".to_owned()];
+        let known = vec![
+            WorkspaceMemoryRow {
+                workspace: hft.to_string_lossy().into_owned(),
+                name: "orion-hft".to_owned(),
+                git_remote: None,
+                summary: None,
+                keywords: String::new(),
+                use_count: 1,
+                last_used_at: None,
+                discovered_at: model::now(),
+                updated_at: model::now(),
+            },
+            WorkspaceMemoryRow {
+                workspace: microfm.to_string_lossy().into_owned(),
+                name: "orion-microfm".to_owned(),
+                git_remote: None,
+                summary: None,
+                keywords: String::new(),
+                use_count: 1,
+                last_used_at: None,
+                discovered_at: model::now(),
+                updated_at: model::now(),
+            },
+        ];
+
+        // 1. Secondary repo (orion-microfm at idx=1) becomes sole Primary Repo; orion-hft (idx=0) is Linked Repo.
+        let microfm_rendered = render_capsule_block(&cap, Some(&microfm), &known, true);
+        assert_eq!(microfm_rendered.matches("- Primary Repo:").count(), 1);
+        assert!(microfm_rendered.contains("- Primary Repo: orion-microfm"));
+        assert!(microfm_rendered.contains("- Linked Repo: orion-hft ->"));
+        assert!(!microfm_rendered.contains("# ORION-HFT Facts"));
+
+        // 2. Unlisted workspace with its own FACTS.md does NOT get idx=0 (orion-hft) FACTS.md injected.
+        let sandbox_rendered = render_capsule_block(&cap, Some(&sandbox), &known, true);
+        assert_eq!(sandbox_rendered.matches("- Primary Repo:").count(), 0);
+        assert!(sandbox_rendered.contains("- Linked Repo: orion-hft ->"));
+        assert!(!sandbox_rendered.contains("# ORION-HFT Facts"));
+
+        // 3. Unlisted workspace WITHOUT FACTS.md still falls back to attaching idx=0 as Primary Repo.
+        let no_facts_rendered = render_capsule_block(&cap, Some(&sandbox), &known, false);
+        assert_eq!(no_facts_rendered.matches("- Primary Repo:").count(), 1);
+        assert!(no_facts_rendered.contains("# ORION-HFT Facts"));
+    }
+
+    #[test]
+    fn normalize_skill_preserves_240_char_runbooks_and_clips_without_dangling_backticks() {
+        let complete = CapsuleSkill {
+            id: "runbook".to_owned(),
+            title: "实盘状态直查与对拍门禁".to_owned(),
+            body: "在 P620 优先直接请求本地隧道 http://127.0.0.1:19100（orion-hft-aws-tunnel.service）或调用 ORION-HFT MCP 查询东京实盘 exporter；确需 SSH 时使用准确别名 `orion-next-core`；float32 对拍 4 ULP=3.81e-7，只读审计传 read_only: true".to_owned(),
+            hits: 3,
+            created_at: String::new(),
+            last_used_at: String::new(),
+            source_hint: None,
+        };
+        let norm = normalize_skill(complete).unwrap();
+        assert!(norm.body.contains("`orion-next-core`"));
+        assert!(norm.body.contains("3.81e-7"));
+        assert!(norm.body.contains("read_only: true"));
+
+        let oversized = CapsuleSkill {
+            id: "long-skill".to_owned(),
+            title: "超长裁剪边界测试".to_owned(),
+            body: format!(
+                "{}；确需 SSH 时使用准确别名 `orion-next-core-very-long-alias-name` 并校验 3.81e-7",
+                "前置固定检查步骤说明与参数约束细节".repeat(13)
+            ),
+            hits: 0,
+            created_at: String::new(),
+            last_used_at: String::new(),
+            source_hint: None,
+        };
+        let clipped = normalize_skill(oversized).unwrap();
+        assert!(clipped.body.chars().count() <= MAX_SKILL_BODY_CHARS);
+        assert_eq!(clipped.body.chars().filter(|&c| c == '`').count() % 2, 0);
     }
 }

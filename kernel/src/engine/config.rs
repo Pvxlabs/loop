@@ -146,8 +146,12 @@ impl EngineConfig {
         let claude_env = env_pairs("LOOP_ENGINE_CLAUDE_ENV")?;
         let claude_state_path = Some(resolve_claude_state_path(&home, &claude_env));
         let mcp_http_enabled = boolean("LOOP_MCP_HTTP_ENABLED", false);
-        let mcp_http_port =
-            number("LOOP_MCP_HTTP_PORT", mcp_http::DEFAULT_MCP_HTTP_PORT as u64, 1, 65_535)? as u16;
+        let mcp_http_port = number(
+            "LOOP_MCP_HTTP_PORT",
+            mcp_http::DEFAULT_MCP_HTTP_PORT as u64,
+            1,
+            65_535,
+        )? as u16;
         let mcp_public_url = match std::env::var("LOOP_MCP_PUBLIC_URL") {
             Ok(raw) if !raw.trim().is_empty() => Some(mcp_http::normalize_public_url(&raw)?),
             _ => None,
@@ -775,7 +779,7 @@ fn login_shell_which(name: &str) -> Option<PathBuf> {
     if name.is_empty()
         || !name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') 
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return None;
     }
@@ -807,11 +811,16 @@ fn login_shell_which(name: &str) -> Option<PathBuf> {
 /// The native `claude` CLI is the default. `claude-go` is only a fallback for
 /// hosts where `claude` is not installed.
 fn resolve_provider(kind: &str, configured: Option<String>, home: &std::path::Path) -> String {
-    let resolved = resolve_provider_with_path(kind, configured.clone(), home, std::env::var_os("PATH"));
+    let resolved =
+        resolve_provider_with_path(kind, configured.clone(), home, std::env::var_os("PATH"));
     if std::path::Path::new(&resolved).is_absolute() {
         return resolved;
     }
-    let fallback_names: Vec<&str> = match configured.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let fallback_names: Vec<&str> = match configured
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(explicit) => vec![explicit],
         None => provider_candidates(kind).to_vec(),
     };
@@ -1107,7 +1116,10 @@ mod tests {
             http_cfg.public_url.as_deref(),
             Some("https://p620.tail1234.ts.net")
         );
-        assert_eq!(http_cfg.oauth_db_path, home.path().join("mcp-oauth.sqlite3"));
+        assert_eq!(
+            http_cfg.oauth_db_path,
+            home.path().join("mcp-oauth.sqlite3")
+        );
 
         config.mcp_public_url = Some("ftp://bad-scheme.example.com".into());
         assert!(mcp_http::McpHttpConfig::from_engine_config(&config).is_err());

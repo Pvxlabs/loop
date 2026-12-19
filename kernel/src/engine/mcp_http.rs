@@ -72,9 +72,9 @@ pub fn normalize_public_url(raw: &str) -> Result<String> {
         return Err("LOOP_MCP_PUBLIC_URL_INVALID".into());
     }
     if trimmed.len() > 1024
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '?' | '#'))
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '?' | '#')
+        })
     {
         return Err("LOOP_MCP_PUBLIC_URL_INVALID".into());
     }
@@ -161,9 +161,7 @@ fn parse_redirect_target(raw: &str) -> Option<ParsedRedirectUri> {
     if lower_path.contains("%2e")
         || lower_path.contains("%2f")
         || lower_path.contains("%5c")
-        || full_path
-            .split('/')
-            .any(|seg| seg == ".." || seg == ".")
+        || full_path.split('/').any(|seg| seg == ".." || seg == ".")
     {
         return None;
     }
@@ -517,7 +515,15 @@ impl OAuthStore {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "server_error")?;
 
-        let row: Option<(String, String, String, String, Option<String>, i64, Option<i64>)> = tx
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+        )> = tx
             .query_row(
                 "SELECT client_id, redirect_uri, code_challenge, code_challenge_method,
                         scope, expires_at, used_at
@@ -664,7 +670,10 @@ impl OAuthStore {
         }
 
         // Verify client still exists and enforce client_secret if the client is confidential.
-        let Some(client) = self.get_client(&token_client_id).map_err(|_| "server_error")? else {
+        let Some(client) = self
+            .get_client(&token_client_id)
+            .map_err(|_| "server_error")?
+        else {
             return Err("invalid_client".into());
         };
         if let Some(ref expected_secret_hash) = client.client_secret_hash {
@@ -849,10 +858,7 @@ pub fn start(config: McpHttpConfig, surface: Arc<Surface>) -> Result<ServerHandl
     let oauth = Arc::new(OAuthStore::open(
         &config.oauth_db_path,
         config.static_client_id.as_deref(),
-        config
-            .static_client_secret
-            .as_ref()
-            .map(|s| s.as_str()),
+        config.static_client_secret.as_ref().map(|s| s.as_str()),
     )?);
 
     let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port));
@@ -1056,7 +1062,10 @@ fn serve_connection(mut stream: TcpStream, state: &AppState) {
     let _ = write_http_response(&mut stream, &response, is_head);
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> std::result::Result<Vec<u8>, u16> {
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::result::Result<Vec<u8>, u16> {
     let mut out = Vec::new();
     let read = reader
         .take((max_len + 1) as u64)
@@ -1095,7 +1104,10 @@ fn parse_http_request<R: BufRead>(
         .next()
         .ok_or_else(|| HttpResponse::json(400, &json!({"error": "invalid_request"})))?;
     if parts.next().is_some() {
-        return Err(HttpResponse::json(400, &json!({"error": "invalid_request"})));
+        return Err(HttpResponse::json(
+            400,
+            &json!({"error": "invalid_request"}),
+        ));
     }
     if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
         return Err(HttpResponse::json(
@@ -1104,7 +1116,10 @@ fn parse_http_request<R: BufRead>(
         ));
     }
     if raw_target.len() > 8192 || !raw_target.starts_with('/') {
-        return Err(HttpResponse::json(400, &json!({"error": "invalid_request"})));
+        return Err(HttpResponse::json(
+            400,
+            &json!({"error": "invalid_request"}),
+        ));
     }
 
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -1171,12 +1186,18 @@ fn read_request_body<R: BufRead>(
         .map(|(_, v)| v.as_str())
         .collect();
     if content_lengths.len() > 1 || (chunked && !content_lengths.is_empty()) {
-        return Err(HttpResponse::json(400, &json!({"error": "invalid_request"})));
+        return Err(HttpResponse::json(
+            400,
+            &json!({"error": "invalid_request"}),
+        ));
     }
 
     if chunked {
         if method != "POST" {
-            return Err(HttpResponse::json(400, &json!({"error": "body_not_allowed"})));
+            return Err(HttpResponse::json(
+                400,
+                &json!({"error": "body_not_allowed"}),
+            ));
         }
         if expect_continue {
             let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -1195,7 +1216,10 @@ fn read_request_body<R: BufRead>(
         return Ok(Vec::new());
     }
     if method != "POST" {
-        return Err(HttpResponse::json(400, &json!({"error": "body_not_allowed"})));
+        return Err(HttpResponse::json(
+            400,
+            &json!({"error": "body_not_allowed"}),
+        ));
     }
     if length > max_body {
         return Err(HttpResponse::json(
@@ -1304,7 +1328,10 @@ fn write_http_response(
     }
     for (name, value) in &resp.extra_headers {
         // Strip CR/LF defensively so response splitting is structurally impossible.
-        let clean_val: String = value.chars().filter(|c| !matches!(*c, '\r' | '\n')).collect();
+        let clean_val: String = value
+            .chars()
+            .filter(|c| !matches!(*c, '\r' | '\n'))
+            .collect();
         head.push_str(&format!("{name}: {clean_val}\r\n"));
     }
     head.push_str("\r\n");
@@ -1420,7 +1447,10 @@ fn route_request(req: HttpRequest, state: &AppState) -> HttpResponse {
                 .with_header("Allow", "POST, OPTIONS")
                 .with_header("Access-Control-Allow-Origin", "*")
                 .with_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-                .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type"),
+                .with_header(
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type",
+                ),
             "/oauth/authorize" => {
                 HttpResponse::empty(204).with_header("Allow", "GET, POST, OPTIONS")
             }
@@ -1592,9 +1622,7 @@ fn handle_oauth_register(req: &HttpRequest, state: &AppState) -> HttpResponse {
 
     let client_name = match payload.get("client_name") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s))
-            if s.chars().count() <= 160 && !s.chars().any(char::is_control) =>
-        {
+        Some(Value::String(s)) if s.chars().count() <= 160 && !s.chars().any(char::is_control) => {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
@@ -1753,9 +1781,7 @@ fn validate_authorize_params(
             }),
         ));
     }
-    if !client.is_static
-        && !client.redirect_uris.iter().any(|u| u == redirect_uri)
-    {
+    if !client.is_static && !client.redirect_uris.iter().any(|u| u == redirect_uri) {
         return Err(HttpResponse::json(
             400,
             &json!({
@@ -1765,10 +1791,7 @@ fn validate_authorize_params(
         ));
     }
 
-    let response_type = params
-        .get("response_type")
-        .map(|s| s.trim())
-        .unwrap_or("");
+    let response_type = params.get("response_type").map(|s| s.trim()).unwrap_or("");
     if response_type != "code" {
         return Err(HttpResponse::json(
             400,
@@ -1840,10 +1863,7 @@ fn validate_authorize_params(
 
 fn render_authorize_html(auth: &AuthorizeParams, error_banner: Option<&str>) -> String {
     let error_html = match error_banner {
-        Some(msg) => format!(
-            "<p class=\"err\" role=\"alert\">{}</p>",
-            html_escape(msg)
-        ),
+        Some(msg) => format!("<p class=\"err\" role=\"alert\">{}</p>", html_escape(msg)),
         None => String::new(),
     };
     let state_input = match auth.state.as_deref() {
@@ -1988,10 +2008,7 @@ fn handle_oauth_authorize_post(
         Err(err) if err == "OAUTH_PIN_TOO_SHORT" => {
             return HttpResponse::html(
                 503,
-                render_authorize_html(
-                    &auth,
-                    Some("Owner PIN must be at least 8 characters."),
-                ),
+                render_authorize_html(&auth, Some("Owner PIN must be at least 8 characters.")),
             );
         }
         Err(_) => {
@@ -2246,8 +2263,8 @@ fn handle_mcp_endpoint(req: &HttpRequest, state: &AppState) -> HttpResponse {
                 .get("method")
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.starts_with("notifications/"));
-            let is_client_response =
-                message.get("method").is_none() && (message.get("result").is_some() || message.get("error").is_some());
+            let is_client_response = message.get("method").is_none()
+                && (message.get("result").is_some() || message.get("error").is_some());
             if is_client_response {
                 return HttpResponse::empty(202);
             }
@@ -2357,9 +2374,10 @@ mod tests {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         if !body.is_empty()
-            && !headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding"))
+            && !headers.iter().any(|(k, _)| {
+                k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("transfer-encoding")
+            })
         {
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
@@ -2596,7 +2614,11 @@ mod tests {
             b"",
         );
         assert_eq!(get_auth.status, 200);
-        assert!(get_auth.text().contains("<form method=\"POST\" action=\"/oauth/authorize\">"));
+        assert!(
+            get_auth
+                .text()
+                .contains("<form method=\"POST\" action=\"/oauth/authorize\">")
+        );
 
         // 5. POST /oauth/authorize with wrong PIN returns 401 and issues no code.
         let wrong_pin_form = format!(
@@ -2753,7 +2775,9 @@ mod tests {
         // 9. Static pre-configured client_id + client_secret also works end-to-end.
         let static_form = format!(
             "response_type=code&client_id=static-gemini-client&redirect_uri={}&code_challenge={}&code_challenge_method=S256&pin=owner-secret-pin-2026",
-            url_encode_component("https://oauth-redirect-sandbox.googleusercontent.com/a/static-app"),
+            url_encode_component(
+                "https://oauth-redirect-sandbox.googleusercontent.com/a/static-app"
+            ),
             url_encode_component(&challenge),
         );
         let static_auth = send_http(
@@ -2798,7 +2822,9 @@ mod tests {
             format!(
                 "grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}",
                 url_encode_component(&static_code),
-                url_encode_component("https://oauth-redirect-sandbox.googleusercontent.com/a/static-app"),
+                url_encode_component(
+                    "https://oauth-redirect-sandbox.googleusercontent.com/a/static-app"
+                ),
                 url_encode_component(verifier),
             )
             .as_bytes(),
@@ -2936,7 +2962,11 @@ mod tests {
             }
         }))
         .unwrap();
-        let chunked_wire = format!("{:x}\r\n{}\r\n0\r\n\r\n", chunk_payload.len(), chunk_payload);
+        let chunked_wire = format!(
+            "{:x}\r\n{}\r\n0\r\n\r\n",
+            chunk_payload.len(),
+            chunk_payload
+        );
         let chunked_resp = send_http(
             addr,
             "POST",
@@ -2963,12 +2993,12 @@ mod tests {
             .refresh_access_token(Some(&client_id), None, &refresh_1, model::unix_now())
             .unwrap();
         assert_eq!(post_restart_refresh.refresh_token, refresh_1);
-        assert!(reopened.validate_access_token(&post_restart_refresh.access_token, model::unix_now()));
+        assert!(
+            reopened.validate_access_token(&post_restart_refresh.access_token, model::unix_now())
+        );
     }
 
-    fn start_test_server(
-        pin_contents: &str,
-    ) -> (tempfile::TempDir, ServerHandle, PathBuf) {
+    fn start_test_server(pin_contents: &str) -> (tempfile::TempDir, ServerHandle, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let engine_db = dir.path().join("engine.sqlite3");
         let pin_file = dir.path().join("mcp-oauth.pin");
@@ -3108,10 +3138,7 @@ mod tests {
         let mut limiter = PinRateLimiter::default();
         let t0 = Instant::now();
         for i in 0..4 {
-            assert_eq!(
-                limiter.record_failure_at(t0 + Duration::from_secs(i)),
-                None
-            );
+            assert_eq!(limiter.record_failure_at(t0 + Duration::from_secs(i)), None);
         }
         // Window expires after 60s -> counter resets to 1, no lockout.
         assert_eq!(
@@ -3129,7 +3156,11 @@ mod tests {
             limiter.record_failure_at(t0 + Duration::from_secs(64)),
             Some(60)
         );
-        assert!(limiter.check_locked_at(t0 + Duration::from_secs(90)).is_some());
+        assert!(
+            limiter
+                .check_locked_at(t0 + Duration::from_secs(90))
+                .is_some()
+        );
         assert_eq!(limiter.check_locked_at(t0 + Duration::from_secs(124)), None);
 
         // 2. End-to-end HTTP test against /oauth/authorize.
@@ -3248,7 +3279,10 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
         );
         assert_eq!(list_resp.status, 200);
-        let tools = list_resp.json()["result"]["tools"].as_array().unwrap().clone();
+        let tools = list_resp.json()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
 
         for tool_name in [
             "loop_supervisor_run",
