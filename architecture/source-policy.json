@@ -2188,6 +2188,9 @@
   },
   "MonitorApp/Tests/LoopTests/SupervisorUsageDisplayTests.swift": {
    "role": "qualification"
+  },
+  "scripts/check.sh": {
+   "role": "glue"
   }
  }
 }

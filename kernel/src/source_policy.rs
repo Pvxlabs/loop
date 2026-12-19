@@ -434,7 +434,8 @@ fn sources(root: &Path, files: &BTreeSet<String>, policy: &Value) -> Result<usiz
             || !(p.starts_with("bin/")
                 || p.starts_with("MonitorApp/Scripts/")
                 || p == "scripts/install-loop-admin.sh"
-                || p == "scripts/install-imac-engine-agent.sh")
+                || p == "scripts/install-imac-engine-agent.sh"
+                || p == "scripts/check.sh")
         {
             return Err(format!("IMPLEMENTATION_LANGUAGE_FORBIDDEN:{p}"));
         }

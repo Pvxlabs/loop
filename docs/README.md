@@ -30,6 +30,7 @@ REFERENCE 中的历史 implementation mapping 也不是当前路径定义，使�
 | [FACTS.md](../FACTS.md) | REFERENCE | LOOP 实时仓库事实与入口索引；专项技术参考；由 repo_steward 同步维护 |
 | [MonitorApp/README.md](../MonitorApp/README.md) | CURRENT | LOOP macOS app；现行入口；按用途维护 |
 | [README.md](../README.md) | CURRENT | LOOP；现行入口；按用途维护 |
+| [REVIEW.md](../REVIEW.md) | CURRENT | Loop 独立只读评审契约（高危故障清单与审查纪律）；现行入口；按用途维护 |
 | [docs/AUTHORITY_STORAGE.md](AUTHORITY_STORAGE.md) | CURRENT | Authority 与存储边界；现行入口；按用途维护 |
 | [docs/CHATGPT_CONSULTATIONS.md](CHATGPT_CONSULTATIONS.md) | SUPERSEDED | OP ChatGPT consultations；旧定义已被当前 Rust 入口替代；保留取证/决策背景 |
 | [docs/LOOP_MONITOR.md](LOOP_MONITOR.md) | REFERENCE | LOOP Monitor — Phase 0/1 specification and observer contract；专项语义/历史实现参考；现行实现以契约地图为准 |
