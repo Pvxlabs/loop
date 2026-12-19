@@ -389,11 +389,25 @@ fn cruise(
         if capsule_id.is_empty() || !IDENTIFIER.is_match(capsule_id) {
             return Err(Failure::api(400, "INVALID_QUERY"));
         }
+        let lane_val = match parsed.get("lane") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::String(s)) => {
+                let norm = s.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    Value::Null
+                } else if matches!(norm.as_str(), "auto" | "all" | "hygiene" | "rumination" | "proposal") {
+                    json!(norm)
+                } else {
+                    return Err(Failure::api(400, "INVALID_QUERY"));
+                }
+            }
+            _ => return Err(Failure::api(400, "INVALID_QUERY")),
+        };
         return write(
             call,
             "store",
             "cruise_run",
-            json!({"capsule_id": capsule_id}),
+            json!({"capsule_id": capsule_id, "lane": lane_val}),
         );
     }
     if method == "POST"

@@ -842,7 +842,10 @@ public struct CapsuleSkill: Codable, Identifiable, Sendable, Equatable {
     public let id: String
     public let title: String
     public let body: String
+    public let paths: [String]
+    public let alwaysOn: Bool
     public let hits: UInt64
+    public let utilityScore: Int
     public let createdAt: String
     public let lastUsedAt: String
     public let sourceHint: String?
@@ -851,7 +854,10 @@ public struct CapsuleSkill: Codable, Identifiable, Sendable, Equatable {
         id: String,
         title: String,
         body: String,
+        paths: [String] = [],
+        alwaysOn: Bool = false,
         hits: UInt64 = 0,
+        utilityScore: Int = 0,
         createdAt: String = "",
         lastUsedAt: String = "",
         sourceHint: String? = nil
@@ -859,14 +865,17 @@ public struct CapsuleSkill: Codable, Identifiable, Sendable, Equatable {
         self.id = id
         self.title = title
         self.body = body
+        self.paths = paths
+        self.alwaysOn = alwaysOn
         self.hits = hits
+        self.utilityScore = utilityScore
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt
         self.sourceHint = sourceHint
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, body, hits, createdAt, lastUsedAt, sourceHint
+        case id, title, body, paths, alwaysOn, hits, utilityScore, createdAt, lastUsedAt, sourceHint
     }
 
     public init(from decoder: Decoder) throws {
@@ -874,7 +883,10 @@ public struct CapsuleSkill: Codable, Identifiable, Sendable, Equatable {
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
+        alwaysOn = try c.decodeIfPresent(Bool.self, forKey: .alwaysOn) ?? false
         hits = try c.decodeIfPresent(UInt64.self, forKey: .hits) ?? 0
+        utilityScore = try c.decodeIfPresent(Int.self, forKey: .utilityScore) ?? 0
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         lastUsedAt = try c.decodeIfPresent(String.self, forKey: .lastUsedAt) ?? createdAt
         sourceHint = try c.decodeIfPresent(String.self, forKey: .sourceHint)
@@ -882,6 +894,49 @@ public struct CapsuleSkill: Codable, Identifiable, Sendable, Equatable {
 
     public var lastUsedDate: Date? {
         TimestampParser.date(from: lastUsedAt) ?? TimestampParser.date(from: createdAt)
+    }
+}
+
+public struct CapsuleLedger: Codable, Sendable, Equatable {
+    public let capsuleId: String
+    public let activeGoal: String
+    public let verifiedArtifacts: [String]
+    public let openBlockers: [String]
+    public let nextStep: String?
+    public let lastTaskRef: String?
+    public let updatedAt: String
+
+    public init(
+        capsuleId: String,
+        activeGoal: String = "",
+        verifiedArtifacts: [String] = [],
+        openBlockers: [String] = [],
+        nextStep: String? = nil,
+        lastTaskRef: String? = nil,
+        updatedAt: String = ""
+    ) {
+        self.capsuleId = capsuleId
+        self.activeGoal = activeGoal
+        self.verifiedArtifacts = verifiedArtifacts
+        self.openBlockers = openBlockers
+        self.nextStep = nextStep
+        self.lastTaskRef = lastTaskRef
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case capsuleId, activeGoal, verifiedArtifacts, openBlockers, nextStep, lastTaskRef, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        capsuleId = try c.decodeIfPresent(String.self, forKey: .capsuleId) ?? ""
+        activeGoal = try c.decodeIfPresent(String.self, forKey: .activeGoal) ?? ""
+        verifiedArtifacts = try c.decodeIfPresent([String].self, forKey: .verifiedArtifacts) ?? []
+        openBlockers = try c.decodeIfPresent([String].self, forKey: .openBlockers) ?? []
+        nextStep = try c.decodeIfPresent(String.self, forKey: .nextStep)
+        lastTaskRef = try c.decodeIfPresent(String.self, forKey: .lastTaskRef)
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
     }
 }
 
@@ -956,6 +1011,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
     public let updatedAt: String
     public let preferenceSignals: CapsulePreferences
     public let repoFacts: [RepoFactsStatus]
+    public let ledger: CapsuleLedger?
 
     public init(
         id: String,
@@ -974,7 +1030,8 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
         useCount: UInt64 = 0,
         updatedAt: String = "",
         preferenceSignals: CapsulePreferences = CapsulePreferences(),
-        repoFacts: [RepoFactsStatus] = []
+        repoFacts: [RepoFactsStatus] = [],
+        ledger: CapsuleLedger? = nil
     ) {
         self.id = id
         self.name = name
@@ -993,12 +1050,13 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
         self.updatedAt = updatedAt
         self.preferenceSignals = preferenceSignals
         self.repoFacts = repoFacts
+        self.ledger = ledger
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, icon, origin, description, repos
         case memoryProjects, mcps, skillsAndRunbooks, learnedSkills, externalSources, routingHint, keywords, useCount, updatedAt
-        case preferenceSignals, repoFacts
+        case preferenceSignals, repoFacts, ledger
     }
 
     public init(from decoder: Decoder) throws {
@@ -1020,6 +1078,7 @@ public struct MemoryCapsule: Codable, Identifiable, Sendable, Equatable {
         updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
         preferenceSignals = try c.decodeIfPresent(CapsulePreferences.self, forKey: .preferenceSignals) ?? CapsulePreferences()
         repoFacts = try c.decodeIfPresent([RepoFactsStatus].self, forKey: .repoFacts) ?? []
+        ledger = try c.decodeIfPresent(CapsuleLedger.self, forKey: .ledger)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1276,17 +1335,80 @@ public struct CruiseProposal: Codable, Identifiable, Sendable, Equatable {
     }
 }
 
+public struct CruiseLaneTelemetry: Codable, Sendable, Equatable {
+    public let laneMode: String
+    public let hygieneHealed: Int
+    public let hygieneInvalidated: Int
+    public let ruminationSkillsUpdated: Int
+    public let ruminationGuardrailsAdded: Int
+    public let ledgerRefreshed: Bool
+    public let quotaRemainingPct: Double?
+
+    public init(
+        laneMode: String = "auto",
+        hygieneHealed: Int = 0,
+        hygieneInvalidated: Int = 0,
+        ruminationSkillsUpdated: Int = 0,
+        ruminationGuardrailsAdded: Int = 0,
+        ledgerRefreshed: Bool = false,
+        quotaRemainingPct: Double? = nil
+    ) {
+        self.laneMode = laneMode
+        self.hygieneHealed = hygieneHealed
+        self.hygieneInvalidated = hygieneInvalidated
+        self.ruminationSkillsUpdated = ruminationSkillsUpdated
+        self.ruminationGuardrailsAdded = ruminationGuardrailsAdded
+        self.ledgerRefreshed = ledgerRefreshed
+        self.quotaRemainingPct = quotaRemainingPct
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case laneMode, hygieneHealed, hygieneInvalidated
+        case ruminationSkillsUpdated, ruminationGuardrailsAdded
+        case ledgerRefreshed, quotaRemainingPct
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        laneMode = try c.decodeIfPresent(String.self, forKey: .laneMode) ?? "auto"
+        hygieneHealed = try c.decodeIfPresent(Int.self, forKey: .hygieneHealed) ?? 0
+        hygieneInvalidated = try c.decodeIfPresent(Int.self, forKey: .hygieneInvalidated) ?? 0
+        ruminationSkillsUpdated = try c.decodeIfPresent(Int.self, forKey: .ruminationSkillsUpdated) ?? 0
+        ruminationGuardrailsAdded = try c.decodeIfPresent(Int.self, forKey: .ruminationGuardrailsAdded) ?? 0
+        ledgerRefreshed = try c.decodeIfPresent(Bool.self, forKey: .ledgerRefreshed) ?? false
+        quotaRemainingPct = try c.decodeIfPresent(Double.self, forKey: .quotaRemainingPct)
+    }
+
+    public var compactMetricsText: String? {
+        var parts: [String] = []
+        if hygieneHealed > 0 { parts.append("自愈 \(hygieneHealed)") }
+        if hygieneInvalidated > 0 { parts.append("软失效 \(hygieneInvalidated)") }
+        if ruminationSkillsUpdated > 0 { parts.append("技能 +\(ruminationSkillsUpdated)") }
+        if ruminationGuardrailsAdded > 0 { parts.append("护栏 +\(ruminationGuardrailsAdded)") }
+        if ledgerRefreshed { parts.append("台账✓") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
 public struct CruiseRunStatus: Codable, Sendable, Equatable {
     public let ranAt: String
     public let status: String
     public let summary: String
     public let proposalCount: Int
+    public let lanes: CruiseLaneTelemetry?
 
-    public init(ranAt: String, status: String, summary: String, proposalCount: Int) {
+    public init(
+        ranAt: String,
+        status: String,
+        summary: String,
+        proposalCount: Int,
+        lanes: CruiseLaneTelemetry? = nil
+    ) {
         self.ranAt = ranAt
         self.status = status
         self.summary = summary
         self.proposalCount = proposalCount
+        self.lanes = lanes
     }
 }
 
@@ -1323,8 +1445,10 @@ public struct CruiseStateSnapshot: Codable, Sendable, Equatable {
 
 public struct CruiseRunRequest: Encodable, Sendable {
     public let capsuleId: String
-    public init(capsuleId: String) {
+    public let lane: String?
+    public init(capsuleId: String, lane: String? = nil) {
         self.capsuleId = capsuleId
+        self.lane = lane
     }
 }
 

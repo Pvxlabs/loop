@@ -130,6 +130,10 @@ struct MemoryCapsuleInspectorView: View {
                         pendingProposalsSection(pending)
                     }
 
+                    if let ledger = capsule.ledger,
+                       !ledger.activeGoal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        capsuleLedgerSection(ledger: ledger)
+                    }
                     repoFactsSection(capsule: capsule)
                     injectionBudgetSection(capsule: capsule)
                 }
@@ -231,26 +235,41 @@ struct MemoryCapsuleInspectorView: View {
 
                 if !isNew, let capsule {
                     let isCruising = store.cruiseRunningCapsules.contains(capsule.id)
-                    Button {
-                        Task { await store.triggerCruiseRun(capsuleID: capsule.id) }
-                    } label: {
-                        Group {
-                            if isCruising {
-                                ProgressView().controlSize(.mini).scaleEffect(0.68)
-                            } else {
-                                Image(systemName: "safari")
-                                    .font(.system(size: 12, weight: .medium))
+                    if isCruising {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.68)
+                            .frame(width: 24, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(DS.Palette.surface.opacity(0.7)))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DS.Palette.border, lineWidth: 1))
+                    } else {
+                        Menu {
+                            Button("全车道巡航 (Auto)") {
+                                Task { await store.triggerCruiseRun(capsuleID: capsule.id, lane: "all") }
                             }
+                            Divider()
+                            Button("记忆自愈 (Hygiene)") {
+                                Task { await store.triggerCruiseRun(capsuleID: capsule.id, lane: "hygiene") }
+                            }
+                            Button("技能反刍 (Rumination)") {
+                                Task { await store.triggerCruiseRun(capsuleID: capsule.id, lane: "rumination") }
+                            }
+                            Button("演进提案 (Proposal)") {
+                                Task { await store.triggerCruiseRun(capsuleID: capsule.id, lane: "proposal") }
+                            }
+                        } label: {
+                            Image(systemName: "safari")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(DS.Palette.textSecondary)
+                                .frame(width: 24, height: 24)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(DS.Palette.surface.opacity(0.7)))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DS.Palette.border, lineWidth: 1))
                         }
-                        .foregroundStyle(isCruising ? DS.Palette.accent : DS.Palette.textSecondary)
-                        .frame(width: 24, height: 24)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(DS.Palette.surface.opacity(0.7)))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DS.Palette.border, lineWidth: 1))
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("Cruise 2.0 多车道定向巡航")
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .disabled(isCruising)
-                    .help("定向巡航该记忆体")
                 }
 
                 closeButton
@@ -358,6 +377,60 @@ struct MemoryCapsuleInspectorView: View {
         }
     }
 
+    private func capsuleLedgerSection(ledger: CapsuleLedger) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                sectionLabel("交接台账")
+                Spacer()
+                if let taskRef = ledger.lastTaskRef, !taskRef.isEmpty {
+                    Button {
+                        onOpenTask(taskRef)
+                    } label: {
+                        Text(taskRef)
+                            .font(DS.Font.mono(9.5, weight: .semibold))
+                            .foregroundStyle(DS.Palette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(ledger.activeGoal)
+                    .font(DS.Font.metaEmphasis)
+                    .foregroundStyle(DS.Palette.textPrimary)
+                    .lineLimit(2)
+
+                if !ledger.openBlockers.isEmpty {
+                    ForEach(ledger.openBlockers, id: \.self) { blocker in
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Circle().fill(DS.Palette.warning).frame(width: 4.5, height: 4.5)
+                            Text(blocker)
+                                .font(DS.Font.mono(9.5))
+                                .foregroundStyle(DS.Palette.warning)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+
+                if let next = ledger.nextStep, !next.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(DS.Palette.accent)
+                        Text(next)
+                            .font(DS.Font.mono(9.5))
+                            .foregroundStyle(DS.Palette.textSecondary)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 6).fill(DS.Palette.surface.opacity(0.6)))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DS.Palette.border, lineWidth: 1))
+        }
+    }
+
     private func injectionBudgetSection(capsule: MemoryCapsule) -> some View {
         let preview = MemoryMarkdownCodec.renderCapsulePromptPreview(
             entries: memoryStore.entries,
@@ -404,17 +477,29 @@ struct MemoryCapsuleInspectorView: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                budgetRow(label: "全局铁律", used: preview.globalChars, cap: preview.globalMaxChars, note: "\(preview.globalIncludedCount) 条")
-                budgetRow(label: "专属记忆", used: preview.memoryChars, cap: preview.maxChars, note: "\(preview.includedIDs.count)/\(preview.activeCount) 条")
+                budgetRow(label: "L1 索引", used: preview.memoryChars, cap: preview.maxChars, note: "\(preview.includedIDs.count)/\(preview.activeCount) 条")
                 HStack {
-                    Text("胶囊骨架")
+                    Text("L0 核心")
                         .font(DS.Font.mono(9.5))
                         .foregroundStyle(DS.Palette.textTertiary)
                     Spacer()
-                    Text("\(preview.capsuleHeaderChars) chars")
+                    Text("\(preview.capsuleHeaderChars) · 总计 \(preview.usedChars) chars")
                         .font(DS.Font.mono(9.5))
                         .monospacedDigit()
                         .foregroundStyle(DS.Palette.textSecondary)
+                }
+                if let lastRun = store.cruiseLastRuns[capsule.id],
+                   let laneSummary = lastRun.lanes?.compactMetricsText {
+                    HStack {
+                        Text("Cruise 2.0")
+                            .font(DS.Font.mono(9.5))
+                            .foregroundStyle(DS.Palette.textTertiary)
+                        Spacer()
+                        Text(laneSummary)
+                            .font(DS.Font.mono(9.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(DS.Palette.accent)
+                    }
                 }
             }
             .padding(8)
@@ -628,6 +713,16 @@ struct MemoryCapsuleInspectorView: View {
                         sectionLabel("元数据")
                         metaRow("ID", entry.id)
                         metaRow("节点", entry.host)
+                        metaRow("效用", entry.utility > 0 ? "★+\(entry.utility)" : (entry.utility < 0 ? "★\(entry.utility)" : "0"))
+                        if entry.expansions > 0 || entry.exposures > 0 {
+                            metaRow("展开 / 曝光", "\(entry.expansions) / \(entry.exposures)")
+                        }
+                        if !entry.paths.isEmpty {
+                            metaRow("路径作用域", entry.paths.joined(separator: ", "))
+                        }
+                        if entry.isInvalidated {
+                            metaRow("软失效", entry.supersededBy ?? entry.invalidatedAt ?? "已失效")
+                        }
                         metaRow("时间", entry.shortDay)
                         metaRow("更新", entry.effectiveUpdatedAt)
                         if let taskRef = entry.taskRef {
@@ -705,6 +800,36 @@ struct MemoryCapsuleInspectorView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(DS.Palette.textSecondary)
+
+                    Button {
+                        Task {
+                            if entry.isInvalidated {
+                                _ = await memoryStore.restoreEntry(
+                                    entry,
+                                    sshAlias: sshAlias,
+                                    activeScope: activeScope,
+                                    query: searchText
+                                )
+                            } else {
+                                let ok = await memoryStore.softInvalidateEntry(
+                                    entry,
+                                    reason: "manual",
+                                    sshAlias: sshAlias,
+                                    activeScope: activeScope,
+                                    query: searchText
+                                )
+                                if ok { onClose() }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            entry.isInvalidated ? "恢复" : "软失效",
+                            systemImage: entry.isInvalidated ? "arrow.uturn.backward" : "archivebox"
+                        )
+                        .font(DS.Font.meta)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(entry.isInvalidated ? DS.Palette.accent : DS.Palette.warning)
 
                     Spacer()
 

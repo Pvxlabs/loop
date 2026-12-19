@@ -105,6 +105,89 @@ struct MemoryEntryItem: Identifiable, Equatable, Hashable, Sendable {
     let isArchived: Bool
     let relativePath: String
     let localFilePath: String
+    let summary: String?
+    let paths: [String]
+    let utility: Int
+    let exposures: Int
+    let expansions: Int
+    let invalidatedAt: String?
+    let supersededBy: String?
+
+    init(
+        id: String,
+        timestamp: String,
+        updatedAt: String,
+        host: String,
+        project: String,
+        bucket: MemoryBucket,
+        taskRef: String?,
+        text: String,
+        deleted: Bool,
+        isArchived: Bool,
+        relativePath: String,
+        localFilePath: String,
+        summary: String? = nil,
+        paths: [String] = [],
+        utility: Int = 0,
+        exposures: Int = 0,
+        expansions: Int = 0,
+        invalidatedAt: String? = nil,
+        supersededBy: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.updatedAt = updatedAt
+        self.host = host
+        self.project = project
+        self.bucket = bucket
+        self.taskRef = taskRef
+        self.text = text
+        self.deleted = deleted
+        self.isArchived = isArchived
+        self.relativePath = relativePath
+        self.localFilePath = localFilePath
+        self.summary = summary
+        self.paths = paths
+        self.utility = utility
+        self.exposures = exposures
+        self.expansions = expansions
+        self.invalidatedAt = invalidatedAt
+        self.supersededBy = supersededBy
+    }
+
+    var isInvalidated: Bool {
+        let hasInv = !(invalidatedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasSup = !(supersededBy?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasInv || hasSup
+    }
+
+    var isActive: Bool {
+        !deleted && !isArchived && !isInvalidated
+    }
+
+    var isFalsified: Bool {
+        text.uppercased().contains("[FALSIFIED]")
+    }
+
+    var effectiveSummary: String {
+        if let s = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            return s
+        }
+        let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if clean.count <= 56 { return clean }
+        return String(clean.prefix(55)) + "…"
+    }
+
+    var utilityBadgeText: String? {
+        guard utility != 0 else { return nil }
+        return utility > 0 ? "★+\(utility)" : "★\(utility)"
+    }
+
+    var primaryPathLabel: String? {
+        guard let first = paths.first, !first.isEmpty else { return nil }
+        if paths.count == 1 { return first }
+        return "\(first) +\(paths.count - 1)"
+    }
 
     var effectiveUpdatedAt: String {
         let trimmed = updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -268,7 +351,10 @@ private struct LearnedSkillWire: Decodable {
     let id: String?
     let title: String?
     let body: String?
+    let paths: [String]?
+    let always_on: Bool?
     let hits: UInt64?
+    let utility_score: Int?
     let created_at: String?
     let last_used_at: String?
     let source_hint: String?
@@ -278,7 +364,10 @@ private struct LearnedSkillWire: Decodable {
             id: id ?? UUID().uuidString,
             title: title ?? "",
             body: body ?? "",
+            paths: paths ?? [],
+            alwaysOn: always_on ?? false,
             hits: hits ?? 0,
+            utilityScore: utility_score ?? 0,
             createdAt: created_at ?? "",
             lastUsedAt: last_used_at ?? created_at ?? "",
             sourceHint: source_hint
@@ -408,8 +497,12 @@ enum MemoryNodeIdentity {
 enum MemoryMarkdownCodec {
     static let defaultMaxPromptChars = 3200
     static let defaultGlobalIronRulesChars = 1000
+    static let defaultV2IndexMaxChars = 900
+    static let defaultV2InlineSkillsMaxChars = 460
     static let maxActiveEntriesPerFile = 160
+    static let maxV2IndexItems = 12
     static let promptHeader = "[Loop Shared Memory — cross-host decisions & research]"
+    static let v2IndexHeader = "[Loop Memory Index — progressive disclosure]"
     static let globalIronRulesHeader = "[Loop Global Iron Rules — cross-project constraints]"
     static let maxInjectedSkillsPerPrompt = 4
     static let maxInjectedSkillsChars = 700
@@ -530,7 +623,7 @@ enum MemoryMarkdownCodec {
 
         let queryTokens = query.map(extractKeywords)?.map { $0.lowercased() } ?? []
         let ranked = byID.values
-            .filter { !$0.deleted }
+            .filter { !$0.deleted && !$0.isInvalidated }
             .sorted { lhs, rhs in
                 let sl = relevanceScore(lhs, normalizedProject: normalizedProject, queryTokens: queryTokens)
                 let sr = relevanceScore(rhs, normalizedProject: normalizedProject, queryTokens: queryTokens)
@@ -616,57 +709,12 @@ enum MemoryMarkdownCodec {
         entries: [MemoryEntryItem],
         capsule: MemoryCapsule,
         query: String? = nil,
-        maxChars: Int = defaultMaxPromptChars,
-        globalMaxChars: Int = defaultGlobalIronRulesChars
+        maxChars: Int = defaultV2IndexMaxChars,
+        globalMaxChars: Int = 0
     ) -> MemoryPromptPreview {
         let queryTokens = query.map(extractKeywords)?.map { $0.lowercased() } ?? []
+        let queryLower = (query ?? "").lowercased()
 
-        // Tier 1: Global Iron Rules (independent compact budget)
-        var globalByID: [String: MemoryEntryItem] = [:]
-        for entry in entries where !entry.isArchived && entry.project.caseInsensitiveCompare("global") == .orderedSame {
-            if let existing = globalByID[entry.id] {
-                if compareLWW(entry, existing) == .orderedDescending {
-                    globalByID[entry.id] = entry
-                }
-            } else {
-                globalByID[entry.id] = entry
-            }
-        }
-        let rankedGlobal = globalByID.values
-            .filter { !$0.deleted }
-            .sorted { lhs, rhs in
-                let sl = relevanceScore(lhs, normalizedProject: nil, queryTokens: queryTokens)
-                let sr = relevanceScore(rhs, normalizedProject: nil, queryTokens: queryTokens)
-                if sl != sr { return sl > sr }
-                let updOrder = compareTimestamps(rhs.effectiveUpdatedAt, lhs.effectiveUpdatedAt)
-                if updOrder != .orderedSame { return updOrder == .orderedAscending }
-                return lhs.id < rhs.id
-            }
-
-        let globalHeaderChars = globalIronRulesHeader.unicodeScalars.count
-        var globalLines = [globalIronRulesHeader]
-        var globalUsed = globalHeaderChars
-        var globalIncludedIDs: [String] = []
-        var globalSaturated = globalMaxChars <= globalHeaderChars
-        for entry in rankedGlobal {
-            if globalSaturated || globalIncludedIDs.count >= maxActiveEntriesPerFile {
-                globalSaturated = true
-                continue
-            }
-            let line = "- [\(entry.shortDay) · \(entry.host) · global] \(entry.text)"
-            let lineChars = line.unicodeScalars.count
-            if globalUsed + 1 + lineChars > globalMaxChars {
-                globalSaturated = true
-                continue
-            }
-            globalUsed += 1 + lineChars
-            globalLines.append(line)
-            globalIncludedIDs.append(entry.id)
-        }
-        let globalBlock = globalIncludedIDs.isEmpty ? "" : globalLines.joined(separator: "\n")
-        let globalChars = globalBlock.unicodeScalars.count
-
-        // Tier 2: Exclusive Capsule Memory (non-global whitelist)
         let domainProjects = capsule.memoryProjects.filter {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("global") != .orderedSame
         }
@@ -688,43 +736,21 @@ enum MemoryMarkdownCodec {
         }
 
         let ranked = byID.values
-            .filter { !$0.deleted }
+            .filter { !$0.deleted && !$0.isInvalidated }
             .sorted { lhs, rhs in
                 let sl = relevanceScore(lhs, normalizedProject: domainProjects.first, queryTokens: queryTokens)
+                    + max(-16, min(40, lhs.utility * 8))
+                    + (lhs.isFalsified ? 10 : 0)
                 let sr = relevanceScore(rhs, normalizedProject: domainProjects.first, queryTokens: queryTokens)
+                    + max(-16, min(40, rhs.utility * 8))
+                    + (rhs.isFalsified ? 10 : 0)
                 if sl != sr { return sl > sr }
                 let updOrder = compareTimestamps(rhs.effectiveUpdatedAt, lhs.effectiveUpdatedAt)
                 if updOrder != .orderedSame { return updOrder == .orderedAscending }
                 return lhs.id < rhs.id
             }
 
-        let headerChars = promptHeader.unicodeScalars.count
-        var memLines = [promptHeader]
-        var used = headerChars
-        var includedIDs: [String] = []
-        var truncatedIDs: [String] = []
-        var saturated = maxChars <= headerChars
-
-        for entry in ranked {
-            if saturated || includedIDs.count >= maxActiveEntriesPerFile {
-                saturated = true
-                truncatedIDs.append(entry.id)
-                continue
-            }
-            let scopeLabel = "\(entry.project)/\(entry.bucket.rawValue)"
-            let line = "- [\(entry.shortDay) · \(entry.host) · \(scopeLabel)] \(entry.text)"
-            let lineChars = line.unicodeScalars.count
-            if used + 1 + lineChars > maxChars {
-                saturated = true
-                truncatedIDs.append(entry.id)
-                continue
-            }
-            used += 1 + lineChars
-            memLines.append(line)
-            includedIDs.append(entry.id)
-        }
-
-        // Tier 3: Capsule skeleton metadata (counted separately)
+        // L0 Core: Capsule skeleton + path-scoped inline skills (<= 460 chars) + CapsuleLedger handoff
         var capLines = [
             "[Active Memory Capsule: \(capsule.name)]",
             "- Capsule: \(capsule.id) (\(capsule.origin.rawValue)) — \(capsule.description)",
@@ -746,19 +772,85 @@ enum MemoryMarkdownCodec {
         if !capsule.mcps.isEmpty {
             capLines.append("- MCP Whitelist: \(capsule.mcps.joined(separator: ", "))")
         }
+
+        var inlineSkillChars = 0
+        var deferredSkills: [CapsuleSkill] = []
         for skill in selectSkillsForPrompt(capsule: capsule, query: query) {
+            let pathMatches = skill.paths.isEmpty || skill.alwaysOn || skill.paths.contains { pat in
+                let stem = pat.replacingOccurrences(of: "/**", with: "").replacingOccurrences(of: "/*", with: "").lowercased()
+                return !stem.isEmpty && !queryLower.isEmpty && queryLower.contains(stem)
+            }
             let rendered = skill.body.isEmpty ? skill.title : "\(skill.title)：\(skill.body)"
-            capLines.append("- Skill/Runbook: \(rendered)")
+            let line = "- Skill/Runbook: \(rendered)"
+            if pathMatches && inlineSkillChars + line.unicodeScalars.count <= defaultV2InlineSkillsMaxChars {
+                inlineSkillChars += line.unicodeScalars.count
+                capLines.append(line)
+            } else {
+                deferredSkills.append(skill)
+            }
         }
         if !capsule.routingHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             capLines.append("- Routing Hint: \(capsule.routingHint.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
+        if let ledger = capsule.ledger, !ledger.activeGoal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var ledgerParts = ["Goal: \(ledger.activeGoal)"]
+            if !ledger.openBlockers.isEmpty {
+                ledgerParts.append("Blockers: \(ledger.openBlockers.joined(separator: "; "))")
+            }
+            if let next = ledger.nextStep, !next.isEmpty {
+                ledgerParts.append("Next: \(next)")
+            }
+            capLines.append("- Handoff Ledger (ledger:\(capsule.id)): \(ledgerParts.joined(separator: " | "))")
+        }
 
-        let memBlock = includedIDs.isEmpty ? "" : memLines.joined(separator: "\n")
+        // L1 Progressive Memory Index (<= 900 chars)
+        let expandFooter = "Use loop_memory_expand(ids: [\"m:<id>\"]) to inspect full entry or skill bodies on demand."
+        var indexLines = [v2IndexHeader]
+        var used = v2IndexHeader.unicodeScalars.count + 1 + expandFooter.unicodeScalars.count
+        var includedIDs: [String] = []
+        var truncatedIDs: [String] = []
+        var saturated = maxChars <= used
+
+        for entry in ranked {
+            if saturated || includedIDs.count >= maxV2IndexItems {
+                saturated = true
+                truncatedIDs.append(entry.id)
+                continue
+            }
+            let utilTag: String = {
+                if entry.utility > 0 { return " | ★+\(entry.utility)" }
+                if entry.utility < 0 { return " | ★\(entry.utility)" }
+                return ""
+            }()
+            let summaryText = entry.isFalsified ? entry.text : entry.effectiveSummary
+            let line = "- [m:\(entry.id) | \(entry.project)/\(entry.bucket.rawValue)\(utilTag)] \(summaryText)"
+            let lineChars = line.unicodeScalars.count
+            if used + 1 + lineChars > maxChars {
+                saturated = true
+                truncatedIDs.append(entry.id)
+                continue
+            }
+            used += 1 + lineChars
+            indexLines.append(line)
+            includedIDs.append(entry.id)
+        }
+        for sk in deferredSkills.prefix(3) {
+            let scopeTag = sk.paths.first.map { " | \($0)" } ?? ""
+            let line = "- [s:\(sk.id) | skill\(scopeTag)] \(sk.title)"
+            if used + 1 + line.unicodeScalars.count <= maxChars {
+                used += 1 + line.unicodeScalars.count
+                indexLines.append(line)
+            }
+        }
+        if !includedIDs.isEmpty || !deferredSkills.isEmpty {
+            indexLines.append(expandFooter)
+        }
+
+        let memBlock = (includedIDs.isEmpty && deferredSkills.isEmpty) ? "" : indexLines.joined(separator: "\n")
         let capBlock = capLines.joined(separator: "\n")
         let memoryChars = memBlock.unicodeScalars.count
         let capsuleHeaderChars = capBlock.unicodeScalars.count
-        let sections = [globalBlock, memBlock, capBlock].filter { !$0.isEmpty }
+        let sections = [capBlock, memBlock].filter { !$0.isEmpty }
         let combined = sections.joined(separator: "\n\n")
 
         return MemoryPromptPreview(
@@ -766,18 +858,17 @@ enum MemoryMarkdownCodec {
             usedChars: combined.unicodeScalars.count,
             maxChars: maxChars,
             activeCount: ranked.count,
-            maxActiveEntries: maxActiveEntriesPerFile,
+            maxActiveEntries: maxV2IndexItems,
             truncatedCount: truncatedIDs.count,
             includedIDs: includedIDs,
             truncatedIDs: truncatedIDs,
-            globalChars: globalChars,
+            globalChars: 0,
             globalMaxChars: globalMaxChars,
-            globalIncludedCount: globalIncludedIDs.count,
+            globalIncludedCount: 0,
             memoryChars: memoryChars,
             capsuleHeaderChars: capsuleHeaderChars
         )
     }
-
     static func selectSkillsForPrompt(capsule: MemoryCapsule, query: String?) -> [CapsuleSkill] {
         let candidates = capsule.effectiveSkills
         guard !candidates.isEmpty else { return [] }
@@ -902,7 +993,14 @@ enum MemoryMarkdownCodec {
                         deleted: meta.deleted,
                         isArchived: isArchived,
                         relativePath: relativePath,
-                        localFilePath: localFilePath
+                        localFilePath: localFilePath,
+                        summary: meta.summary,
+                        paths: meta.paths,
+                        utility: meta.utility,
+                        exposures: meta.exposures,
+                        expansions: meta.expansions,
+                        invalidatedAt: meta.invalidatedAt,
+                        supersededBy: meta.supersededBy
                     ))
                 }
             } else {
@@ -1026,6 +1124,17 @@ enum MemoryMarkdownCodec {
         let task: String?
         let bucket: String?
         let deleted: Bool
+        let summary: String?
+        let paths: [String]
+        let utility: Int
+        let exposures: Int
+        let expansions: Int
+        let invalidatedAt: String?
+        let supersededBy: String?
+    }
+
+    private static func percentDecodeAttr(_ raw: String) -> String {
+        raw.removingPercentEncoding ?? raw
     }
 
     private static func parseMarkerLine(_ line: String) -> MarkerMeta? {
@@ -1045,6 +1154,13 @@ enum MemoryMarkdownCodec {
         var task: String? = nil
         var bucket: String? = nil
         var deleted = false
+        var summary: String? = nil
+        var paths: [String] = []
+        var utility = 0
+        var exposures = 0
+        var expansions = 0
+        var invalidatedAt: String? = nil
+        var supersededBy: String? = nil
 
         for part in inner.split(whereSeparator: \.isWhitespace) {
             guard let eqIdx = part.firstIndex(of: "=") else { continue }
@@ -1065,13 +1181,53 @@ enum MemoryMarkdownCodec {
                 if !val.isEmpty && val != "-" { bucket = val }
             case "deleted":
                 deleted = (val == "1" || val == "true" || val == "yes")
+            case "summary":
+                if !val.isEmpty && val != "-" {
+                    let dec = percentDecodeAttr(val).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !dec.isEmpty { summary = dec }
+                }
+            case "paths":
+                if !val.isEmpty && val != "-" {
+                    paths = val
+                        .split(separator: ",")
+                        .map { percentDecodeAttr(String($0)).trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                }
+            case "utility":
+                if let n = Int(val) { utility = n }
+            case "exposures":
+                if let n = Int(val), n >= 0 { exposures = n }
+            case "expansions":
+                if let n = Int(val), n >= 0 { expansions = n }
+            case "invalidated_at":
+                if !val.isEmpty && val != "-" { invalidatedAt = val }
+            case "superseded_by":
+                if !val.isEmpty && val != "-" {
+                    let dec = percentDecodeAttr(val).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !dec.isEmpty { supersededBy = dec }
+                }
             default:
                 break
             }
         }
         guard !id.isEmpty else { return nil }
         if ts.isEmpty, let updatedAt { ts = updatedAt }
-        return MarkerMeta(id: id, ts: ts, updatedAt: updatedAt, host: host, task: task, bucket: bucket, deleted: deleted)
+        return MarkerMeta(
+            id: id,
+            ts: ts,
+            updatedAt: updatedAt,
+            host: host,
+            task: task,
+            bucket: bucket,
+            deleted: deleted,
+            summary: summary,
+            paths: paths,
+            utility: utility,
+            exposures: exposures,
+            expansions: expansions,
+            invalidatedAt: invalidatedAt,
+            supersededBy: supersededBy
+        )
     }
 
     private static func stripDisplayPrefix(_ line: String) -> String {
@@ -1129,16 +1285,38 @@ enum MemoryMarkdownCodec {
     }
 
     private static func compareLWW(_ lhs: MemoryEntryItem, _ rhs: MemoryEntryItem) -> ComparisonResult {
-        let ld = lhs.effectiveDate
-        let rd = rhs.effectiveDate
-        if let ld, let rd, ld != rd {
-            return ld < rd ? .orderedAscending : .orderedDescending
-        }
-        if lhs.effectiveUpdatedAt != rhs.effectiveUpdatedAt {
+        if let ld = lhs.effectiveDate, let rd = rhs.effectiveDate {
+            if ld != rd {
+                return ld < rd ? .orderedAscending : .orderedDescending
+            }
+        } else if lhs.effectiveUpdatedAt != rhs.effectiveUpdatedAt {
             return lhs.effectiveUpdatedAt < rhs.effectiveUpdatedAt ? .orderedAscending : .orderedDescending
         }
         if lhs.deleted != rhs.deleted {
             return lhs.deleted ? .orderedDescending : .orderedAscending
+        }
+        if lhs.isInvalidated != rhs.isInvalidated {
+            return lhs.isInvalidated ? .orderedDescending : .orderedAscending
+        }
+        if lhs.utility != rhs.utility {
+            return lhs.utility < rhs.utility ? .orderedAscending : .orderedDescending
+        }
+        if lhs.expansions != rhs.expansions {
+            return lhs.expansions < rhs.expansions ? .orderedAscending : .orderedDescending
+        }
+        if lhs.exposures != rhs.exposures {
+            return lhs.exposures < rhs.exposures ? .orderedAscending : .orderedDescending
+        }
+        if lhs.text != rhs.text {
+            return lhs.text < rhs.text ? .orderedAscending : .orderedDescending
+        }
+        if lhs.host != rhs.host {
+            return lhs.host < rhs.host ? .orderedAscending : .orderedDescending
+        }
+        let lTask = lhs.taskRef ?? ""
+        let rTask = rhs.taskRef ?? ""
+        if lTask != rTask {
+            return lTask < rTask ? .orderedAscending : .orderedDescending
         }
         if lhs.isArchived != rhs.isArchived {
             return lhs.isArchived ? .orderedAscending : .orderedDescending
@@ -1293,7 +1471,11 @@ final class MemoryStore: ObservableObject {
     }
 
     var activeEntries: [MemoryEntryItem] {
-        entries.filter { !$0.deleted && !$0.isArchived }
+        entries.filter { $0.isActive }
+    }
+
+    var invalidatedEntriesCount: Int {
+        entries.filter { !$0.deleted && !$0.isArchived && $0.isInvalidated }.count
     }
 
     var totalActiveCount: Int {
@@ -1583,6 +1765,39 @@ final class MemoryStore: ObservableObject {
                 sshAlias: peer
             )
             scheduleUndoBanner(for: entry)
+            applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    func softInvalidateEntry(
+        _ entry: MemoryEntryItem,
+        reason: String = "manual",
+        sshAlias: String,
+        activeScope: MemoryScope,
+        query: String
+    ) async -> Bool {
+        self.activeScope = activeScope
+        self.activeQuery = query
+        isMutating = true
+        defer { isMutating = false }
+
+        let peer = sshAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "p620" : sshAlias
+        let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "manual" : reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseArgs = ["memory-invalidate", "--id", entry.id, "--by", cleanReason]
+        let localArgs = baseArgs + ["--peer", peer]
+        let remoteArgs = baseArgs + ["--no-sync"]
+
+        do {
+            let outcome = try await executeMutationWithFallback(
+                localArgs: localArgs,
+                remoteArgs: remoteArgs,
+                sshAlias: peer
+            )
             applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
             return true
         } catch {

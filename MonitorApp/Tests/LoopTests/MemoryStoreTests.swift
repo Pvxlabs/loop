@@ -396,4 +396,135 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertNotNil(store.errorMessage)
         XCTAssertFalse(emissions.contains(where: { $0 == nil }), "errorMessage must never be cleared before poll finishes")
     }
+
+    @MainActor
+    func testV2MarkerParsingSoftInvalidationAndProgressiveCapsuleIndexPreview() async throws {
+        let encodedSummary = "SQLite%20WAL%20%E4%B8%B2%E8%A1%8C%E4%BA%8B%E5%8A%A1%E9%94%81"
+        let sample = """
+        # Loop Decisions · loop
+
+        <!-- loop-mem:id=v2active0001 ts=2026-12-19T01:00:00.000Z updated_at=2026-12-19T02:00:00.000Z host=imac task=tsk_901 bucket=decisions summary=\(encodedSummary) paths=kernel/src/engine/store.rs,MonitorApp/Sources/Loop/** utility=4 exposures=5 expansions=3 -->
+        - **[2026-12-19 · imac]** Use IMMEDIATE transactions and 5000ms busy_timeout in store.rs to serialize concurrent writes.
+
+        <!-- loop-mem:id=v2stale00002 ts=2026-12-18T01:00:00.000Z updated_at=2026-12-19T02:05:00.000Z host=p620 task=- bucket=research utility=-1 exposures=21 expansions=0 invalidated_at=2026-12-19T02:05:00.000Z superseded_by=v2active0001 -->
+        - **[2026-12-18 · p620]** Superseded draft note that was soft-invalidated.
+        """
+
+        let parsed = MemoryMarkdownCodec.parseMarkdownDocument(
+            sample,
+            project: "loop",
+            bucket: .decisions,
+            isArchived: false,
+            relativePath: "projects/loop/decisions.md",
+            localFilePath: "/tmp/projects/loop/decisions.md"
+        )
+        XCTAssertEqual(parsed.count, 2)
+
+        let active = parsed[0]
+        XCTAssertTrue(active.isActive)
+        XCTAssertFalse(active.isInvalidated)
+        XCTAssertEqual(active.summary, "SQLite WAL 串行事务锁")
+        XCTAssertEqual(active.paths, ["kernel/src/engine/store.rs", "MonitorApp/Sources/Loop/**"])
+        XCTAssertEqual(active.utility, 4)
+        XCTAssertEqual(active.exposures, 5)
+        XCTAssertEqual(active.expansions, 3)
+        XCTAssertEqual(active.utilityBadgeText, "★+4")
+        XCTAssertEqual(active.primaryPathLabel, "kernel/src/engine/store.rs +1")
+
+        let stale = parsed[1]
+        XCTAssertTrue(stale.isInvalidated)
+        XCTAssertFalse(stale.isActive)
+        XCTAssertEqual(stale.supersededBy, "v2active0001")
+
+        let capsule = MemoryCapsule(
+            id: "loop-dev",
+            name: "Loop 研发",
+            icon: "cpu",
+            origin: .builtin,
+            description: "Loop Rust kernel & SwiftUI",
+            repos: ["loop"],
+            memoryProjects: ["loop"],
+            mcps: ["Loop"],
+            learnedSkills: [
+                CapsuleSkill(
+                    id: "always-wal",
+                    title: "WAL 锁纪律",
+                    body: "并发写统一走 IMMEDIATE 事务",
+                    paths: [],
+                    alwaysOn: true,
+                    hits: 3,
+                    utilityScore: 5
+                ),
+                CapsuleSkill(
+                    id: "swiftui-only",
+                    title: "MemoryView VStack 规范",
+                    body: "使用确定性 VStack 避免高度抖动",
+                    paths: ["MonitorApp/Sources/Loop/**"],
+                    alwaysOn: false,
+                    hits: 2,
+                    utilityScore: 2
+                )
+            ],
+            ledger: CapsuleLedger(
+                capsuleId: "loop-dev",
+                activeGoal: "完成记忆胶囊 V2 四阶段改造",
+                verifiedArtifacts: ["kernel/src/engine/cruise.rs"],
+                openBlockers: [],
+                nextStep: "跑通全量单测",
+                lastTaskRef: "tsk_901"
+            )
+        )
+
+        let preview = MemoryMarkdownCodec.renderCapsulePromptPreview(
+            entries: parsed,
+            capsule: capsule,
+            query: "审计 store.rs 事务"
+        )
+        XCTAssertEqual(preview.globalChars, 0, "Global Iron Rules retired in V2")
+        XCTAssertEqual(preview.maxChars, 900)
+        XCTAssertEqual(preview.activeCount, 1, "Soft-invalidated entry must be excluded from active index")
+        XCTAssertEqual(preview.includedIDs, ["v2active0001"])
+        XCTAssertTrue(preview.renderedText.contains("[Loop Memory Index — progressive disclosure]"))
+        XCTAssertTrue(preview.renderedText.contains("[m:v2active0001 | loop/decisions | ★+4] SQLite WAL 串行事务锁"))
+        XCTAssertTrue(preview.renderedText.contains("Handoff Ledger (ledger:loop-dev): Goal: 完成记忆胶囊 V2 四阶段改造"))
+        XCTAssertTrue(preview.renderedText.contains("[s:swiftui-only | skill | MonitorApp/Sources/Loop/**] MemoryView VStack 规范"))
+        XCTAssertFalse(preview.renderedText.contains("v2stale00002"))
+        XCTAssertLessThan(preview.usedChars, 2_300)
+
+        // Verify softInvalidateEntry dispatches memory-invalidate --id <id> --by <reason>
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-mem-inv-\(UUID().uuidString)", isDirectory: true)
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-home-inv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            try? FileManager.default.removeItem(at: tempHome)
+        }
+
+        final class ArgBox: @unchecked Sendable {
+            var recorded: [[String]] = []
+        }
+        let box = ArgBox()
+        let store = MemoryStore(
+            memoryRoot: tempRoot,
+            homeDirectory: tempHome,
+            localNodeLabel: "imac",
+            localBinaryResolver: { "/fake/loop-supervisor" },
+            processRunner: { _, args, _ in
+                box.recorded.append(args)
+                return (0, "{}", "")
+            }
+        )
+        let ok = await store.softInvalidateEntry(
+            active,
+            reason: "manual:ui",
+            sshAlias: "p620",
+            activeScope: .all,
+            query: ""
+        )
+        XCTAssertTrue(ok)
+        XCTAssertTrue(box.recorded.contains(["memory-invalidate", "--id", "v2active0001", "--by", "manual:ui", "--peer", "p620"]))
+    }
 }

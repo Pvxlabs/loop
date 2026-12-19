@@ -83,7 +83,14 @@ public protocol CruiseServing: Sendable {
     func fetchCruise(capsuleID: String?) async throws -> CruiseStateSnapshot
     func updateCruiseConfig(_ config: CruiseConfig) async throws -> CruiseStateSnapshot
     func triggerCruiseRun(capsuleID: String) async throws -> CruiseStateSnapshot
+    func triggerCruiseRun(capsuleID: String, lane: String?) async throws -> CruiseStateSnapshot
     func decideCruiseProposal(id: String, decision: String, reason: String?) async throws -> CruiseStateSnapshot
+}
+
+public extension CruiseServing {
+    func triggerCruiseRun(capsuleID: String, lane: String?) async throws -> CruiseStateSnapshot {
+        try await triggerCruiseRun(capsuleID: capsuleID)
+    }
 }
 
 /// Hot-reloadable control-plane routing policy endpoints (`/v1/routing/policy`).
@@ -1185,11 +1192,19 @@ public actor ObserverClient: ObserverServing, ArchiveSyncServing, CapsuleServing
     }
 
     public func triggerCruiseRun(capsuleID: String) async throws -> CruiseStateSnapshot {
+        try await triggerCruiseRun(capsuleID: capsuleID, lane: nil)
+    }
+
+    public func triggerCruiseRun(capsuleID: String, lane: String?) async throws -> CruiseStateSnapshot {
         let trimmed = capsuleID.trimmingCharacters(in: .whitespacesAndNewlines)
         let checked = try checkedRef(trimmed.isEmpty ? "auto" : trimmed)
+        let cleanLane = lane?.trimmingCharacters(in: .whitespacesAndNewlines)
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
-        let body = try encoder.encode(CruiseRunRequest(capsuleId: checked))
+        let body = try encoder.encode(CruiseRunRequest(
+            capsuleId: checked,
+            lane: (cleanLane?.isEmpty == false) ? cleanLane : nil
+        ))
         let snap: CruiseStateSnapshot = try await send("POST", "v1/cruise/run", body: body)
         guard snap.schemaVersion == "1" else { throw MonitorError.incompatibleSchema }
         return snap
@@ -1834,10 +1849,14 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
     }
 
     func triggerCruiseRun(capsuleID: String) async throws -> CruiseStateSnapshot {
+        try await triggerCruiseRun(capsuleID: capsuleID, lane: nil)
+    }
+
+    func triggerCruiseRun(capsuleID: String, lane: String?) async throws -> CruiseStateSnapshot {
         var firstError: Error?
         for client in clients {
             do {
-                _ = try await client.triggerCruiseRun(capsuleID: capsuleID)
+                _ = try await client.triggerCruiseRun(capsuleID: capsuleID, lane: lane)
                 return try await fetchCruise(capsuleID: nil)
             } catch {
                 firstError = firstError ?? error

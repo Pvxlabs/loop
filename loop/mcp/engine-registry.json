@@ -576,7 +576,7 @@
     },
     {
       "name": "loop_cruise_run",
-      "description": "Run one read-only Proactive Cruise pass for a Memory Capsule (FACTS.md + whitelist memory + [FALSIFIED] guardrails + preference signals) and return up to 2 curated proposals.",
+      "description": "Run a Cruise 2.0 pass for a Memory Capsule across multi-lane DeepSeek self-healing ('hygiene'), cross-task skill/guardrail synthesis ('rumination'), and taste-filtered evolution proposals ('proposal').",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -584,7 +584,12 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 64,
-            "description": "Target Memory Capsule slug (e.g. 'strategy-dev', 'loop-dev', 'infra-ops')."
+            "description": "Target Memory Capsule slug (e.g. 'strategy-dev', 'loop-dev', 'infra-ops', or 'auto')."
+          },
+          "lane": {
+            "type": "string",
+            "enum": ["auto", "all", "hygiene", "rumination", "proposal"],
+            "description": "Optional Cruise 2.0 lane mode ('auto' runs quota-adaptive 3-lane Hygiene -> Rumination -> Proposal)."
           }
         },
         "required": ["capsule_id"],

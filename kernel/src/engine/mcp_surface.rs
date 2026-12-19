@@ -49,6 +49,13 @@ pub fn registry() -> Value {
                     "description": "Include tombstone-deleted (deleted=1) entries for inspection and restoration."
                 })
             });
+            props.entry("include_invalidated").or_insert_with(|| {
+                json!({
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Include bi-temporally invalidated (superseded_by / invalidated_at) entries for historical audit."
+                })
+            });
         }
         let extra_tools = [
             json!({
@@ -128,6 +135,33 @@ pub fn registry() -> Value {
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
             }),
+            json!({
+                "name": "loop_memory_expand",
+                "description": "Batch-expand full details for 1-line [Loop Memory Index] items ('m:<id>' memories, 's:<id>' deferred capsule skills, or 'ledger:<capsule_id>' active capsule ledgers). Allowed in read-only mode.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ids": {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 1 },
+                            "minItems": 1,
+                            "maxItems": 32,
+                            "description": "List of index identifiers to expand (e.g. ['m:a1b2c3d4e5f6', 's:sk_01', 'ledger:loop-dev'])."
+                        },
+                        "capsule_id": {
+                            "type": "string",
+                            "description": "Optional active capsule slug for faster skill lookup."
+                        },
+                        "task_ref": {
+                            "type": "string",
+                            "description": "Optional task_ref for attributing memory expansion telemetry (defaults to LOOP_TASK_REF when present)."
+                        }
+                    },
+                    "required": ["ids"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+            }),
         ];
         for extra in extra_tools {
             let name = extra["name"].as_str().unwrap_or("");
@@ -196,6 +230,7 @@ fn default_tool_annotations(name: &str) -> Value {
             | "loop_supervisor_escalate"
             | "loop_memory_read"
             | "loop_memory_prompt_preview"
+            | "loop_memory_expand"
             | "loop_cruise_list"
     );
     let destructive = matches!(
@@ -472,6 +507,7 @@ impl Surface {
             "loop_list_tasks"
             | "loop_memory_read"
             | "loop_memory_prompt_preview"
+            | "loop_memory_expand"
             | "loop_cruise_list" => Some(
                 self.invoke_local(name, &clean_args)
                     .map(|val| router.stamp_and_record_local(val)),
@@ -578,6 +614,7 @@ impl Surface {
             "loop_memory_delete" => self.memory_delete(arguments),
             "loop_memory_restore" => self.memory_restore(arguments),
             "loop_memory_prompt_preview" => self.memory_prompt_preview(arguments),
+            "loop_memory_expand" => self.memory_expand(arguments),
             "loop_memory_sync" => self.memory_sync(arguments),
             "loop_memory_consolidate" => self.memory_consolidate(arguments),
             "loop_memory_learn" => self.memory_learn(arguments),
@@ -1585,13 +1622,16 @@ impl Surface {
             .unwrap_or(20)
             .clamp(1, 100);
         let include_deleted = optional_bool(arguments, "include_deleted")?.unwrap_or(false);
-        Ok(memory::read_summary_json_with_options(
+        let include_invalidated =
+            optional_bool(arguments, "include_invalidated")?.unwrap_or(include_deleted);
+        Ok(memory::read_summary_json_with_full_options(
             &memory::memory_root(),
             project.as_deref(),
             bucket.as_deref(),
             query.as_deref(),
             limit,
             include_deleted,
+            include_invalidated,
         ))
     }
 
@@ -1695,6 +1735,76 @@ impl Surface {
             ),
             None => memory::render_prompt_preview(&root, project.as_deref(), max_chars),
         })
+    }
+
+    fn memory_expand(&self, arguments: &Value) -> Result<Value> {
+        let Some(raw_ids) = arguments.get("ids") else {
+            return Err("IDS_REQUIRED".into());
+        };
+        let Some(arr) = raw_ids.as_array() else {
+            return Err("IDS_INVALID".into());
+        };
+        let mut ids = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err("IDS_INVALID".into());
+            };
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                ids.push(trimmed.to_owned());
+            }
+        }
+        if ids.is_empty() {
+            return Err("IDS_REQUIRED".into());
+        }
+        let explicit_capsule_id = optional_str(arguments, "capsule_id")?;
+        let task_ref = match optional_str(arguments, "task_ref")? {
+            Some(explicit) => Some(explicit),
+            None => std::env::var("LOOP_TASK_REF")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+        };
+        let task_row = match task_ref.as_deref() {
+            Some(tr) => self.store.get_task(tr).ok().flatten(),
+            None => None,
+        };
+        let effective_capsule_id = explicit_capsule_id.or_else(|| {
+            task_row
+                .as_ref()
+                .and_then(|t| t.capsule_id.clone())
+                .filter(|c| c != "none")
+        });
+        let mem_root = memory::memory_root_for_db(self.store.path());
+        let cap_root = capsules::capsules_root_for_db(self.store.path());
+        let expanded = memory::expand_memory_and_skills(
+            &mem_root,
+            &cap_root,
+            &ids,
+            effective_capsule_id.as_deref(),
+        )?;
+        if let Some(ref task) = task_row {
+            let exec_ref = self
+                .store
+                .latest_execution(&task.task_ref)
+                .ok()
+                .flatten()
+                .map(|e| e.execution_ref);
+            let _ = self.store.append_event(
+                &task.task_ref,
+                exec_ref.as_deref(),
+                "memory.expanded",
+                "exact",
+                None,
+                &json!({
+                    "requested_ids": ids,
+                    "expanded_memory_ids": expanded["expanded_memory_ids"],
+                    "expanded_skill_ids": expanded["expanded_skill_ids"],
+                    "not_found": expanded["not_found"],
+                }),
+            );
+        }
+        Ok(expanded)
     }
 
     fn memory_sync(&self, arguments: &Value) -> Result<Value> {
@@ -1803,16 +1913,19 @@ impl Surface {
 
     fn cruise_run(&self, arguments: &Value) -> Result<Value> {
         let capsule_id = required_str(arguments, "capsule_id")?;
+        let lane_raw = optional_str(arguments, "lane")?;
+        let lane_mode = cruise::CruiseLaneMode::parse_opt(lane_raw.as_deref())?;
         let cruise_root = cruise::cruise_dir_for_db(self.store.path());
         let capsules_root = capsules::capsules_root_for_db(self.store.path());
         let mem_root = memory::memory_root_for_db(self.store.path());
         let known_workspaces = self.store.list_workspace_memory(50).unwrap_or_default();
-        let outcome = cruise::run_cruise_for_capsule(
+        let outcome = cruise::run_cruise_for_capsule_with_mode(
             &cruise_root,
             &capsules_root,
             &mem_root,
             capsule_id,
             &known_workspaces,
+            lane_mode,
         )?;
         serde_json::to_value(outcome).map_err(|e| format!("CRUISE_ENCODE:{e}"))
     }
@@ -1883,6 +1996,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "loop_supervisor_escalate"
             | "loop_memory_read"
             | "loop_memory_prompt_preview"
+            | "loop_memory_expand"
             | "loop_cruise_list"
             | "loop_ask_user"
     )
@@ -1918,6 +2032,7 @@ fn is_known_tool(name: &str) -> bool {
             | "loop_memory_delete"
             | "loop_memory_restore"
             | "loop_memory_prompt_preview"
+            | "loop_memory_expand"
             | "loop_memory_sync"
             | "loop_memory_consolidate"
             | "loop_memory_learn"
@@ -3067,6 +3182,10 @@ esac
         assert!(status["host"].is_string());
         let cruise = surface.invoke("loop_cruise_list", &json!({})).unwrap();
         assert_eq!(cruise["schema_version"], "1");
+        let expanded = surface
+            .invoke("loop_memory_expand", &json!({"ids": ["m:missing"]}))
+            .unwrap();
+        assert!(expanded["items"].is_array());
 
         // Write tools are blocked with READ_ONLY_MODE.
         for (tool, args) in [
@@ -3417,6 +3536,7 @@ esac
             "loop_supervisor_escalate",
             "loop_memory_read",
             "loop_memory_prompt_preview",
+            "loop_memory_expand",
             "loop_cruise_list",
         ];
 
@@ -3621,6 +3741,88 @@ esac
                 json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn v2_mcp_memory_expand_and_cruise_run_lane_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mcp_v2.sqlite3");
+        let store = Arc::new(Store::open(&db_path).unwrap());
+        let cap_root = crate::engine::capsules::capsules_root_for_db(&db_path);
+        let mem_root = crate::engine::memory::memory_root_for_db(&db_path);
+        crate::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
+
+        let entry = crate::engine::memory::append_entry_with_meta(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_mcp1"),
+            "在 mcp_surface.rs 中通过 loop_memory_expand 按需展开 m:<id> / s:<id> / ledger:<cap>",
+            Some("loop_memory_expand 按需展开协议"),
+            vec!["kernel/src/engine/mcp_surface.rs".into()],
+        )
+        .unwrap();
+
+        crate::engine::capsules::upsert_capsule_ledger(
+            &cap_root,
+            crate::engine::capsules::CapsuleLedger {
+                capsule_id: "loop-dev".into(),
+                active_goal: "验收 MCP V2 工具面".into(),
+                verified_artifacts: vec!["mcp_surface.rs".into()],
+                open_blockers: vec![],
+                next_step: Some("跑通全量门禁".into()),
+                last_task_ref: Some("tsk_mcp1".into()),
+                updated_at: crate::engine::model::now(),
+            },
+        )
+        .unwrap();
+
+        let surface = Surface::new(store).without_exec_socket();
+        let profile = remote_registry();
+
+        let expand_resp = handle(
+            &surface,
+            &profile,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "loop_memory_expand",
+                    "arguments": {
+                        "ids": [format!("m:{}", entry.id), "ledger:loop-dev"],
+                        "capsule_id": "loop-dev"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(expand_resp["result"]["isError"], false);
+        assert_eq!(expand_resp["result"]["structuredContent"]["items"].as_array().map(Vec::len), Some(2)); assert_eq!(expand_resp["result"]["structuredContent"]["expanded_memory_ids"], json!([entry.id]));
+
+        let cruise_resp = handle(
+            &surface,
+            &profile,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "loop_cruise_run",
+                    "arguments": {
+                        "capsule_id": "loop-dev",
+                        "lane": "hygiene"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(cruise_resp["result"]["isError"], false);
+        assert_eq!(
+            cruise_resp["result"]["structuredContent"]["run_status"]["lanes"]["lane_mode"],
+            "hygiene"
         );
     }
 }

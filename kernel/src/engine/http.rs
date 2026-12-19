@@ -399,11 +399,18 @@ fn run_cruise_with_deps(
         }
         _ => return Err((400, "INVALID_QUERY")),
     };
+    let lane_mode = match arguments.get("lane") {
+        None | Some(Value::Null) => cruise::CruiseLaneMode::Auto,
+        Some(Value::String(s)) => {
+            cruise::CruiseLaneMode::parse_opt(Some(s)).map_err(|_| (400, "INVALID_QUERY"))?
+        }
+        _ => return Err((400, "INVALID_QUERY")),
+    };
     let cruise_dir = cruise::cruise_dir_for_db(store.path());
     let capsules_dir = capsules::capsules_root_for_db(store.path());
     let mem_dir = memory::memory_root_for_db(store.path());
     let known_workspaces = store.list_workspace_memory(50).unwrap_or_default();
-    let outcome = cruise::run_cruise_for_capsule_with_deps(
+    let outcome = cruise::run_cruise_for_capsule_with_lane(
         &cruise_dir,
         &capsules_dir,
         &mem_dir,
@@ -411,11 +418,13 @@ fn run_cruise_with_deps(
         &known_workspaces,
         llm,
         external_fetcher,
+        lane_mode,
+        None,
     )
     .map_err(|err| {
         if err.starts_with("CAPSULE_NOT_FOUND") {
             (404, "NOT_FOUND")
-        } else if err == "CAPSULE_ID_INVALID" {
+        } else if err == "CAPSULE_ID_INVALID" || err == "CRUISE_LANE_INVALID" {
             (400, "INVALID_QUERY")
         } else {
             (503, "PROJECTION_UNAVAILABLE")

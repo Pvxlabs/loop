@@ -5,10 +5,11 @@
 //!   loop-supervisor usage
 //!   loop-supervisor route [--workspace <dir>] [--project <name>] [--host <name>] "<prompt>"
 //!   loop-supervisor escalate --provider <claude|agy> [--model <m>] [--effort <e>] [--failures <n>] [--broad] [<error>]
-//!   loop-supervisor memory-read [--project <name>] [--bucket <decisions|research>] [--limit <n>] [--include-deleted] [<query>]
+//!   loop-supervisor memory-read [--project <name>] [--bucket <decisions|research>] [--limit <n>] [--include-deleted] [--include-invalidated] [<query>]
 //!   loop-supervisor memory-write [--project <name>] [--bucket <decisions|research>] [--host <name>] [--task <tsk>] [--peer <alias>] [--no-sync] "<text>"
 //!   loop-supervisor memory-edit --id <id> [--host <name>] [--peer <alias>] [--no-sync] "<text>"
 //!   loop-supervisor memory-delete [--id] <id> [--peer <alias>] [--no-sync]
+//!   loop-supervisor memory-invalidate [--id] <id> [--by <reason>] [--peer <alias>] [--no-sync]
 //!   loop-supervisor memory-restore [--id] <id> [--peer <alias>] [--no-sync]
 //!   loop-supervisor memory-prompt-preview [--project <name>] [--max-chars <n>] [<query>]
 //!   loop-supervisor memory-sync [--peer <alias>]
@@ -41,7 +42,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
         return Err(
-            "USAGE: loop-supervisor <usage|route|escalate|memory-read|memory-write|memory-edit|memory-delete|memory-restore|memory-prompt-preview|memory-sync|memory-merge-stdin|memory-backfill|memory-consolidate|memory-learn|memory-skill-delete|source|triage|run|supervise> [options] <text>".to_owned(),
+            "USAGE: loop-supervisor <usage|route|escalate|memory-read|memory-write|memory-edit|memory-delete|memory-invalidate|memory-restore|memory-prompt-preview|memory-sync|memory-merge-stdin|memory-backfill|memory-consolidate|memory-learn|memory-skill-delete|source|triage|run|supervise> [options] <text>".to_owned(),
         );
     };
 
@@ -65,6 +66,8 @@ fn run() -> Result<(), String> {
     let mut dry_run = false;
     let mut max_chars: Option<usize> = None;
     let mut include_deleted = false;
+    let mut include_invalidated = false;
+    let mut superseded_by: Option<String> = None;
     let mut peer: Option<String> = None;
     let mut no_sync = false;
     let mut capsule_id: Option<String> = None;
@@ -123,6 +126,8 @@ fn run() -> Result<(), String> {
                 );
             }
             "--include-deleted" => include_deleted = true,
+            "--include-invalidated" => include_invalidated = true,
+            "--by" => superseded_by = Some(next_val(&mut args, "MISSING_BY_VALUE")?),
             "--peer" => peer = Some(next_val(&mut args, "MISSING_PEER_VALUE")?),
             "--no-sync" => no_sync = true,
             "--capsule" => capsule_id = Some(next_val(&mut args, "MISSING_CAPSULE_VALUE")?),
@@ -155,13 +160,14 @@ fn run() -> Result<(), String> {
 
     match cmd.as_str() {
         "memory-read" => {
-            let summary = memory::read_summary_json_with_options(
+            let summary = memory::read_summary_json_with_full_options(
                 &memory::memory_root(),
                 project.as_deref(),
                 bucket.as_deref(),
                 (!text.is_empty()).then_some(text.as_str()),
                 limit.unwrap_or(20).clamp(1, 100),
                 include_deleted,
+                include_invalidated || include_deleted,
             );
             println!(
                 "{}",
@@ -225,6 +231,21 @@ fn run() -> Result<(), String> {
             }
             let root = memory::memory_root();
             let entry = memory::delete_entry(&root, &target_id)?;
+            let synced = maybe_sync_peer(&root, no_sync, peer);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"entry": entry, "synced": synced}))
+                    .map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        "memory-invalidate" => {
+            let target_id = entry_id.unwrap_or(text);
+            if target_id.trim().is_empty() {
+                return Err("MEMORY_ID_REQUIRED".to_owned());
+            }
+            let root = memory::memory_root();
+            let entry = memory::soft_invalidate_entry(&root, &target_id, superseded_by.as_deref())?;
             let synced = maybe_sync_peer(&root, no_sync, peer);
             println!(
                 "{}",

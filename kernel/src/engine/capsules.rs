@@ -93,21 +93,64 @@ pub const MAX_SKILL_TITLE_CHARS: usize = 36;
 pub const MAX_SKILL_BODY_CHARS: usize = 240;
 pub const MAX_INJECTED_SKILLS_PER_PROMPT: usize = 4;
 pub const MAX_INJECTED_SKILLS_CHARS: usize = 1000;
+pub const MAX_V2_INLINE_SKILLS: usize = 3;
+pub const MAX_V2_INLINE_SKILLS_CHARS: usize = 460;
+pub const MAX_SKILL_PATHS: usize = 8;
 pub const SKILL_DECAY_DAYS: i64 = 30;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapsuleSkill {
     pub id: String,
     pub title: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub always_on: bool,
     #[serde(default)]
     pub hits: u64,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub utility_score: i32,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub last_used_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_hint: Option<String>,
+}
+
+/// Structured JSON handoff ledger (`<capsules_root>/ledgers/<id>.json`) for multi-task continuity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapsuleLedger {
+    pub capsule_id: String,
+    #[serde(default)]
+    pub active_goal: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_task_ref: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Result of rendering a Capsule V2 progressive-disclosure header.
+#[derive(Clone, Debug, Default)]
+pub struct CapsuleV2Render {
+    pub block: String,
+    pub inlined_skill_ids: Vec<String>,
+    pub deferred_skills: Vec<CapsuleSkill>,
 }
 
 fn default_external_source_enabled() -> bool {
@@ -300,6 +343,8 @@ pub struct CapsulePageItem {
     #[serde(flatten)]
     pub capsule: MemoryCapsule,
     pub repo_facts: Vec<RepoFactsStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<CapsuleLedger>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -664,9 +709,11 @@ pub fn list_capsules_page_with_workspaces(
                 capsule.external_sources = capsule.effective_external_sources();
             }
             let repo_facts = probe_repo_facts_for_capsule(&capsule, known_workspaces);
+            let ledger = load_capsule_ledger(root, &capsule.id).ok().flatten();
             CapsulePageItem {
                 capsule,
                 repo_facts,
+                ledger,
             }
         })
         .collect();
@@ -1887,6 +1934,388 @@ pub fn clip_skill_text(raw: &str, max_chars: usize) -> String {
     .to_owned()
 }
 
+/// Normalize path globs (`\\` -> `/`, trim leading `./`, deduplicate, cap at `MAX_SKILL_PATHS`).
+pub fn normalize_path_globs(paths: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in paths {
+        let normalized = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_owned();
+        if normalized.is_empty() || normalized.len() > 120 {
+            continue;
+        }
+        if seen.insert(normalized.to_ascii_lowercase()) {
+            out.push(normalized);
+            if out.len() >= MAX_SKILL_PATHS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn wildcard_match_segments(pat: &[&str], cand: &[&str]) -> bool {
+    if pat.is_empty() {
+        return cand.is_empty();
+    }
+    if pat[0] == "**" {
+        if wildcard_match_segments(&pat[1..], cand) {
+            return true;
+        }
+        return !cand.is_empty() && wildcard_match_segments(pat, &cand[1..]);
+    }
+    if cand.is_empty() {
+        return false;
+    }
+    wildcard_match_token(pat[0], cand[0]) && wildcard_match_segments(&pat[1..], &cand[1..])
+}
+
+fn wildcard_match_token(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Pure glob matcher supporting `*`, `**`, `?`, and repository-relative subpath suffixes.
+pub fn path_glob_matches(pattern: &str, candidate: &str) -> bool {
+    let pat = pattern
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    let cand = candidate
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    if pat.is_empty() || cand.is_empty() {
+        return false;
+    }
+    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let cand_segs: Vec<&str> = cand.split('/').filter(|s| !s.is_empty()).collect();
+    if wildcard_match_segments(&pat_segs, &cand_segs) {
+        return true;
+    }
+    let mut prefixed = Vec::with_capacity(pat_segs.len() + 1);
+    prefixed.push("**");
+    prefixed.extend_from_slice(&pat_segs);
+    if wildcard_match_segments(&prefixed, &cand_segs) {
+        return true;
+    }
+    if pat_segs.len() >= 2 && *pat_segs.last().unwrap() == "**" {
+        let dir_only = &pat_segs[..pat_segs.len() - 1];
+        if wildcard_match_segments(dir_only, &cand_segs) {
+            return true;
+        }
+        let mut dir_prefixed = Vec::with_capacity(dir_only.len() + 1);
+        dir_prefixed.push("**");
+        dir_prefixed.extend_from_slice(dir_only);
+        if wildcard_match_segments(&dir_prefixed, &cand_segs) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract path-like tokens (`foo/bar.rs`, `MonitorApp/Sources`, `store.rs`) from a prompt.
+pub fn extract_prompt_path_candidates(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let known_exts = [
+        ".rs", ".swift", ".toml", ".json", ".md", ".sh", ".sql", ".py", ".ts", ".tsx", ".js",
+        ".yaml", ".yml",
+    ];
+    for raw in prompt.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '，' | '。' | '：' | '、'
+            )
+    }) {
+        let cleaned = raw.trim_matches(|c: char| matches!(c, ':' | '.'));
+        if cleaned.len() < 3 {
+            continue;
+        }
+        let looks_like_path = (cleaned.contains('/') && !cleaned.contains("://"))
+            || known_exts
+                .iter()
+                .any(|ext| cleaned.to_ascii_lowercase().ends_with(ext));
+        if looks_like_path && seen.insert(cleaned.to_ascii_lowercase()) {
+            out.push(cleaned.to_owned());
+        }
+    }
+    out
+}
+
+/// Return true when any glob in `patterns` matches `current_workspace` (relative to its enclosing
+/// git root when available) or any file/path token mentioned in `prompt`.
+pub fn any_path_glob_matches(
+    patterns: &[String],
+    current_workspace: Option<&Path>,
+    prompt: &str,
+) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let mut candidates = extract_prompt_path_candidates(prompt);
+    if let Some(ws) = current_workspace {
+        if let Some(git_root) = workspace_memory::enclosing_git_root(ws) {
+            if let Ok(rel) = ws.strip_prefix(&git_root) {
+                let rel_s = rel.to_string_lossy().trim_matches('/').to_owned();
+                if !rel_s.is_empty() {
+                    candidates.push(rel_s);
+                }
+            }
+        } else {
+            candidates.push(ws.to_string_lossy().into_owned());
+        }
+    }
+    patterns.iter().any(|pat| {
+        candidates
+            .iter()
+            .any(|cand| path_glob_matches(pat, cand))
+    })
+}
+
+/// Render `[Active Memory Capsule]` in V2 progressive-disclosure mode:
+/// - Inlines only `always_on`, path-matched, or strong keyword-matched skills (<= `MAX_V2_INLINE_SKILLS_CHARS`).
+/// - Attaches compact 1-line `Active Ledger` state when `<capsules_root>/ledgers/<id>.json` exists.
+/// - Defers non-matching skills into `deferred_skills` for 1-line `[Loop Memory Index]` listing.
+pub fn render_capsule_v2_for_prompt(
+    capsules_root: Option<&Path>,
+    capsule: &MemoryCapsule,
+    current_workspace: Option<&Path>,
+    known_workspaces: &[WorkspaceMemoryRow],
+    current_workspace_has_facts: bool,
+    prompt: &str,
+) -> CapsuleV2Render {
+    render_capsule_v2_for_prompt_with_provider(
+        capsules_root, capsule, current_workspace, known_workspaces, current_workspace_has_facts, prompt, None,
+    )
+}
+
+pub fn render_capsule_v2_for_prompt_with_provider(
+    capsules_root: Option<&Path>,
+    capsule: &MemoryCapsule,
+    current_workspace: Option<&Path>,
+    known_workspaces: &[WorkspaceMemoryRow],
+    current_workspace_has_facts: bool,
+    prompt: &str,
+    provider: Option<&str>,
+) -> CapsuleV2Render {
+    let mut lines = vec![format!("[Active Memory Capsule: {}]", capsule.name)];
+    lines.push(format!(
+        "- Capsule: {} ({}) — {}",
+        capsule.id,
+        capsule.origin.as_str(),
+        capsule.description
+    ));
+
+    let cur_repo_name = current_workspace.map(model::project_name);
+    let repo_entries: Vec<(&str, Option<PathBuf>, bool)> = capsule
+        .repos
+        .iter()
+        .map(|repo| {
+            let resolved_path = resolve_repo_path(repo, current_workspace, known_workspaces);
+            let is_current = cur_repo_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(repo))
+                || resolved_path
+                    .as_ref()
+                    .zip(current_workspace)
+                    .is_some_and(|(rp, cw)| rp == cw);
+            (repo.as_str(), resolved_path, is_current)
+        })
+        .collect();
+    let primary_idx = repo_entries
+        .iter()
+        .position(|(_, _, is_current)| *is_current)
+        .or_else(|| (!current_workspace_has_facts && !repo_entries.is_empty()).then_some(0));
+
+    for (idx, (repo, resolved_path, is_current)) in repo_entries.into_iter().enumerate() {
+        if Some(idx) == primary_idx {
+            if is_current && current_workspace_has_facts {
+                let path_note = resolved_path
+                    .as_ref()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- Primary Repo: {repo}{path_note} — FACTS.md loaded in [Live Repo Facts (FACTS.md)]"
+                ));
+            } else if let Some(ref path) = resolved_path {
+                let facts_file = path.join("FACTS.md");
+                if facts_file.is_file() {
+                    lines.push(format!(
+                        "- Primary Repo: {repo} -> {} (FACTS: {})",
+                        path.display(),
+                        facts_file.display()
+                    ));
+                } else {
+                    lines.push(format!("- Primary Repo: {repo} -> {}", path.display()));
+                }
+            } else {
+                lines.push(format!("- Primary Repo: {repo}"));
+            }
+        } else if let Some(ref path) = resolved_path {
+            let facts_file = path.join("FACTS.md");
+            if facts_file.is_file() {
+                lines.push(format!(
+                    "- Linked Repo: {repo} -> {} (FACTS: {})",
+                    path.display(),
+                    facts_file.display()
+                ));
+            } else {
+                lines.push(format!("- Linked Repo: {repo} -> {}", path.display()));
+            }
+        } else {
+            lines.push(format!("- Linked Repo: {repo}"));
+        }
+    }
+
+    if !capsule.memory_projects.is_empty() {
+        lines.push(format!(
+            "- Memory Scope (whitelist): {}",
+            capsule.memory_projects.join(", ")
+        ));
+    } else {
+        lines.push("- Memory Scope (whitelist): (isolated empty)".to_owned());
+    }
+    if !capsule.mcps.is_empty() {
+        lines.push(format!("- MCP Whitelist: {}", capsule.mcps.join(", ")));
+    }
+    if let Some(root) = capsules_root
+        && let Ok(Some(ledger)) = load_capsule_ledger(root, &capsule.id)
+        && let Some(ledger_line) = render_capsule_ledger_line(&ledger)
+    {
+        lines.push(ledger_line);
+    }
+
+    let (inlined, deferred) = partition_skills_v2(capsule, prompt, current_workspace, provider);
+    let mut inlined_skill_ids = Vec::with_capacity(inlined.len());
+    for skill in inlined {
+        lines.push(format_skill_prompt_line(&skill));
+        inlined_skill_ids.push(skill.id);
+    }
+
+    if !capsule.routing_hint.trim().is_empty() {
+        lines.push(format!("- Routing Hint: {}", capsule.routing_hint.trim()));
+    }
+
+    CapsuleV2Render {
+        block: lines.join("\n"),
+        inlined_skill_ids,
+        deferred_skills: deferred,
+    }
+}
+
+fn partition_skills_v2(
+    capsule: &MemoryCapsule,
+    prompt: &str,
+    current_workspace: Option<&Path>,
+    provider: Option<&str>,
+) -> (Vec<CapsuleSkill>, Vec<CapsuleSkill>) {
+    let skills: Vec<CapsuleSkill> = capsule
+        .effective_skills()
+        .into_iter()
+        .filter_map(|s| adapt_skill_for_provider(&s, provider))
+        .collect();
+    if skills.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let tokens: Vec<String> = workspace_memory::extract_keywords(prompt)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    let mut candidates: Vec<(i64, bool, CapsuleSkill)> = Vec::new();
+    let mut deferred = Vec::new();
+
+    for skill in skills {
+        let path_matched = !skill.paths.is_empty()
+            && any_path_glob_matches(&skill.paths, current_workspace, prompt);
+        if !skill.paths.is_empty() && !skill.always_on && !path_matched {
+            deferred.push(skill);
+            continue;
+        }
+        let hay = format!("{} {}", skill.title, skill.body).to_ascii_lowercase();
+        let kw_hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+        let eligible_inline = skill.always_on || path_matched || kw_hits > 0;
+        if !eligible_inline {
+            deferred.push(skill);
+            continue;
+        }
+        let priority = (if skill.always_on { 1000 } else { 0 })
+            + (if path_matched { 500 } else { 0 })
+            + (kw_hits as i64) * 30
+            + i64::from(skill.utility_score.clamp(-10, 50)) * 5
+            + (skill.hits.min(20) as i64) * 2;
+        candidates.push((priority, skill.always_on, skill));
+    }
+
+    candidates.sort_by(|(pa, _, a), (pb, _, b)| {
+        pb.cmp(pa)
+            .then_with(|| b.utility_score.cmp(&a.utility_score))
+            .then_with(|| b.hits.cmp(&a.hits))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut inlined = Vec::new();
+    let mut used_chars = 0usize;
+    let mut always_on_count = 0usize;
+    for (_, is_always, skill) in candidates {
+        if is_always && always_on_count >= 2 {
+            deferred.push(skill);
+            continue;
+        }
+        if inlined.len() >= MAX_V2_INLINE_SKILLS {
+            deferred.push(skill);
+            continue;
+        }
+        let line_chars = format_skill_prompt_line(&skill).chars().count();
+        if !inlined.is_empty() && used_chars + 1 + line_chars > MAX_V2_INLINE_SKILLS_CHARS {
+            deferred.push(skill);
+            continue;
+        }
+        used_chars += if inlined.is_empty() {
+            line_chars
+        } else {
+            1 + line_chars
+        };
+        if is_always {
+            always_on_count += 1;
+        }
+        inlined.push(skill);
+    }
+    (inlined, deferred)
+}
+
 /// Normalize and sanitize a single `CapsuleSkill` within hard title/body budgets.
 pub fn normalize_skill(skill: CapsuleSkill) -> Option<CapsuleSkill> {
     let title = clip_skill_text(&skill.title, MAX_SKILL_TITLE_CHARS);
@@ -1931,7 +2360,10 @@ pub fn normalize_skill(skill: CapsuleSkill) -> Option<CapsuleSkill> {
         id,
         title: final_title,
         body,
+        paths: normalize_path_globs(skill.paths),
+        always_on: skill.always_on,
         hits: skill.hits,
+        utility_score: skill.utility_score.clamp(-10, 50),
         created_at,
         last_used_at,
         source_hint,
@@ -1959,6 +2391,26 @@ pub fn normalize_skill_list(skills: Vec<CapsuleSkill>) -> Vec<CapsuleSkill> {
     out
 }
 
+fn infer_legacy_skill_scope(title: &str) -> (bool, Vec<String>) {
+    let low = title.to_ascii_lowercase();
+    if low.contains("adr-007") || title.contains("服务器 Runbook") || title.contains("拓扑") {
+        return (true, Vec::new());
+    }
+    if low.contains("linear") || title.contains("极简 UI") {
+        return (false, vec!["MonitorApp/**".to_owned()]);
+    }
+    if low.contains("raw") && title.contains("数据") {
+        return (
+            false,
+            vec!["**/dataprep*".to_owned(), "crates/*data*/**".to_owned()],
+        );
+    }
+    if title.contains("/cold") || title.contains("/hot") {
+        return (false, vec!["scripts/**".to_owned(), "**/steward*".to_owned()]);
+    }
+    (false, Vec::new())
+}
+
 fn parse_legacy_skill(raw: &str, fallback_ts: &str) -> Option<CapsuleSkill> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1977,11 +2429,15 @@ fn parse_legacy_skill(raw: &str, fallback_ts: &str) -> Option<CapsuleSkill> {
     } else {
         slug
     };
+    let (always_on, paths) = infer_legacy_skill_scope(title);
     normalize_skill(CapsuleSkill {
         id,
         title: title.to_owned(),
         body: body.to_owned(),
+        paths,
+        always_on,
         hits: 0,
+        utility_score: 0,
         created_at: fallback_ts.to_owned(),
         last_used_at: fallback_ts.to_owned(),
         source_hint: None,
@@ -1989,7 +2445,7 @@ fn parse_legacy_skill(raw: &str, fallback_ts: &str) -> Option<CapsuleSkill> {
 }
 
 /// Select top `MAX_INJECTED_SKILLS_PER_PROMPT` skills within `MAX_INJECTED_SKILLS_CHARS`
-/// ranked by prompt keyword relevance, usage hits, and recency.
+/// ranked by prompt keyword relevance, path glob match, utility score, usage hits, and recency.
 pub fn select_skills_for_prompt(capsule: &MemoryCapsule, prompt: &str) -> Vec<CapsuleSkill> {
     let skills = capsule.effective_skills();
     if skills.is_empty() {
@@ -2000,12 +2456,18 @@ pub fn select_skills_for_prompt(capsule: &MemoryCapsule, prompt: &str) -> Vec<Ca
         .map(|t| t.to_ascii_lowercase())
         .collect();
     let now = DateTime::<Utc>::from(std::time::SystemTime::now());
+    let has_prompt = !prompt.trim().is_empty();
 
-    let mut scored: Vec<(usize, CapsuleSkill)> = skills
+    let mut scored: Vec<(i64, CapsuleSkill)> = skills
         .into_iter()
-        .map(|skill| {
+        .filter_map(|skill| {
+            let path_matched =
+                !skill.paths.is_empty() && any_path_glob_matches(&skill.paths, None, prompt);
+            if has_prompt && !skill.paths.is_empty() && !skill.always_on && !path_matched {
+                return None;
+            }
             let hay = format!("{} {}", skill.title, skill.body).to_ascii_lowercase();
-            let kw_hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+            let kw_hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count() as i64;
             let recency_bonus = DateTime::parse_from_rfc3339(&skill.last_used_at)
                 .ok()
                 .map(|dt| {
@@ -2019,13 +2481,20 @@ pub fn select_skills_for_prompt(capsule: &MemoryCapsule, prompt: &str) -> Vec<Ca
                     }
                 })
                 .unwrap_or(0);
-            let score = kw_hits * 25 + (skill.hits.min(20) as usize) * 2 + recency_bonus;
-            (score, skill)
+            let path_bonus = if path_matched { 35 } else { 0 };
+            let utility_bonus = i64::from(skill.utility_score.clamp(-10, 50)) * 4;
+            let score = kw_hits * 25
+                + (skill.hits.min(20) as i64) * 2
+                + recency_bonus
+                + path_bonus
+                + utility_bonus;
+            Some((score, skill))
         })
         .collect();
 
     scored.sort_by(|(sa, a), (sb, b)| {
         sb.cmp(sa)
+            .then_with(|| b.utility_score.cmp(&a.utility_score))
             .then_with(|| b.hits.cmp(&a.hits))
             .then_with(|| b.last_used_at.cmp(&a.last_used_at))
             .then_with(|| a.id.cmp(&b.id))
@@ -2051,15 +2520,15 @@ pub fn select_skills_for_prompt(capsule: &MemoryCapsule, prompt: &str) -> Vec<Ca
     selected
 }
 
-/// Prune skills that have `hits == 0` and have been unused for more than `SKILL_DECAY_DAYS` days.
-pub fn prune_stale_skills(
-    skills: Vec<CapsuleSkill>,
-    now: DateTime<Utc>,
-) -> (Vec<CapsuleSkill>, usize) {
+/// Prune skills that have `hits == 0` (and non-positive utility, non-`always_on`) and have been
+/// unused for more than `SKILL_DECAY_DAYS` days.
+pub fn prune_stale_skills(skills: Vec<CapsuleSkill>, now: DateTime<Utc>) -> (Vec<CapsuleSkill>, usize) {
     let mut kept = Vec::with_capacity(skills.len());
     let mut pruned = 0usize;
     for skill in skills {
-        let is_stale = skill.hits == 0
+        let is_stale = !skill.always_on
+            && skill.hits == 0
+            && skill.utility_score <= 0
             && DateTime::parse_from_rfc3339(&skill.last_used_at)
                 .or_else(|_| DateTime::parse_from_rfc3339(&skill.created_at))
                 .ok()
@@ -2073,7 +2542,7 @@ pub fn prune_stale_skills(
     (kept, pruned)
 }
 
-/// Record usage hits & `last_used_at` on a capsule's skills after prompt injection.
+/// Record usage hits & `last_used_at` on a capsule's skills after prompt injection or expansion.
 pub fn record_skill_hits(root: &Path, capsule_id: &str, skill_ids: &[String]) -> Result<()> {
     if skill_ids.is_empty() {
         return Ok(());
@@ -2100,6 +2569,322 @@ pub fn record_skill_hits(root: &Path, capsule_id: &str, skill_ids: &[String]) ->
         save_capsule_unlocked(root, &cap)?;
     }
     Ok(())
+}
+
+/// Settle outcome-weighted utility feedback (`+2` on PASS/COMPLETED, `-1` on FAILED/NO_GO) on
+/// expanded or inlined capsule skills.
+pub fn settle_skill_outcomes(
+    root: &Path,
+    capsule_id: &str,
+    skill_ids: &[String],
+    utility_delta: i32,
+) -> Result<()> {
+    if skill_ids.is_empty() || utility_delta == 0 {
+        return Ok(());
+    }
+    let wanted: BTreeSet<&str> = skill_ids.iter().map(String::as_str).collect();
+    let _lock = acquire_capsule_write_lock(root)?;
+    let Some(mut cap) = load_capsule_unlocked(root, capsule_id)? else {
+        return Ok(());
+    };
+    if cap.learned_skills.is_empty() && !cap.skills_and_runbooks.is_empty() {
+        cap.learned_skills = cap.effective_skills();
+    }
+    let now = model::now();
+    let mut touched = false;
+    for skill in &mut cap.learned_skills {
+        if wanted.contains(skill.id.as_str()) {
+            skill.utility_score = (skill.utility_score + utility_delta).clamp(-10, 50);
+            skill.last_used_at = now.clone();
+            touched = true;
+        }
+    }
+    if touched {
+        cap.updated_at = now;
+        save_capsule_unlocked(root, &cap)?;
+    }
+    Ok(())
+}
+
+/// Expand a skill by ID (`s:<id>` or `<id>`) from a specific capsule or across all capsules,
+/// recording a usage hit when found.
+pub fn expand_skill_by_id(
+    root: &Path,
+    capsule_id: Option<&str>,
+    raw_skill_id: &str,
+) -> Result<Option<(String, CapsuleSkill)>> {
+    let clean_id = raw_skill_id
+        .trim()
+        .strip_prefix("s:")
+        .unwrap_or(raw_skill_id.trim())
+        .trim();
+    if clean_id.is_empty() {
+        return Ok(None);
+    }
+    let target_slug = sanitize_capsule_slug(clean_id);
+    let all = ensure_builtin_capsules(root)?;
+    let cap_filter = capsule_id
+        .map(sanitize_capsule_slug)
+        .filter(|s| !s.is_empty() && s != "auto" && s != "none");
+    for cap in all {
+        if let Some(ref wanted_cap) = cap_filter
+            && &cap.id != wanted_cap
+        {
+            continue;
+        }
+        if let Some(found) = cap.effective_skills().into_iter().find(|sk| {
+            sk.id.eq_ignore_ascii_case(clean_id)
+                || (!target_slug.is_empty() && sk.id == target_slug)
+        }) {
+            let _ = record_skill_hits(root, &cap.id, std::slice::from_ref(&found.id));
+            return Ok(Some((cap.id, found)));
+        }
+    }
+    Ok(None)
+}
+
+fn ledger_file_path(root: &Path, capsule_id: &str) -> PathBuf {
+    root.join("ledgers").join(format!("{capsule_id}.json"))
+}
+
+/// Collect local `<capsules_root>/ledgers/*.json` files for cross-node LWW sync.
+pub fn collect_local_capsule_ledgers(root: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let dir = root.join("ledgers");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_capsule_filename(name) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&path)
+            && serde_json::from_str::<CapsuleLedger>(&raw).is_ok()
+        {
+            out.insert(name.to_owned(), raw);
+        }
+    }
+    out
+}
+
+/// LWW-merge remote `ledgers/*.json` entries by `updated_at` under `.capsules.lock`.
+pub fn merge_capsule_ledger_map_locked(
+    root: &Path,
+    incoming: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let _lock = acquire_capsule_write_lock(root)?;
+    let mut merged = collect_local_capsule_ledgers(root);
+    let ledgers_dir = root.join("ledgers");
+    if !incoming.is_empty() {
+        fs::create_dir_all(&ledgers_dir).map_err(|e| format!("CAPSULE_LEDGER_DIR:{e}"))?;
+    }
+    for (filename, remote_raw) in incoming {
+        if !is_safe_capsule_filename(filename) {
+            continue;
+        }
+        let Ok(remote_ledger) = serde_json::from_str::<CapsuleLedger>(remote_raw) else {
+            continue;
+        };
+        let slug = sanitize_capsule_slug(filename.trim_end_matches(".json"));
+        if slug.is_empty() || slug == "none" || slug == "auto" {
+            continue;
+        }
+        let keep_ts = remote_ledger.updated_at.trim().to_owned();
+        let normalized_remote = sanitize_capsule_ledger(&slug, remote_ledger, keep_ts);
+        let Ok(remote_encoded) = serde_json::to_string_pretty(&normalized_remote) else {
+            continue;
+        };
+        let should_take_remote = match merged
+            .get(filename)
+            .and_then(|raw| serde_json::from_str::<CapsuleLedger>(raw).ok())
+        {
+            Some(local_ledger) => match crate::engine::memory::compare_timestamps(
+                &normalized_remote.updated_at,
+                &local_ledger.updated_at,
+            ) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => {
+                    let local_norm = sanitize_capsule_ledger(
+                        &slug,
+                        local_ledger.clone(),
+                        local_ledger.updated_at,
+                    );
+                    let local_encoded =
+                        serde_json::to_string_pretty(&local_norm).unwrap_or_default();
+                    remote_encoded > local_encoded
+                }
+            },
+            None => true,
+        };
+        if should_take_remote
+            && let Ok(saved) = persist_capsule_ledger_unlocked(root, &slug, normalized_remote)
+            && let Ok(encoded) = serde_json::to_string_pretty(&saved)
+        {
+            merged.insert(filename.clone(), encoded);
+        }
+    }
+    Ok(merged)
+}
+
+/// Load the structured JSON handoff ledger for `capsule_id`, if present.
+pub fn load_capsule_ledger(root: &Path, capsule_id: &str) -> Result<Option<CapsuleLedger>> {
+    let slug = sanitize_capsule_slug(capsule_id);
+    if slug.is_empty() || slug == "none" || slug == "auto" {
+        return Ok(None);
+    }
+    let path = ledger_file_path(root, &slug);
+    let raw = match fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("CAPSULE_LEDGER_READ:{e}")),
+    };
+    let parsed: CapsuleLedger =
+        serde_json::from_str(&raw).map_err(|e| format!("CAPSULE_LEDGER_DECODE:{e}"))?;
+    Ok(Some(parsed))
+}
+
+/// Atomically persist a structured JSON handoff ledger for a Memory Capsule.
+pub fn upsert_capsule_ledger(root: &Path, input: CapsuleLedger) -> Result<CapsuleLedger> {
+    let slug = sanitize_capsule_slug(&input.capsule_id);
+    if slug.is_empty() || slug == "none" || slug == "auto" {
+        return Err("CAPSULE_ID_INVALID".into());
+    }
+    let _lock = acquire_capsule_write_lock(root)?;
+    upsert_capsule_ledger_unlocked(root, &slug, input)
+}
+
+fn sanitize_capsule_ledger(
+    slug: &str,
+    mut input: CapsuleLedger,
+    updated_at: String,
+) -> CapsuleLedger {
+    input.capsule_id = slug.to_owned();
+    input.active_goal = input
+        .active_goal
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    input.verified_artifacts = clean_capsule_list(input.verified_artifacts, Some(6));
+    input.open_blockers = clean_capsule_list(input.open_blockers, Some(4));
+    input.next_step = input
+        .next_step
+        .map(|s| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    input.last_task_ref = input
+        .last_task_ref
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    input.updated_at = updated_at;
+    input
+}
+
+fn persist_capsule_ledger_unlocked(
+    root: &Path,
+    slug: &str,
+    normalized: CapsuleLedger,
+) -> Result<CapsuleLedger> {
+    let path = ledger_file_path(root, slug);
+    let json = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("CAPSULE_LEDGER_ENCODE:{e}"))?;
+    write_atomic(&path, &format!("{json}\n"))?;
+    Ok(normalized)
+}
+
+fn upsert_capsule_ledger_unlocked(
+    root: &Path,
+    slug: &str,
+    input: CapsuleLedger,
+) -> Result<CapsuleLedger> {
+    let normalized = sanitize_capsule_ledger(slug, input, model::now());
+    persist_capsule_ledger_unlocked(root, slug, normalized)
+}
+
+/// Update a capsule's JSON progress ledger upon terminal task completion under a single exclusive lock.
+pub fn record_task_in_capsule_ledger(
+    root: &Path,
+    capsule_id: &str,
+    task_ref: &str,
+    title: &str,
+    state: &str,
+    verified_item: Option<&str>,
+) -> Result<Option<CapsuleLedger>> {
+    let slug = sanitize_capsule_slug(capsule_id);
+    if slug.is_empty() || slug == "none" || slug == "auto" {
+        return Ok(None);
+    }
+    let _lock = acquire_capsule_write_lock(root)?;
+    let existing = load_capsule_ledger(root, &slug)?.unwrap_or_else(|| CapsuleLedger {
+        capsule_id: slug.clone(),
+        ..Default::default()
+    });
+    let mut next = existing;
+    let clean_title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
+    if !clean_title.is_empty() {
+        next.active_goal = clean_title.clone();
+    }
+    next.last_task_ref = Some(task_ref.trim().to_owned());
+    if state == "COMPLETED" {
+        let artifact = verified_item
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(96).collect::<String>())
+            .unwrap_or_else(|| format!("{task_ref}: {clean_title}"));
+        if !artifact.is_empty() {
+            next.verified_artifacts.insert(0, artifact);
+        }
+        next.open_blockers.retain(|b| !b.contains(task_ref));
+    } else if state == "FAILED" && !clean_title.is_empty() {
+        next.open_blockers
+            .insert(0, format!("{task_ref}: {clean_title}"));
+    }
+    upsert_capsule_ledger_unlocked(root, &slug, next).map(Some)
+}
+
+pub fn render_capsule_ledger_line(ledger: &CapsuleLedger) -> Option<String> {
+    if ledger.active_goal.trim().is_empty()
+        && ledger.verified_artifacts.is_empty()
+        && ledger.open_blockers.is_empty()
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !ledger.active_goal.trim().is_empty() {
+        parts.push(format!("goal=\"{}\"", ledger.active_goal.trim()));
+    }
+    if let Some(latest) = ledger.verified_artifacts.first() {
+        parts.push(format!("verified=\"{}\"", latest));
+    }
+    if let Some(blocker) = ledger.open_blockers.first() {
+        parts.push(format!("blocker=\"{}\"", blocker));
+    }
+    if let Some(ref step) = ledger.next_step {
+        parts.push(format!("next=\"{}\"", step));
+    }
+    Some(format!("- Active Ledger: {}", parts.join(" | ")))
 }
 
 /// Atomically replace a capsule's `learned_skills` (normalized & capped at `MAX_CAPSULE_SKILLS`)
@@ -2535,8 +3320,19 @@ fn merge_learned_skills(primary: &[CapsuleSkill], secondary: &[CapsuleSkill]) ->
                 if norm.last_used_at > existing.last_used_at {
                     existing.title = norm.title.clone();
                     existing.body = norm.body.clone();
+                    existing.utility_score = norm.utility_score;
+                    existing.always_on = norm.always_on;
+                    if !norm.paths.is_empty() {
+                        existing.paths = norm.paths.clone();
+                    }
                     if norm.source_hint.is_some() {
                         existing.source_hint = norm.source_hint.clone();
+                    }
+                } else {
+                    existing.utility_score = existing.utility_score.max(norm.utility_score);
+                    existing.always_on = existing.always_on || norm.always_on;
+                    if existing.paths.is_empty() && !norm.paths.is_empty() {
+                        existing.paths = norm.paths.clone();
                     }
                 }
                 existing.hits = max_hits;
@@ -2547,8 +3343,10 @@ fn merge_learned_skills(primary: &[CapsuleSkill], secondary: &[CapsuleSkill]) ->
     }
     let mut merged: Vec<CapsuleSkill> = by_id.into_values().collect();
     merged.sort_by(|a, b| {
-        b.hits
-            .cmp(&a.hits)
+        b.always_on
+            .cmp(&a.always_on)
+            .then_with(|| b.utility_score.cmp(&a.utility_score))
+            .then_with(|| b.hits.cmp(&a.hits))
             .then_with(|| b.last_used_at.cmp(&a.last_used_at))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -3225,6 +4023,7 @@ mod tests {
                 created_at: recent_ts.clone(),
                 last_used_at: recent_ts.clone(),
                 source_hint: Some("test".to_owned()),
+                ..Default::default()
             });
         }
         let updated = replace_capsule_skills(&root, "loop-dev", raw_skills).unwrap();
@@ -3273,6 +4072,7 @@ mod tests {
                 created_at: stale_ts.clone(),
                 last_used_at: stale_ts.clone(),
                 source_hint: None,
+                ..Default::default()
             },
             CapsuleSkill {
                 id: "stale-used".to_owned(),
@@ -3282,6 +4082,7 @@ mod tests {
                 created_at: stale_ts.clone(),
                 last_used_at: stale_ts,
                 source_hint: None,
+                ..Default::default()
             },
             CapsuleSkill {
                 id: "fresh-zero".to_owned(),
@@ -3291,6 +4092,7 @@ mod tests {
                 created_at: recent_ts.clone(),
                 last_used_at: recent_ts.clone(),
                 source_hint: None,
+                ..Default::default()
             },
         ];
         let (kept, pruned) = prune_stale_skills(prune_pool, now);
@@ -3526,6 +4328,7 @@ mod tests {
             created_at: String::new(),
             last_used_at: String::new(),
             source_hint: None,
+            ..Default::default()
         };
         let norm = normalize_skill(complete).unwrap();
         assert!(norm.body.contains("`orion-next-core`"));
@@ -3543,9 +4346,79 @@ mod tests {
             created_at: String::new(),
             last_used_at: String::new(),
             source_hint: None,
+            ..Default::default()
         };
         let clipped = normalize_skill(oversized).unwrap();
         assert!(clipped.body.chars().count() <= MAX_SKILL_BODY_CHARS);
         assert_eq!(clipped.body.chars().filter(|&c| c == '`').count() % 2, 0);
+    }
+
+    #[test]
+    fn v2_path_scoped_skills_defer_unmatched_and_ledger_renders_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("capsules");
+        ensure_builtin_capsules(&cap_root).unwrap();
+
+        let skills = vec![
+            CapsuleSkill {
+                id: "adr-core".to_owned(),
+                title: "ADR-007 核心".to_owned(),
+                body: "Rust 唯一后端状态权威".to_owned(),
+                always_on: true,
+                ..Default::default()
+            },
+            CapsuleSkill {
+                id: "ui-linear".to_owned(),
+                title: "Linear 极简 UI".to_owned(),
+                body: "遵循 DesignTokens 零冗余副标题".to_owned(),
+                paths: vec!["MonitorApp/**".to_owned()],
+                ..Default::default()
+            },
+            CapsuleSkill {
+                id: "sql-wal".to_owned(),
+                title: "SQLite WAL 锁".to_owned(),
+                body: "IMMEDIATE 事务与 5s busy_timeout".to_owned(),
+                paths: vec!["kernel/src/engine/store.rs".to_owned()],
+                ..Default::default()
+            },
+        ];
+        let cap = replace_capsule_skills(&cap_root, "loop-dev", skills).unwrap();
+        record_task_in_capsule_ledger(
+            &cap_root,
+            "loop-dev",
+            "tsk_123456",
+            "记忆胶囊 V2 渐进式披露",
+            "COMPLETED",
+            Some("84eaa54: routing-policy 落地"),
+        )
+        .unwrap();
+
+        let backend_render = render_capsule_v2_for_prompt(
+            Some(&cap_root),
+            &cap,
+            None,
+            &[],
+            true,
+            "优化 kernel/src/engine/store.rs 的事务锁",
+        );
+        assert!(backend_render.inlined_skill_ids.contains(&"adr-core".to_owned()));
+        assert!(backend_render.inlined_skill_ids.contains(&"sql-wal".to_owned()));
+        assert!(!backend_render.inlined_skill_ids.contains(&"ui-linear".to_owned()));
+        assert!(backend_render.deferred_skills.iter().any(|s| s.id == "ui-linear"));
+        assert!(backend_render.block.contains("Active Ledger:"));
+        assert!(backend_render.block.contains("记忆胶囊 V2 渐进式披露"));
+        let listed = list_capsules(&cap_root).unwrap();
+        assert!(listed.iter().all(|c| c.id != "ledgers"));
+
+        let (found_cap, expanded) = expand_skill_by_id(&cap_root, Some("loop-dev"), "s:ui-linear")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_cap, "loop-dev");
+        assert_eq!(expanded.id, "ui-linear");
+        settle_skill_outcomes(&cap_root, "loop-dev", &["ui-linear".to_owned()], 2).unwrap();
+        let reloaded = load_capsule(&cap_root, "loop-dev").unwrap().unwrap();
+        let ui_sk = reloaded.learned_skills.iter().find(|s| s.id == "ui-linear").unwrap();
+        assert_eq!(ui_sk.hits, 1);
+        assert_eq!(ui_sk.utility_score, 2);
     }
 }

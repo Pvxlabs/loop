@@ -143,6 +143,7 @@ public struct RemoteCruiseSheet: View {
 
                     Picker("巡航频率", selection: frequencyBinding) {
                         Text("手动").tag("manual")
+                        Text("持续 (15m)").tag("continuous")
                         Text("每小时").tag("hourly")
                         Text("每日").tag("daily")
                     }
@@ -253,6 +254,7 @@ public struct RemoteCruiseSheet: View {
         if store.cruiseConfig.autoIdleEnabled {
             let freqLabel: String = {
                 switch store.cruiseConfig.frequency.lowercased() {
+                case "continuous": return "每 15 分钟持续"
                 case "hourly": return "每小时"
                 case "daily": return "每日"
                 default: return "空闲时"

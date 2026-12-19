@@ -58,7 +58,9 @@ fn registry_exposes_nine_tools_with_wait_and_event_defaults() {
             "loop_memory_edit",
             "loop_memory_delete",
             "loop_memory_restore",
-            "loop_memory_prompt_preview"
+            "loop_memory_prompt_preview",
+            "loop_memory_consolidate",
+            "loop_memory_expand"
         ]
     );
     let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
@@ -1040,4 +1042,73 @@ fn submit_task_forwards_capsule_id_isolates_memory_and_incubates_on_miss() {
     assert_eq!(auto["capsule_name"], "solar-grid-planner");
     let cap_root = loop_decision_kernel::engine::capsules::capsules_root_for_db(store.path());
     assert!(cap_root.join("solar-grid-planner.json").is_file());
+}
+
+#[test]
+fn memory_expand_fetches_v2_index_items_and_records_task_telemetry() {
+    let (dir, store, surface) = setup();
+    let mem_root = loop_decision_kernel::engine::memory::memory_root_for_db(store.path());
+    let cap_root = loop_decision_kernel::engine::capsules::capsules_root_for_db(store.path());
+    loop_decision_kernel::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
+
+    let detailed = loop_decision_kernel::engine::memory::append_entry_with_meta(
+        &mem_root,
+        Some("loop"),
+        "decisions",
+        "imac",
+        Some("tsk_seed_v2"),
+        "在 mcp_surface.rs 中新增只读直通工具 loop_memory_expand，并向任务事件流写入 memory.expanded 以驱动终态效用反馈闭环",
+        Some("loop_memory_expand 只读直通与事件打点"),
+        vec!["kernel/src/engine/mcp_surface.rs".into()],
+    )
+    .unwrap();
+
+    let loop_ws = dir.path().join("loop");
+    std::fs::create_dir_all(&loop_ws).unwrap();
+    let submitted = surface
+        .invoke(
+            "loop_submit_task",
+            &json!({
+                "provider": "agy",
+                "workspace": loop_ws.to_string_lossy(),
+                "prompt": "审查 kernel/src/engine/mcp_surface.rs 的只读工具分发",
+                "execution_mode": "stdio",
+                "capsule_id": "loop-dev"
+            }),
+        )
+        .unwrap();
+    let task_ref = submitted["task_ref"].as_str().unwrap().to_owned();
+    let row = store.get_task(&task_ref).unwrap().unwrap();
+    assert!(row.effective_prompt.contains("[Loop Memory Index"));
+    assert!(row.effective_prompt.contains(&format!("m:{}", detailed.id)));
+    assert!(!row.effective_prompt.contains("驱动终态效用反馈闭环"));
+
+    let expanded = surface
+        .invoke(
+            "loop_memory_expand",
+            &json!({
+                "ids": [format!("m:{}", detailed.id), "m:missing_id"],
+                "task_ref": task_ref,
+            }),
+        )
+        .unwrap();
+    assert_eq!(expanded["items"].as_array().unwrap().len(), 1);
+    assert!(
+        expanded["items"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("驱动终态效用反馈闭环")
+    );
+    assert_eq!(expanded["not_found"], json!(["m:missing_id"]));
+
+    let events = surface
+        .invoke("loop_get_events", &json!({"task_ref": task_ref}))
+        .unwrap();
+    assert!(
+        events["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["kind"] == "memory.expanded")
+    );
 }

@@ -718,7 +718,7 @@ final class MonitorStore: ObservableObject {
         }
     }
 
-    func triggerCruiseRun(capsuleID: String = "auto") async {
+    func triggerCruiseRun(capsuleID: String = "auto", lane: String? = nil) async {
         let trimmed = capsuleID.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = trimmed.isEmpty ? "auto" : trimmed
         guard !cruiseRunningCapsules.contains(target) else { return }
@@ -727,7 +727,7 @@ final class MonitorStore: ObservableObject {
         cruiseError = nil
         defer { cruiseRunningCapsules.remove(target) }
         do {
-            let snap = try await provider.triggerCruiseRun(capsuleID: target)
+            let snap = try await provider.triggerCruiseRun(capsuleID: target, lane: lane)
             guard !Task.isCancelled else { return }
             applyCruiseSnapshot(snap)
             await refreshCapsules()

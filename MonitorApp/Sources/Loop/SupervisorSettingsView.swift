@@ -8,6 +8,7 @@ struct SupervisorSettingsView: View {
 
     private let cruiseFrequencies: [(label: String, value: String)] = [
         ("仅手动", "manual"),
+        ("持续 15m", "continuous"),
         ("每小时", "hourly"),
         ("每日", "daily"),
     ]

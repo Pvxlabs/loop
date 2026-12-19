@@ -35,6 +35,7 @@ struct MemoryView: View {
     @State private var selectedScope: MemoryScope = .all
     @State private var bucketFilter: MemoryBucketFilter = .all
     @State private var last24hOnly = false
+    @State private var showInvalidated = false
     @State private var nodeFilter: MemoryNodeFilter = .all
     @State private var searchText = ""
     @State private var canvasMode: MemoryCanvasMode = .graph
@@ -97,6 +98,9 @@ struct MemoryView: View {
             if entry.deleted || entry.isArchived {
                 return false
             }
+            if !showInvalidated && entry.isInvalidated {
+                return false
+            }
 
             switch selectedScope {
             case .all:
@@ -122,6 +126,9 @@ struct MemoryView: View {
             if !trimmedQuery.isEmpty {
                 let haystack = [
                     entry.text,
+                    entry.summary ?? "",
+                    entry.paths.joined(separator: " "),
+                    entry.supersededBy ?? "",
                     entry.project,
                     entry.host,
                     entry.bucket.rawValue,
@@ -140,7 +147,7 @@ struct MemoryView: View {
     private var filteredEntriesForGraph: [MemoryEntryItem] {
         let now = Date()
         return memoryStore.entries.filter { entry in
-            if entry.deleted || entry.isArchived {
+            if entry.deleted || entry.isArchived || entry.isInvalidated {
                 return false
             }
             if let bucket = bucketFilter.bucket, entry.bucket != bucket {
@@ -421,6 +428,31 @@ struct MemoryView: View {
             .buttonStyle(.plain)
             .focusable(false)
 
+            // Bi-temporal soft-invalidated toggle
+            let invCount = memoryStore.invalidatedEntriesCount
+            Button {
+                showInvalidated.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Text("已失效")
+                    if invCount > 0 {
+                        Text("\(invCount)")
+                            .monospacedDigit()
+                    }
+                }
+                .font(DS.Font.mono(10, weight: showInvalidated ? .semibold : .medium))
+                .foregroundStyle(showInvalidated ? DS.Palette.warning : DS.Palette.textSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(showInvalidated ? DS.Palette.warning.opacity(0.12) : DS.Palette.surfaceSecondary.opacity(0.6)))
+                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(showInvalidated ? DS.Palette.warning.opacity(0.4) : DS.Palette.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("显示双时态软失效历史记忆（不进入 L1 索引注入）")
+
             // Node filter pills
             HStack(spacing: 2) {
                 ForEach(MemoryNodeFilter.allCases) { node in
@@ -584,7 +616,7 @@ struct MemoryView: View {
         .buttonStyle(.plain)
         .focusable(false)
         .fixedSize()
-        .help("查看两层注入预算（全局铁律 1.0k + 专属记忆 3.2k）与蒸馏整理")
+        .help("查看 V2 渐进式披露注入预算（L0 核心 + <=900 字符 L1 索引）与蒸馏整理")
     }
 
     // MARK: - Main Canvas: Entries List + Quick-Add
@@ -642,6 +674,27 @@ struct MemoryView: View {
                                 },
                                 onRevealPath: {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.localFilePath)])
+                                },
+                                onSoftInvalidate: {
+                                    Task {
+                                        await memoryStore.softInvalidateEntry(
+                                            entry,
+                                            reason: "manual",
+                                            sshAlias: p620Alias,
+                                            activeScope: selectedScope,
+                                            query: searchText
+                                        )
+                                    }
+                                },
+                                onRestoreInvalidated: {
+                                    Task {
+                                        await memoryStore.restoreEntry(
+                                            entry,
+                                            sshAlias: p620Alias,
+                                            activeScope: selectedScope,
+                                            query: searchText
+                                        )
+                                    }
                                 },
                                 onDelete: {
                                     Task {
@@ -1214,13 +1267,13 @@ struct MemoryView: View {
                 if let preview {
                     if selectedCapsule != nil {
                         HStack(spacing: 6) {
-                            Text("全局铁律 \(formatCharsK(preview.globalChars))/\(formatCharsK(preview.globalMaxChars))")
-                            Text("·").foregroundStyle(DS.Palette.textTertiary)
-                            Text("专属记忆 \(formatCharsK(preview.memoryChars))/\(formatCharsK(preview.maxChars))")
+                            Text("L1 索引 \(preview.memoryChars)/\(preview.maxChars)")
                             if preview.capsuleHeaderChars > 0 {
                                 Text("·").foregroundStyle(DS.Palette.textTertiary)
-                                Text("胶囊骨架 \(preview.capsuleHeaderChars)")
+                                Text("L0 核心 \(preview.capsuleHeaderChars)")
                             }
+                            Text("·").foregroundStyle(DS.Palette.textTertiary)
+                            Text("总计 \(preview.usedChars) chars")
                         }
                         .font(DS.Font.mono(10))
                         .monospacedDigit()
@@ -1730,6 +1783,8 @@ private struct MemoryEntryRow: View {
     let onCopy: () -> Void
     let onCopyPath: () -> Void
     let onRevealPath: () -> Void
+    let onSoftInvalidate: () -> Void
+    let onRestoreInvalidated: () -> Void
     let onDelete: () -> Void
 
     @State private var hovering = false
@@ -1737,7 +1792,13 @@ private struct MemoryEntryRow: View {
     @State private var isMenuOpen = false
 
     private var barColor: Color {
-        entry.bucket == .decisions ? DS.Palette.accent : DS.Palette.synthetic
+        if entry.isInvalidated {
+            return DS.Palette.textTertiary.opacity(0.4)
+        }
+        if entry.isFalsified {
+            return DS.Palette.warning
+        }
+        return entry.bucket == .decisions ? DS.Palette.accent : DS.Palette.synthetic
     }
 
     private var showActionMenu: Bool {
@@ -1773,7 +1834,7 @@ private struct MemoryEntryRow: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(entry.text)
                             .font(DS.Font.body)
-                            .foregroundStyle(DS.Palette.textPrimary)
+                            .foregroundStyle(entry.isInvalidated ? DS.Palette.textSecondary : DS.Palette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1788,6 +1849,7 @@ private struct MemoryEntryRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
         }
+        .opacity(entry.isInvalidated ? 0.76 : 1.0)
         .background((hovering || isMenuOpen) ? DS.Palette.hover : Color.clear)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
@@ -1813,7 +1875,45 @@ private struct MemoryEntryRow: View {
     }
 
     private var trailingMetadataAndActionSlot: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
+            if entry.isInvalidated {
+                let label: String = {
+                    if let sup = entry.supersededBy, !sup.isEmpty {
+                        let shortSup = sup.count > 14 ? String(sup.prefix(12)) + "…" : sup
+                        return "失效 → \(shortSup)"
+                    }
+                    return "已失效"
+                }()
+                Text(label)
+                    .font(DS.Font.mono(9, weight: .medium))
+                    .foregroundStyle(DS.Palette.warning)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(DS.Palette.warning.opacity(0.11)))
+            } else if let utilBadge = entry.utilityBadgeText {
+                let positive = entry.utility > 0
+                Text(utilBadge)
+                    .font(DS.Font.mono(9, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(positive ? DS.Palette.success : DS.Palette.warning)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill((positive ? DS.Palette.success : DS.Palette.warning).opacity(0.11)))
+            }
+
+            if let pathLabel = entry.primaryPathLabel {
+                Text(pathLabel)
+                    .font(DS.Font.mono(9))
+                    .foregroundStyle(DS.Palette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 124, alignment: .trailing)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(DS.Palette.surfaceSecondary))
+                    .help(entry.paths.joined(separator: ", "))
+            }
+
             if showScopeBadge {
                 Text(entry.scopeLabel)
                     .font(DS.Font.mono(9.5, weight: .medium))
@@ -1843,21 +1943,30 @@ private struct MemoryEntryRow: View {
 
             Menu {
                 Button(action: onStartEdit) {
-                    Label("Edit", systemImage: "pencil")
+                    Label("编辑", systemImage: "pencil")
                 }
                 if let taskRef = entry.taskRef {
                     Button {
                         onOpenTask(taskRef)
                     } label: {
-                        Label("Jump to Task", systemImage: "arrow.up.right.square")
+                        Label("跳转关联任务", systemImage: "arrow.up.right.square")
                     }
                 }
                 Button(action: onCopy) {
-                    Label("Copy", systemImage: "doc.on.doc")
+                    Label("复制内容", systemImage: "doc.on.doc")
                 }
                 Divider()
+                if entry.isInvalidated {
+                    Button(action: onRestoreInvalidated) {
+                        Label("恢复有效", systemImage: "arrow.uturn.backward")
+                    }
+                } else {
+                    Button(action: onSoftInvalidate) {
+                        Label("标记软失效", systemImage: "archivebox")
+                    }
+                }
                 Button(role: .destructive, action: onDelete) {
-                    Label("Delete", systemImage: "trash")
+                    Label("永久删除", systemImage: "trash")
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -1886,6 +1995,27 @@ private struct MemoryEntryRow: View {
             Text("id: \(entry.id)")
                 .font(DS.Font.mono(9.5))
                 .foregroundStyle(DS.Palette.textTertiary)
+
+            if entry.expansions > 0 || entry.exposures > 0 {
+                Text("展开 \(entry.expansions)/\(entry.exposures)")
+                    .font(DS.Font.mono(9.5))
+                    .monospacedDigit()
+                    .foregroundStyle(DS.Palette.textSecondary)
+            }
+
+            if let sup = entry.supersededBy, !sup.isEmpty {
+                Text("取代源: \(sup)")
+                    .font(DS.Font.mono(9.5))
+                    .foregroundStyle(DS.Palette.warning)
+            }
+
+            if !entry.paths.isEmpty {
+                Text(entry.paths.joined(separator: ", "))
+                    .font(DS.Font.mono(9.5))
+                    .foregroundStyle(DS.Palette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
 
             if let taskRef = entry.taskRef {
                 Button {
@@ -1943,9 +2073,24 @@ private struct MemorySkillRow: View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if skill.alwaysOn {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(DS.Palette.accent)
+                    }
                     Text(skill.title)
                         .interfaceFont(size: 12.5, weight: .semibold)
                         .foregroundStyle(DS.Palette.textPrimary)
+                    if !skill.paths.isEmpty {
+                        let pathLabel = skill.paths.count == 1 ? skill.paths[0] : "\(skill.paths[0]) +\(skill.paths.count - 1)"
+                        Text(pathLabel)
+                            .font(DS.Font.mono(9))
+                            .foregroundStyle(DS.Palette.textSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(DS.Palette.surfaceSecondary))
+                            .help(skill.paths.joined(separator: ", "))
+                    }
                     if let hint = skill.sourceHint, !hint.isEmpty {
                         Text(hint)
                             .font(DS.Font.mono(9))
@@ -1963,7 +2108,18 @@ private struct MemorySkillRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                if skill.utilityScore != 0 {
+                    let pos = skill.utilityScore > 0
+                    Text(pos ? "★+\(skill.utilityScore)" : "★\(skill.utilityScore)")
+                        .font(DS.Font.mono(9, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(pos ? DS.Palette.success : DS.Palette.warning)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill((pos ? DS.Palette.success : DS.Palette.warning).opacity(0.11)))
+                }
+
                 Text("\(skill.hits) hits")
                     .font(DS.Font.mono(9.5, weight: .medium))
                     .monospacedDigit()

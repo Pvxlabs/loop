@@ -39,7 +39,8 @@ use std::{
     time::Duration,
 };
 
-pub const ALLOWED_FREQUENCIES: [&str; 3] = ["manual", "hourly", "daily"];
+pub const ALLOWED_FREQUENCIES: [&str; 4] = ["manual", "continuous", "hourly", "daily"];
+pub const ALLOWED_LANES: [&str; 5] = ["auto", "all", "hygiene", "rumination", "proposal"];
 pub const ALLOWED_IDLE_THRESHOLDS: [u32; 4] = [15, 30, 60, 120];
 pub const MAX_PROPOSALS_CAP: u8 = 2;
 pub const MAX_PENDING_PER_CAPSULE: usize = 15;
@@ -156,12 +157,69 @@ pub struct CruiseProposal {
     pub dismiss_reason: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CruiseLaneMode {
+    Auto,
+    All,
+    Hygiene,
+    Rumination,
+    Proposal,
+}
+
+impl CruiseLaneMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::All => "all",
+            Self::Hygiene => "hygiene",
+            Self::Rumination => "rumination",
+            Self::Proposal => "proposal",
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Result<Self> {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::Auto);
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "all" => Ok(Self::All),
+            "hygiene" => Ok(Self::Hygiene),
+            "rumination" => Ok(Self::Rumination),
+            "proposal" | "proposals" => Ok(Self::Proposal),
+            _ => Err("CRUISE_LANE_INVALID".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CruiseLaneTelemetry {
+    pub lane_mode: String,
+    #[serde(default)]
+    pub hygiene_healed: usize,
+    #[serde(default)]
+    pub hygiene_invalidated: usize,
+    #[serde(default)]
+    pub rumination_skills_updated: usize,
+    #[serde(default)]
+    pub rumination_guardrails_added: usize,
+    #[serde(default)]
+    pub ledger_refreshed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_remaining_pct: Option<f64>,
+}
+
+impl Eq for CruiseLaneTelemetry {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CruiseRunStatus {
     pub ran_at: String,
     pub status: String,
     pub summary: String,
     pub proposal_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<CruiseLaneTelemetry>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,9 +260,48 @@ pub struct IdleCruiseContext {
 /// Return cooldown window in seconds for non-manual frequencies.
 pub fn frequency_cooldown_secs(frequency: &str) -> Option<u64> {
     match frequency.trim().to_ascii_lowercase().as_str() {
+        "continuous" => Some(900),
         "hourly" => Some(3600),
         "daily" => Some(86_400),
         _ => None,
+    }
+}
+
+/// Compute quota-aware effective idle cooldown (pauses below 15% 5h remaining, stretches
+/// `continuous` 15m -> 60m when 5h remaining is in `15%..25%`).
+pub fn effective_cooldown_secs_for_quota(
+    frequency: &str,
+    rolling_remaining_pct: Option<f64>,
+) -> Option<u64> {
+    if rolling_remaining_pct.is_some_and(|pct| pct < 15.0) {
+        return None;
+    }
+    let base = frequency_cooldown_secs(frequency)?;
+    if frequency.trim().eq_ignore_ascii_case("continuous")
+        && rolling_remaining_pct.is_some_and(|pct| pct < 25.0)
+    {
+        return Some(base.max(3600));
+    }
+    Some(base)
+}
+
+/// Decide which lanes (`(hygiene, rumination, proposal)`) execute for a given mode & 5h quota.
+pub fn select_lanes_for_quota(
+    mode: CruiseLaneMode,
+    rolling_remaining_pct: Option<f64>,
+) -> (bool, bool, bool) {
+    match mode {
+        CruiseLaneMode::Hygiene => (true, false, false),
+        CruiseLaneMode::Rumination => (false, true, false),
+        CruiseLaneMode::Proposal => (true, false, true),
+        CruiseLaneMode::All => (true, true, true),
+        CruiseLaneMode::Auto => {
+            if rolling_remaining_pct.is_some_and(|pct| pct < 25.0) {
+                (true, false, false)
+            } else {
+                (true, true, true)
+            }
+        }
     }
 }
 
@@ -557,10 +654,29 @@ pub fn run_cruise_for_capsule(
     capsule_id: &str,
     known_workspaces: &[WorkspaceMemoryRow],
 ) -> Result<CruiseRunOutcome> {
+    run_cruise_for_capsule_with_mode(
+        cruise_root,
+        capsules_root,
+        memory_root,
+        capsule_id,
+        known_workspaces,
+        CruiseLaneMode::Auto,
+    )
+}
+
+pub fn run_cruise_for_capsule_with_mode(
+    cruise_root: &Path,
+    capsules_root: &Path,
+    memory_root: &Path,
+    capsule_id: &str,
+    known_workspaces: &[WorkspaceMemoryRow],
+    lane_mode: CruiseLaneMode,
+) -> Result<CruiseRunOutcome> {
     let sup_cfg = SupervisorConfig::load();
+    let quota_rem = probe_opencode_rolling_remaining_pct(&sup_cfg);
     let llm = OpenCodeCruiseLlm::from_supervisor_config(&sup_cfg);
     let fetcher = LiveCruiseExternalFetcher;
-    run_cruise_for_capsule_with_deps(
+    run_cruise_for_capsule_with_lane(
         cruise_root,
         capsules_root,
         memory_root,
@@ -568,6 +684,8 @@ pub fn run_cruise_for_capsule(
         known_workspaces,
         llm.as_ref().map(|v| v as &dyn CruiseLlm),
         &fetcher,
+        lane_mode,
+        quota_rem,
     )
 }
 
@@ -682,18 +800,105 @@ pub fn run_cruise_for_capsule_with_deps(
     llm: Option<&dyn CruiseLlm>,
     external_fetcher: &dyn CruiseExternalFetcher,
 ) -> Result<CruiseRunOutcome> {
+    run_cruise_for_capsule_with_lane(
+        cruise_root,
+        capsules_root,
+        memory_root,
+        capsule_id,
+        known_workspaces,
+        llm,
+        external_fetcher,
+        CruiseLaneMode::Proposal,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cruise_for_capsule_with_lane(
+    cruise_root: &Path,
+    capsules_root: &Path,
+    memory_root: &Path,
+    capsule_id: &str,
+    known_workspaces: &[WorkspaceMemoryRow],
+    llm: Option<&dyn CruiseLlm>,
+    external_fetcher: &dyn CruiseExternalFetcher,
+    lane_mode: CruiseLaneMode,
+    quota_remaining_pct: Option<f64>,
+) -> Result<CruiseRunOutcome> {
     let config = load_config(cruise_root)?;
     let existing_file = load_proposals_file(cruise_root)?;
-    let capsule = resolve_cruise_capsule(
+    let mut capsule = resolve_cruise_capsule(
         capsules_root,
         capsule_id,
         known_workspaces,
         &existing_file.last_runs,
     )?;
 
-    // Strictly read-only context assembly: repo FACTS.md + recent git log + capsule-scoped whitelist memory.
+    let (run_hygiene, run_rumination, run_proposal) =
+        select_lanes_for_quota(lane_mode, quota_remaining_pct);
+    let low_quota_auto =
+        lane_mode == CruiseLaneMode::Auto && quota_remaining_pct.is_some_and(|q| q < 25.0);
+    let allow_llm_hygiene = !low_quota_auto
+        && matches!(
+            lane_mode,
+            CruiseLaneMode::Auto | CruiseLaneMode::All | CruiseLaneMode::Hygiene
+        );
+
     let facts_blocks = collect_capsule_facts(&capsule, known_workspaces);
     let git_log_blocks = collect_capsule_recent_git_logs(&capsule, known_workspaces);
+
+    let mut telemetry = CruiseLaneTelemetry {
+        lane_mode: lane_mode.as_str().to_owned(),
+        quota_remaining_pct: quota_remaining_pct.map(|v| (v * 10.0).round() / 10.0),
+        ..Default::default()
+    };
+
+    // Lane 1: Memory V2 Hygiene & Self-Healing (deterministic backfill/decay + optional DeepSeek semantic sweep).
+    if run_hygiene {
+        if let Ok(heal) = memory::self_heal_v2_entries(memory_root, &capsule.memory_projects) {
+            telemetry.hygiene_healed = heal.summaries_backfilled + heal.paths_inferred;
+            telemetry.hygiene_invalidated = heal.decayed_invalidated;
+        }
+        if allow_llm_hygiene && let Some(client) = llm {
+            let min_entries = if lane_mode == CruiseLaneMode::Hygiene { 4 } else { 12 };
+            if let Ok(extra_inv) = run_llm_hygiene_sweep(
+                memory_root,
+                &capsule,
+                &facts_blocks,
+                &git_log_blocks,
+                min_entries,
+                client,
+            ) {
+                telemetry.hygiene_invalidated += extra_inv;
+            }
+        }
+    }
+
+    // Lane 2: Cross-Task Rumination (path-scoped skill distillation + [FALSIFIED] guardrails + CapsuleLedger refresh).
+    if run_rumination && let Some(client) = llm {
+        if let Ok((sk_upd, gr_add, led_ref)) = run_llm_rumination_lane(
+            capsules_root,
+            memory_root,
+            &capsule,
+            &facts_blocks,
+            &git_log_blocks,
+            client,
+        ) {
+            telemetry.rumination_skills_updated = sk_upd;
+            telemetry.rumination_guardrails_added = gr_add;
+            telemetry.ledger_refreshed = led_ref;
+            if sk_upd > 0
+                && let Ok(Some(reloaded)) = capsules::load_capsule(capsules_root, &capsule.id)
+            {
+                capsule = reloaded;
+            }
+        }
+    }
+
+    // Re-read post-hygiene/post-rumination whitelist memories + live CapsuleLedger for Lane 3.
+    let active_ledger = capsules::load_capsule_ledger(capsules_root, &capsule.id)
+        .ok()
+        .flatten();
     let primary_proj = capsule.memory_projects.first().map(String::as_str);
     let memory_entries = memory::read_whitelist_entries(
         memory_root,
@@ -708,7 +913,12 @@ pub fn run_cruise_for_capsule_with_deps(
         if entry.text.to_ascii_uppercase().contains("[FALSIFIED]") {
             falsified_entries.push(entry.text);
         } else if recent_entries.len() < 15 {
-            recent_entries.push(entry.text);
+            let formatted = if entry.utility > 0 {
+                format!("[★+{}] {}", entry.utility, entry.text)
+            } else {
+                entry.text
+            };
+            recent_entries.push(formatted);
         }
     }
     let existing_pending_titles: BTreeSet<String> = existing_file
@@ -723,8 +933,8 @@ pub fn run_cruise_for_capsule_with_deps(
     let prompt_decided_titles =
         recent_decided_titles_for_prompt(&existing_file.proposals, &capsule.id);
 
-    // Outer Loop: problem-driven external signal pull (only when LLM is active).
-    let external_signals = if llm.is_some() {
+    // Outer Loop: problem-driven external signal pull (only when Proposal lane + LLM are active).
+    let external_signals = if run_proposal && llm.is_some() {
         collect_external_signals(
             &capsule,
             &facts_blocks,
@@ -740,25 +950,31 @@ pub fn run_cruise_for_capsule_with_deps(
         .map(|sig| (sig.url.clone(), sig.source_label.clone()))
         .collect();
 
-    let (raw_summary, raw_candidates, run_mode) = match llm {
-        Some(client) => {
-            let (sys, usr) = build_cruise_prompts(
-                &capsule,
-                &facts_blocks,
-                &git_log_blocks,
-                &recent_entries,
-                &falsified_entries,
-                &prompt_pending_titles,
-                &prompt_decided_titles,
-                &external_signals,
-                config.max_proposals_per_run.clamp(1, MAX_PROPOSALS_CAP),
-            );
-            let session_id = format!("loop-cruise-{}", capsule.id);
-            let reply = client.complete(&sys, &usr, &session_id)?;
-            let parsed = parse_llm_response(&reply)?;
-            (parsed.summary, parsed.proposals, "ok")
+    let (raw_summary, raw_candidates, run_mode) = if !run_proposal {
+        let mode = if llm.is_some() { "ok" } else { "offline" };
+        (Some(format_non_proposal_lane_summary(&telemetry)), Vec::new(), mode)
+    } else {
+        match llm {
+            Some(client) => {
+                let (sys, usr) = build_cruise_prompts_v2(
+                    &capsule,
+                    active_ledger.as_ref(),
+                    &facts_blocks,
+                    &git_log_blocks,
+                    &recent_entries,
+                    &falsified_entries,
+                    &prompt_pending_titles,
+                    &prompt_decided_titles,
+                    &external_signals,
+                    config.max_proposals_per_run.clamp(1, MAX_PROPOSALS_CAP),
+                );
+                let session_id = format!("loop-cruise-{}", capsule.id);
+                let reply = client.complete(&sys, &usr, &session_id)?;
+                let parsed = parse_llm_response(&reply)?;
+                (parsed.summary, parsed.proposals, "ok")
+            }
+            None => (None, Vec::new(), "offline"),
         }
-        None => (None, Vec::new(), "offline"),
     };
 
     let falsified_patterns = extract_falsified_patterns(&capsule, &falsified_entries);
@@ -914,6 +1130,7 @@ pub fn run_cruise_for_capsule_with_deps(
         run_mode,
         raw_summary.as_deref(),
         new_proposals.len(),
+        Some(telemetry),
     );
 
     for prop in new_proposals.iter().rev() {
@@ -936,26 +1153,72 @@ pub fn run_cruise_for_capsule_with_deps(
     })
 }
 
+fn format_non_proposal_lane_summary(t: &CruiseLaneTelemetry) -> String {
+    let mut parts = Vec::new();
+    if t.hygiene_healed > 0 || t.hygiene_invalidated > 0 {
+        parts.push(format!(
+            "自愈补全 {} 条 / 软失效 {} 条",
+            t.hygiene_healed, t.hygiene_invalidated
+        ));
+    }
+    if t.rumination_skills_updated > 0 || t.rumination_guardrails_added > 0 || t.ledger_refreshed {
+        parts.push(format!(
+            "反刍技能 {} 条 / 死路护栏 {} 条",
+            t.rumination_skills_updated, t.rumination_guardrails_added
+        ));
+    }
+    if parts.is_empty() {
+        "记忆体状态健康，无需额外自愈或反刍变更".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 fn build_run_status(
     ran_at: String,
     run_mode: &str,
     raw_summary: Option<&str>,
     proposal_count: usize,
+    lanes: Option<CruiseLaneTelemetry>,
 ) -> CruiseRunStatus {
+    let has_lane_mutations = lanes.as_ref().is_some_and(|t| {
+        t.hygiene_healed > 0
+            || t.hygiene_invalidated > 0
+            || t.rumination_skills_updated > 0
+            || t.rumination_guardrails_added > 0
+            || t.ledger_refreshed
+    });
+    let is_non_proposal_only = lanes
+        .as_ref()
+        .is_some_and(|t| matches!(t.lane_mode.as_str(), "hygiene" | "rumination"));
+
     let (status_label, summary) = if proposal_count == 0 {
-        (
-            if run_mode == "offline" {
-                "offline".to_owned()
-            } else {
-                "empty".to_owned()
-            },
-            NO_HIGH_VALUE_SUMMARY.to_owned(),
-        )
+        if run_mode == "offline" {
+            ("offline".to_owned(), NO_HIGH_VALUE_SUMMARY.to_owned())
+        } else if is_non_proposal_only || has_lane_mutations {
+            let base = raw_summary
+                .map(collapse_ws)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    lanes
+                        .as_ref()
+                        .map(format_non_proposal_lane_summary)
+                        .unwrap_or_else(|| NO_HIGH_VALUE_SUMMARY.to_owned())
+                });
+            let status = if is_non_proposal_only { "ok" } else { "empty" };
+            (status.to_owned(), clip_chars(&base, 200))
+        } else {
+            ("empty".to_owned(), NO_HIGH_VALUE_SUMMARY.to_owned())
+        }
     } else {
-        let s = raw_summary
+        let mut s = raw_summary
             .map(collapse_ws)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| format!("生成 {proposal_count} 条演进建议"));
+        if has_lane_mutations && let Some(ref t) = lanes {
+            let extra = format_non_proposal_lane_summary(t);
+            s = format!("{s}（{extra}）");
+        }
         ("ok".to_owned(), clip_chars(&s, 200))
     };
     CruiseRunStatus {
@@ -963,6 +1226,7 @@ fn build_run_status(
         status: status_label,
         summary,
         proposal_count,
+        lanes,
     }
 }
 
@@ -1261,8 +1525,36 @@ fn taste_redlines_for_capsule(capsule: &MemoryCapsule) -> String {
     }
 }
 
+#[allow(dead_code, clippy::too_many_arguments)]
 fn build_cruise_prompts(
     capsule: &MemoryCapsule,
+    facts_blocks: &[(String, String)],
+    git_log_blocks: &[(String, Vec<String>)],
+    recent_entries: &[String],
+    falsified_entries: &[String],
+    existing_pending_titles: &[String],
+    recent_decided_titles: &[String],
+    external_signals: &[ExternalSignal],
+    max_proposals: u8,
+) -> (String, String) {
+    build_cruise_prompts_v2(
+        capsule,
+        None,
+        facts_blocks,
+        git_log_blocks,
+        recent_entries,
+        falsified_entries,
+        existing_pending_titles,
+        recent_decided_titles,
+        external_signals,
+        max_proposals,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cruise_prompts_v2(
+    capsule: &MemoryCapsule,
+    active_ledger: Option<&capsules::CapsuleLedger>,
     facts_blocks: &[(String, String)],
     git_log_blocks: &[(String, Vec<String>)],
     recent_entries: &[String],
@@ -1292,6 +1584,33 @@ fn build_cruise_prompts(
         format!("记忆体：{} ({})", capsule.name, capsule.id),
         taste_redlines_for_capsule(capsule),
     ];
+
+    if let Some(ledger) = active_ledger
+        && (!ledger.active_goal.trim().is_empty()
+            || !ledger.open_blockers.is_empty()
+            || ledger.next_step.is_some())
+    {
+        let mut led = String::from("[胶囊交接台账 CapsuleLedger]
+");
+        if !ledger.active_goal.trim().is_empty() {
+            led.push_str(&format!("- 当前目标：{}
+", clip_chars(&ledger.active_goal, 160)));
+        }
+        if !ledger.open_blockers.is_empty() {
+            led.push_str(&format!(
+                "- 未决阻塞：{}
+",
+                clip_chars(&ledger.open_blockers.join("；"), 240)
+            ));
+        }
+        if let Some(ref next) = ledger.next_step
+            && !next.trim().is_empty()
+        {
+            led.push_str(&format!("- 下一步：{}
+", clip_chars(next, 180)));
+        }
+        user_sections.push(led.trim_end().to_owned());
+    }
 
     if !facts_blocks.is_empty() {
         let mut section = String::from("[关联仓库 FACTS.md]\n");
@@ -2124,13 +2443,430 @@ pub fn spawn_idle_watcher(store: Arc<Store>, stop: Arc<AtomicBool>) -> JoinHandl
     })
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawHygieneInvalidateItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    superseded_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawHygienePayload {
+    #[serde(default)]
+    invalidate_ids: Vec<RawHygieneInvalidateItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawRuminatedSkill {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    always_on: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawRuminatedGuardrail {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawRuminationPayload {
+    #[serde(default)]
+    skills: Vec<RawRuminatedSkill>,
+    #[serde(default)]
+    falsified_guardrails: Vec<RawRuminatedGuardrail>,
+    #[serde(default)]
+    resolved_blockers: Vec<String>,
+    #[serde(default)]
+    next_step: Option<String>,
+}
+
+fn parse_json_payload<T: Default + for<'de> Deserialize<'de>>(raw: &str) -> T {
+    let trimmed = strip_code_fences(raw.trim());
+    if trimmed.is_empty() {
+        return T::default();
+    }
+    if let Ok(parsed) = serde_json::from_str::<T>(trimmed) {
+        return parsed;
+    }
+    if let Some(slice) = extract_json_slice(trimmed)
+        && let Ok(parsed) = serde_json::from_str::<T>(slice)
+    {
+        return parsed;
+    }
+    T::default()
+}
+
+fn run_llm_hygiene_sweep(
+    memory_root: &Path,
+    capsule: &MemoryCapsule,
+    facts_blocks: &[(String, String)],
+    git_log_blocks: &[(String, Vec<String>)],
+    min_entries: usize,
+    llm: &dyn CruiseLlm,
+) -> Result<usize> {
+    let entries = memory::read_whitelist_entries(
+        memory_root,
+        &capsule.memory_projects,
+        capsule.memory_projects.first().map(String::as_str),
+        None,
+        48,
+    );
+    let active_non_falsified: Vec<&memory::MemoryEntry> = entries
+        .iter()
+        .filter(|e| !e.is_falsified() && e.project != "global")
+        .collect();
+    if active_non_falsified.len() < min_entries.max(2) {
+        return Ok(0);
+    }
+
+    let sys = r#"你是 LOOP Cruise 2.0 的记忆自愈（Hygiene）审计器。
+对比 [关联仓库 FACTS.md]、[近期提交 git log] 与 [活跃记忆条目]，找出已被更新记忆完全覆盖、重复冗余、或与最新代码现实明确矛盾的旧条目，执行双时态软失效。
+严格规则：
+1. 绝不失效高价值核心规律（utility >= 4），除非存在明确的新条目 ID 直接取代它（将 superseded_by 填为新条目 ID）。
+2. 若旧条目被近期 git log / FACTS.md 证实已过期，superseded_by 填 "reality"。
+3. 宁缺毋滥：不确定时绝不失效，返回空数组。
+输出严格 JSON：{"invalidate_ids":[{"id":"原样12位ID","superseded_by":"新ID或reality"}]}"#;
+
+    let mut sections = vec![format!("记忆体：{} ({})", capsule.name, capsule.id)];
+    if !facts_blocks.is_empty() {
+        let mut s = String::from("[关联仓库 FACTS.md]\n");
+        for (repo, body) in facts_blocks {
+            s.push_str(&format!("--- {repo} ---\n{}\n", clip_chars(body, 1400)));
+        }
+        sections.push(s);
+    }
+    if !git_log_blocks.is_empty() {
+        let mut s = String::from("[近期提交 git log]\n");
+        for (repo, commits) in git_log_blocks {
+            s.push_str(&format!("--- {repo} ---\n"));
+            for c in commits.iter().take(8) {
+                s.push_str(&format!("- {c}\n"));
+            }
+        }
+        sections.push(s);
+    }
+    let entry_lines: Vec<String> = active_non_falsified
+        .iter()
+        .take(36)
+        .map(|e| {
+            format!(
+                "- id={} proj={}/{} util={} exp={}/{} text={}",
+                e.id,
+                e.project,
+                e.bucket,
+                e.utility,
+                e.expansions,
+                e.exposures,
+                clip_chars(&e.text, 200)
+            )
+        })
+        .collect();
+    sections.push(format!("[活跃记忆条目]\n{}", entry_lines.join("\n")));
+
+    let reply = llm.complete(sys, &sections.join("\n\n"), &format!("loop-cruise-hygiene-{}", capsule.id))?;
+    let plan: RawHygienePayload = parse_json_payload(&reply);
+    if plan.invalidate_ids.is_empty() {
+        return Ok(0);
+    }
+    let by_id: BTreeMap<&str, &memory::MemoryEntry> = active_non_falsified
+        .iter()
+        .map(|e| (e.id.as_str(), *e))
+        .collect();
+    let mut invalidated = 0usize;
+    for item in plan.invalidate_ids.into_iter().take(8) {
+        let id = item.id.trim().strip_prefix("m:").unwrap_or(item.id.trim());
+        let Some(orig) = by_id.get(id) else {
+            continue;
+        };
+        let sup = item
+            .superseded_by
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.strip_prefix("m:").unwrap_or(s))
+            .filter(|s| !s.is_empty() && *s != id)
+            .unwrap_or("cruise:hygiene");
+        // High-utility entries require a verified active successor ID.
+        if orig.utility >= 4 && !by_id.contains_key(sup) {
+            continue;
+        }
+        if memory::soft_invalidate_entry(memory_root, id, Some(sup)).is_ok() {
+            invalidated += 1;
+        }
+    }
+    Ok(invalidated)
+}
+
+fn run_llm_rumination_lane(
+    capsules_root: &Path,
+    memory_root: &Path,
+    capsule: &MemoryCapsule,
+    facts_blocks: &[(String, String)],
+    git_log_blocks: &[(String, Vec<String>)],
+    llm: &dyn CruiseLlm,
+) -> Result<(usize, usize, bool)> {
+    let entries = memory::read_whitelist_entries(
+        memory_root,
+        &capsule.memory_projects,
+        capsule.memory_projects.first().map(String::as_str),
+        None,
+        32,
+    );
+    let ledger = capsules::load_capsule_ledger(capsules_root, &capsule.id)
+        .ok()
+        .flatten();
+    if entries.is_empty() && ledger.is_none() {
+        return Ok((0, 0, false));
+    }
+
+    let existing_skills = capsule.effective_skills();
+    let sys = r#"你是 LOOP Cruise 2.0 的跨任务反刍（Rumination）引擎。
+审视高价值已验证记忆（★效用分）、既有胶囊技能、交接台账与近期 git 提交，执行三项收敛沉淀：
+1. `skills`（最多 2 条）：仅当多条高价值经验可提炼为可复用工程/研究操作规范时输出，必须附带精确相对路径作用域 `paths`（如 `["kernel/src/engine/**"]`，全局通用填 `[]`），`title` <= 24 字，`body` <= 180 字，严禁与既有技能重复。
+2. `falsified_guardrails`（最多 1 条）：仅当记忆中出现明确已证伪死路或负效用踩坑、且尚未被 `[FALSIFIED]` 收录时，提炼一条以 `[FALSIFIED] ` 开头的防踩坑护栏。
+3. `resolved_blockers` / `next_step`：若台账中的 `open_blockers` 已被近期 git 提交或 FACTS.md 解决，原样列出已解决项并可更新简洁 `next_step`（未变化填 `[]` 与 `null`）。
+宁缺毋滥，无高确定性沉淀时全部返回空数组与 null。
+输出严格 JSON：{"skills":[{"title":"","body":"","paths":[],"always_on":false}],"falsified_guardrails":[{"text":"[FALSIFIED] ...","summary":"","paths":[]}],"resolved_blockers":[],"next_step":null}"#;
+
+    let mut sections = vec![
+        format!("记忆体：{} ({})", capsule.name, capsule.id),
+        taste_redlines_for_capsule(capsule),
+    ];
+    if !existing_skills.is_empty() {
+        let sk_lines: Vec<String> = existing_skills
+            .iter()
+            .map(|s| format!("- [s:{} | paths:{:?}] {}：{}", s.id, s.paths, s.title, s.body))
+            .collect();
+        sections.push(format!("[既有胶囊技能（严禁重复）]\n{}", sk_lines.join("\n")));
+    }
+    if let Some(ref led) = ledger {
+        sections.push(format!(
+            "[当前交接台账]\n- active_goal: {}\n- open_blockers: {:?}\n- next_step: {:?}",
+            led.active_goal, led.open_blockers, led.next_step
+        ));
+    }
+    if !git_log_blocks.is_empty() {
+        let mut s = String::from("[近期 git 提交]\n");
+        for (repo, commits) in git_log_blocks {
+            s.push_str(&format!("--- {repo} ---\n"));
+            for c in commits.iter().take(8) {
+                s.push_str(&format!("- {c}\n"));
+            }
+        }
+        sections.push(s);
+    }
+    if !facts_blocks.is_empty() {
+        for (repo, body) in facts_blocks.iter().take(1) {
+            sections.push(format!("[FACTS.md · {repo}]\n{}", clip_chars(body, 1200)));
+        }
+    }
+    if !entries.is_empty() {
+        let mem_lines: Vec<String> = entries
+            .iter()
+            .take(24)
+            .map(|e| format!("- [m:{} | util={}] {}", e.id, e.utility, clip_chars(&e.text, 220)))
+            .collect();
+        sections.push(format!("[活跃白名单记忆]\n{}", mem_lines.join("\n")));
+    }
+
+    let reply = llm.complete(sys, &sections.join("\n\n"), &format!("loop-cruise-ruminate-{}", capsule.id))?;
+    let payload: RawRuminationPayload = parse_json_payload(&reply);
+
+    // 1. Merge ruminated skills (preserving hits & utility, pruning stale 0-hit skills).
+    let mut skills_updated = 0usize;
+    if !payload.skills.is_empty() {
+        let now_dt = DateTime::<Utc>::from(std::time::SystemTime::now());
+        let (mut merged, _) = capsules::prune_stale_skills(existing_skills, now_dt);
+        let now_iso = model::now();
+        for cand in payload.skills.into_iter().take(2) {
+            let title = collapse_ws(&cand.title);
+            let body = collapse_ws(&cand.body);
+            if title.chars().count() < 3 || body.chars().count() < 8 {
+                continue;
+            }
+            let norm_paths = capsules::normalize_path_globs(cand.paths);
+            let slug = capsules::sanitize_capsule_slug(&title);
+            if let Some(existing) = merged.iter_mut().find(|s| {
+                (!slug.is_empty() && s.id == slug) || s.title.eq_ignore_ascii_case(&title)
+            }) {
+                existing.body = capsules::clip_skill_text(&body, capsules::MAX_SKILL_BODY_CHARS);
+                if !norm_paths.is_empty() {
+                    existing.paths = norm_paths;
+                }
+                existing.always_on |= cand.always_on;
+                skills_updated += 1;
+            } else if merged.len() < capsules::MAX_CAPSULE_SKILLS {
+                if let Some(norm) = capsules::normalize_skill(capsules::CapsuleSkill {
+                    id: slug,
+                    title,
+                    body,
+                    paths: norm_paths,
+                    always_on: cand.always_on,
+                    hits: 0,
+                    utility_score: 0,
+                    created_at: now_iso.clone(),
+                    last_used_at: now_iso.clone(),
+                    source_hint: Some("cruise:rumination".to_owned()),
+                }) {
+                    merged.push(norm);
+                    skills_updated += 1;
+                }
+            }
+        }
+        if skills_updated > 0 {
+            let _ = capsules::replace_capsule_skills(capsules_root, &capsule.id, merged);
+        }
+    }
+
+    // 2. Append verified `[FALSIFIED]` dead-end guardrails (if novel).
+    let mut guardrails_added = 0usize;
+    if let Some(target_proj) = capsule
+        .memory_projects
+        .iter()
+        .find(|p| !p.trim().eq_ignore_ascii_case("global"))
+    {
+        let existing_falsified: Vec<String> = entries
+            .iter()
+            .filter(|e| e.is_falsified())
+            .map(|e| normalize_title_key(&e.text))
+            .collect();
+        for gr in payload.falsified_guardrails.into_iter().take(1) {
+            let clean = collapse_ws(&gr.text);
+            if clean.chars().count() < 16 {
+                continue;
+            }
+            let text = if clean.to_ascii_uppercase().contains("[FALSIFIED]") {
+                clean
+            } else {
+                format!("[FALSIFIED] {clean}")
+            };
+            let key = normalize_title_key(&text);
+            if key.is_empty() || existing_falsified.iter().any(|k| k == &key) {
+                continue;
+            }
+            if memory::append_entry_with_meta(
+                memory_root,
+                Some(target_proj),
+                "research",
+                &memory::detect_host_label(),
+                None,
+                &text,
+                gr.summary.as_deref(),
+                gr.paths,
+            )
+            .is_ok()
+            {
+                guardrails_added += 1;
+            }
+        }
+    }
+
+    // 3. Refresh CapsuleLedger when blockers were resolved or next_step refined.
+    let mut ledger_refreshed = false;
+    if let Some(mut led) = ledger {
+        let resolved_set: BTreeSet<String> = payload
+            .resolved_blockers
+            .iter()
+            .map(|b| normalize_title_key(b))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if !resolved_set.is_empty() {
+            let before = led.open_blockers.len();
+            led.open_blockers
+                .retain(|b| !resolved_set.contains(&normalize_title_key(b)));
+            if led.open_blockers.len() < before {
+                ledger_refreshed = true;
+            }
+        }
+        if let Some(next) = payload
+            .next_step
+            .as_deref()
+            .map(collapse_ws)
+            .filter(|s| !s.is_empty())
+            && led.next_step.as_deref() != Some(next.as_str())
+        {
+            led.next_step = Some(clip_chars(&next, 180));
+            ledger_refreshed = true;
+        }
+        if ledger_refreshed {
+            led.updated_at = model::now();
+            let _ = capsules::upsert_capsule_ledger(capsules_root, led);
+        }
+    }
+
+    Ok((skills_updated, guardrails_added, ledger_refreshed))
+}
+
+static QUOTA_CACHE: OnceLock<Mutex<(u64, Option<f64>)>> = OnceLock::new();
+
+fn probe_opencode_rolling_remaining_pct(cfg: &SupervisorConfig) -> Option<f64> {
+    let key = cfg.opencode_go_api_key.as_deref()?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let now = model::unix_now();
+    let cache = QUOTA_CACHE.get_or_init(|| Mutex::new((0, None)));
+    if let Ok(guard) = cache.lock()
+        && guard.0 > 0
+        && now.saturating_sub(guard.0) < 60
+    {
+        return guard.1;
+    }
+    let auth = format!("Bearer {key}");
+    let fetched = http_client::get_json(
+        crate::engine::supervisor::usage::OPENCODE_USAGE_URL,
+        &[
+            ("Authorization", auth.as_str()),
+            (
+                "User-Agent",
+                crate::engine::supervisor::opencode_go::DEFAULT_USER_AGENT,
+            ),
+        ],
+        6,
+    )
+    .ok()
+    .filter(|r| (200..300).contains(&r.status))
+    .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
+    .and_then(|v| {
+        v.pointer("/usage/rolling/percent")
+            .or_else(|| v.pointer("/rolling/percent"))
+            .and_then(serde_json::Value::as_f64)
+    })
+    .map(|used| (100.0 - used).clamp(0.0, 100.0));
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (now, fetched);
+    }
+    fetched
+}
+
 pub fn check_and_run_idle_once(store: &Store) -> Result<bool> {
     let cruise_root = cruise_dir_for_db(store.path());
     let config = load_config(&cruise_root)?;
-    if !config.auto_idle_enabled || frequency_cooldown_secs(&config.frequency).is_none() {
+    if !config.auto_idle_enabled {
         return Ok(false);
     }
+    let sup_cfg = SupervisorConfig::load();
+    let quota_rem = probe_opencode_rolling_remaining_pct(&sup_cfg);
+    let Some(effective_cooldown_s) =
+        effective_cooldown_secs_for_quota(&config.frequency, quota_rem)
+    else {
+        return Ok(false);
+    };
     let active_task_count = store.active_task_count()?;
+    if active_task_count > 0 {
+        return Ok(false);
+    }
     let now_unix = model::unix_now();
     let seconds_since_last_activity = match store.last_activity_timestamp()? {
         Some(ts) => parse_rfc3339_unix(&ts)
@@ -2138,6 +2874,10 @@ pub fn check_and_run_idle_once(store: &Store) -> Result<bool> {
             .unwrap_or(u64::MAX),
         None => u64::MAX,
     };
+    let threshold_s = u64::from(config.idle_threshold_minutes.max(1)) * 60;
+    if seconds_since_last_activity < threshold_s {
+        return Ok(false);
+    }
 
     let capsules_root = capsules::capsules_root_for_db(store.path());
     let memory_root = memory::memory_root_for_db(store.path());
@@ -2145,33 +2885,48 @@ pub fn check_and_run_idle_once(store: &Store) -> Result<bool> {
     let proposals_file = load_proposals_file(&cruise_root)?;
     let known_workspaces = store.list_workspace_memory(50).unwrap_or_default();
 
-    let mut triggered_any = false;
-    for cap in caps {
-        let seconds_since_last_cruise = proposals_file
+    // Pick the eligible capsule with the oldest/missing `last_runs` timestamp so continuous
+    // cruise rotates evenly across active capsules without starving later capsules.
+    let mut due_capsules: Vec<(Option<u64>, &MemoryCapsule)> = Vec::new();
+    for cap in &caps {
+        if is_unanchored_auto_shell(cap) {
+            continue;
+        }
+        let elapsed = proposals_file
             .last_runs
             .get(&cap.id)
             .and_then(|run| parse_rfc3339_unix(&run.ran_at))
             .map(|ran| now_unix.saturating_sub(ran));
-
-        let ctx = IdleCruiseContext {
-            active_task_count,
-            seconds_since_last_activity,
-            seconds_since_last_cruise,
-        };
-        if should_trigger_idle_cruise(&config, &ctx) {
-            let _ = run_cruise_for_capsule(
-                &cruise_root,
-                &capsules_root,
-                &memory_root,
-                &cap.id,
-                &known_workspaces,
-            );
-            triggered_any = true;
-            // Only cruise one capsule per idle wake tick to stay maximally restrained.
-            break;
+        if elapsed.is_none_or(|s| s >= effective_cooldown_s) {
+            due_capsules.push((elapsed, cap));
         }
     }
-    Ok(triggered_any)
+    due_capsules.sort_by(|(ea, ca), (eb, cb)| {
+        // Missing `last_runs` (None) goes first, then largest elapsed time since last cruise.
+        eb.is_none()
+            .cmp(&ea.is_none())
+            .then_with(|| eb.unwrap_or(0).cmp(&ea.unwrap_or(0)))
+            .then_with(|| cb.use_count.cmp(&ca.use_count))
+            .then_with(|| ca.id.cmp(&cb.id))
+    });
+
+    if let Some((_, target_cap)) = due_capsules.first() {
+        let llm = OpenCodeCruiseLlm::from_supervisor_config(&sup_cfg);
+        let fetcher = LiveCruiseExternalFetcher;
+        let _ = run_cruise_for_capsule_with_lane(
+            &cruise_root,
+            &capsules_root,
+            &memory_root,
+            &target_cap.id,
+            &known_workspaces,
+            llm.as_ref().map(|v| v as &dyn CruiseLlm),
+            &fetcher,
+            CruiseLaneMode::Auto,
+            quota_rem,
+        );
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn parse_rfc3339_unix(raw: &str) -> Option<u64> {
@@ -3756,6 +4511,7 @@ mod tests {
             created_at: "2026-12-14T10:00:00Z".to_owned(),
             last_used_at: "2026-12-14T10:00:00Z".to_owned(),
             source_hint: None,
+            ..Default::default()
         });
         let picked_anchored = select_auto_cruise_capsule(
             &[empty_shell, anchored_auto, loop_cap],
@@ -3764,5 +4520,131 @@ mod tests {
         )
         .unwrap();
         assert_eq!(picked_anchored.id, "roast-domain");
+    }
+    struct SessionAwareMockLlm;
+
+    impl CruiseLlm for SessionAwareMockLlm {
+        fn complete(&self, _sys: &str, user: &str, session_id: &str) -> Result<String> {
+            if session_id.starts_with("loop-cruise-hygiene-") {
+                Ok(r#"{"invalidate_ids":[{"id":"__STALE_ID__","superseded_by":"reality"}]}"#.to_owned())
+            } else if session_id.starts_with("loop-cruise-ruminate-") {
+                Ok(r#"{
+                    "skills": [{
+                        "title": "SQLite WAL 串行事务锁",
+                        "body": "在 store.rs 内使用 IMMEDIATE 事务与 5000ms busy_timeout 保护并发写入",
+                        "paths": ["kernel/src/engine/store.rs"],
+                        "always_on": false
+                    }],
+                    "falsified_guardrails": [{
+                        "text": "[FALSIFIED] 在 loop_exec 中全量 grep kernel/ 会扫描 target 构建缓存导致 15s 超时",
+                        "summary": "禁裸 grep kernel/ 避免扫 target 超时",
+                        "paths": ["kernel/**"]
+                    }],
+                    "resolved_blockers": ["待补齐 loop_memory_expand 协议"],
+                    "next_step": "推进 MonitorApp V2 效用与软失效视图"
+                }"#.to_owned())
+            } else {
+                // Verify CapsuleLedger was injected into Proposal lane prompt!
+                assert!(user.contains("[胶囊交接台账 CapsuleLedger]"));
+                assert!(user.contains("推进 MonitorApp V2 效用与软失效视图"));
+                Ok(r#"{
+                    "summary": "围绕 V2 记忆视图提出 1 条演进建议",
+                    "proposals": [{
+                        "title": "在 MemoryView 展示效用徽章与路径胶囊",
+                        "proposal_type": "体验打磨",
+                        "impact": "让工程师直观识别高价值记忆与软失效演化链路。",
+                        "why_now": "内核 V2 与 Cruise 2.0 已就绪",
+                        "action_prompt": "检查 MonitorApp/Sources/Loop/MemoryView.swift 行渲染层级"
+                    }]
+                }"#.to_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn cruise_v2_multilane_hygiene_rumination_and_quota_throttling() {
+        // 1. Quota-aware continuous frequency & lane gating
+        assert_eq!(frequency_cooldown_secs("continuous"), Some(900));
+        assert_eq!(effective_cooldown_secs_for_quota("continuous", Some(60.0)), Some(900));
+        assert_eq!(effective_cooldown_secs_for_quota("continuous", Some(20.0)), Some(3600));
+        assert_eq!(effective_cooldown_secs_for_quota("continuous", Some(12.0)), None);
+        assert_eq!(select_lanes_for_quota(CruiseLaneMode::Auto, Some(80.0)), (true, true, true));
+        assert_eq!(select_lanes_for_quota(CruiseLaneMode::Auto, Some(20.0)), (true, false, false));
+
+        // 2. Full 3-lane execution (`Hygiene -> Rumination -> Proposal`)
+        let dir = tempfile::tempdir().unwrap();
+        let cruise_root = dir.path().join("cruise");
+        let cap_root = dir.path().join("capsules");
+        let mem_root = dir.path().join("memory");
+        capsules::ensure_builtin_capsules(&cap_root).unwrap();
+
+        let e_long = memory::append_entry(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_1"),
+            "在 kernel/src/engine/capsules.rs 中维护 ledgers/<id>.json 实现跨任务台账连续性交接且零冗余提示词开销",
+        ).unwrap();
+        memory::settle_task_memory_feedback(
+            &mem_root,
+            &cap_root,
+            Some("loop-dev"),
+            std::slice::from_ref(&e_long.id),
+            std::slice::from_ref(&e_long.id),
+            &[],
+            memory::OutcomePolarity::Positive(3),
+        ).unwrap();
+
+        capsules::upsert_capsule_ledger(
+            &cap_root,
+            capsules::CapsuleLedger {
+                capsule_id: "loop-dev".into(),
+                active_goal: "落地记忆胶囊 V2".into(),
+                verified_artifacts: vec!["capsules.rs".into()],
+                open_blockers: vec!["待补齐 loop_memory_expand 协议".into()],
+                next_step: Some("跑通 Phase 2 单测".into()),
+                last_task_ref: Some("tsk_1".into()),
+                updated_at: model::now(),
+            },
+        ).unwrap();
+
+        let llm = SessionAwareMockLlm;
+        let noop = NoopExternalFetcher;
+        let outcome = run_cruise_for_capsule_with_lane(
+            &cruise_root,
+            &cap_root,
+            &mem_root,
+            "loop-dev",
+            &[],
+            Some(&llm),
+            &noop,
+            CruiseLaneMode::All,
+            Some(82.4),
+        ).unwrap();
+
+        assert_eq!(outcome.new_proposals.len(), 1);
+        let lanes = outcome.run_status.lanes.as_ref().expect("lanes telemetry present");
+        assert_eq!(lanes.lane_mode, "all");
+        assert!(lanes.hygiene_healed >= 1);
+        assert_eq!(lanes.rumination_skills_updated, 1);
+        assert_eq!(lanes.rumination_guardrails_added, 1);
+        assert!(lanes.ledger_refreshed);
+        assert_eq!(lanes.quota_remaining_pct, Some(82.4));
+
+        // Verify ruminated skill + path glob persisted on capsule
+        let reloaded_cap = capsules::load_capsule(&cap_root, "loop-dev").unwrap().unwrap();
+        assert!(reloaded_cap.learned_skills.iter().any(|s| {
+            s.title.contains("SQLite WAL") && s.paths == vec!["kernel/src/engine/store.rs".to_owned()]
+        }));
+
+        // Verify [FALSIFIED] guardrail persisted in loop/research
+        let active_mem = memory::read_entries(&mem_root, Some("loop"), Some("research"), None, 10);
+        assert!(active_mem.iter().any(|e| e.is_falsified() && e.text.contains("target 构建缓存")));
+
+        // Verify CapsuleLedger blocker cleared and next_step updated
+        let updated_ledger = capsules::load_capsule_ledger(&cap_root, "loop-dev").unwrap().unwrap();
+        assert!(updated_ledger.open_blockers.is_empty());
+        assert_eq!(updated_ledger.next_step.as_deref(), Some("推进 MonitorApp V2 效用与软失效视图"));
     }
 }

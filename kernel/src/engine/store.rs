@@ -384,7 +384,8 @@ const PROTECTED_MANAGED_EVENT_SQL: &str = "(kind LIKE 'task.%' OR kind LIKE 'exe
     'provider.tmux.resume','provider.tmux.started','provider.tmux.pane_dead',\
     'provider.tmux.input_injected','provider.tmux.prompt_submit_retry',\
     'provider.tmux.start_retry','provider.engine.waiting_input',\
-    'provider.engine.input_received','provider.hook.session_start','provider.hook.stop'))";
+    'provider.engine.input_received','provider.hook.session_start','provider.hook.stop',\
+    'memory.expanded','memory.settled'))";
 
 /// Columns added after `engine-1`. `Store::open` replays these with
 /// `ALTER TABLE ... ADD COLUMN` inside an IMMEDIATE transaction so an existing
@@ -1183,9 +1184,13 @@ impl Store {
         // Context]` or `[Loop Shared Memory]` block is composed here; the tmux
         // runner only injects the upstream summary when it must fall back to a
         // fresh conversation.
-        let (effective_prompt, resolved_capsule_id, resolved_capsule_name) = if request
-            .continue_session
-        {
+        let (
+            effective_prompt,
+            resolved_capsule_id,
+            resolved_capsule_name,
+            exposed_memory_ids,
+            inlined_skill_ids,
+        ) = if request.continue_session {
             let cap_id = request
                 .capsule_id
                 .as_deref()
@@ -1198,7 +1203,7 @@ impl Store {
             } else {
                 parent.as_ref().and_then(|p| p.capsule_name.clone())
             };
-            (prompt.clone(), cap_id, cap_name)
+            (prompt.clone(), cap_id, cap_name, Vec::new(), Vec::new())
         } else {
             let is_readonly_submit =
                 crate::engine::tmux_runner::prompt_or_title_has_readonly_marker(&prompt, &title);
@@ -1223,24 +1228,30 @@ impl Store {
             let bare_mode = resolution.mode == "none";
             let known_workspaces = self.list_workspace_memory(32).unwrap_or_default();
             let base_effective = model::compose_prompt(&prompt, parent.as_ref());
-            let composed =
-                crate::engine::memory::inject_memory_into_prompt_with_capsule_for_provider(
-                    &crate::engine::memory::memory_root_for_db(&self.path),
-                    Some(&project),
-                    Some(Path::new(&workspace)),
-                    resolution.capsule.as_ref(),
-                    bare_mode,
-                    &known_workspaces,
-                    &base_effective,
-                    crate::engine::memory::DEFAULT_PROMPT_MEMORY_CHARS,
-                    Some(&request.provider),
-                );
+            let injection = crate::engine::memory::compose_capsule_prompt_v2(
+                &crate::engine::memory::memory_root_for_db(&self.path),
+                Some(&project),
+                Some(Path::new(&workspace)),
+                resolution.capsule.as_ref(),
+                bare_mode,
+                &known_workspaces,
+                &base_effective,
+                crate::engine::memory::DEFAULT_PROMPT_MEMORY_CHARS,
+                Some(&request.provider),
+                is_readonly_submit,
+            );
             let (cap_id, cap_name) = match resolution.capsule {
                 Some(cap) => (Some(cap.id), Some(cap.name)),
                 None if bare_mode => (Some("none".to_owned()), None),
                 None => (None, None),
             };
-            (composed, cap_id, cap_name)
+            (
+                injection.effective_prompt,
+                cap_id,
+                cap_name,
+                injection.exposed_memory_ids,
+                injection.inlined_skill_ids,
+            )
         };
         let parent_session_id = match (request.continue_session, parent.as_ref()) {
             (true, Some(parent)) => self.native_session_id(&parent.provider, &parent.task_ref)?,
@@ -1339,6 +1350,8 @@ impl Store {
                 "capsule_id": resolved_capsule_id,
                 "capsule_name": resolved_capsule_name,
                 "callback_chat": resolved_callback_chat,
+                "exposed_memory_ids": exposed_memory_ids,
+                "inlined_skill_ids": inlined_skill_ids,
             }),
         )?;
         db(transaction.commit())?;
@@ -3272,6 +3285,7 @@ impl Store {
             finish.result_text.as_deref(),
         );
         self.record_isolation_completion_footer(task_ref, finish.state, converge.as_ref());
+        self.settle_memory_and_capsule_ledger(task_ref, execution_ref, finish.state, finish.result_text.as_deref());
         if finish.state == model::TASK_COMPLETED
             && let Some(result_text) = finish
                 .result_text
@@ -3317,6 +3331,197 @@ impl Store {
         }
         let effective_ws = task.source_workspace.as_deref().unwrap_or(&task.workspace);
         !crate::engine::memory::should_skip_workspace_distill(effective_ws, &task.project)
+    }
+
+    fn settle_memory_and_capsule_ledger(
+        &self,
+        task_ref: &str,
+        execution_ref: &str,
+        finish_state: &str,
+        result_text: Option<&str>,
+    ) {
+        let Ok(Some(task)) = self.get_task(task_ref) else {
+            return;
+        };
+        if task.execution_mode == "external" {
+            return;
+        }
+        let queued_payload = self
+            .latest_event_payload(task_ref, "task.queued")
+            .ok()
+            .flatten();
+        let exposed_memory_ids: Vec<String> = queued_payload
+            .as_ref()
+            .and_then(|p| {
+                p.get("exposed_memory_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        let inlined_skill_ids: Vec<String> = queued_payload
+            .as_ref()
+            .and_then(|p| {
+                p.get("inlined_skill_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+
+        let (already_settled, expanded_memory_ids, expanded_skill_ids, has_pass_exp, has_nogo_exp) = {
+            let Ok(conn) = self.lock() else {
+                return;
+            };
+            let settled_exists = conn
+                .query_row(
+                    "SELECT 1 FROM events WHERE task_ref = ?1 AND execution_ref = ?2 \
+                     AND kind = 'memory.settled' LIMIT 1",
+                    params![task_ref, execution_ref],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if settled_exists {
+                (true, Vec::new(), Vec::new(), false, false)
+            } else {
+                let is_first_attempt = conn
+                    .query_row(
+                        "SELECT attempt FROM executions WHERE execution_ref = ?1",
+                        params![execution_ref],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(1)
+                    <= 1;
+                let mut exp_mem = Vec::new();
+                let mut exp_skill = inlined_skill_ids;
+                let expand_sql = if is_first_attempt {
+                    "SELECT payload FROM events WHERE task_ref = ?1 AND kind = 'memory.expanded' \
+                     AND (execution_ref IS NULL OR execution_ref = ?2) ORDER BY seq ASC"
+                } else {
+                    "SELECT payload FROM events WHERE task_ref = ?1 AND kind = 'memory.expanded' \
+                     AND execution_ref = ?2 ORDER BY seq ASC"
+                };
+                if let Ok(mut stmt) = conn.prepare(expand_sql)
+                    && let Ok(rows) = stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
+                {
+                    for raw in rows.flatten() {
+                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                            if let Some(arr) = val.get("expanded_memory_ids").and_then(Value::as_array) {
+                                for v in arr.iter().filter_map(Value::as_str) {
+                                    if !exp_mem.iter().any(|e| e == v) {
+                                        exp_mem.push(v.to_owned());
+                                    }
+                                }
+                            }
+                            if let Some(arr) = val.get("expanded_skill_ids").and_then(Value::as_array) {
+                                for v in arr.iter().filter_map(Value::as_str) {
+                                    if !exp_skill.iter().any(|e| e == v) {
+                                        exp_skill.push(v.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut pass = false;
+                let mut nogo = false;
+                let exp_sql = if is_first_attempt {
+                    "SELECT e.verdict FROM experiments e \
+                     LEFT JOIN task_jobs j ON j.job_ref = e.job_ref \
+                     WHERE e.task_ref = ?1 AND (j.execution_ref IS NULL OR j.execution_ref = ?2)"
+                } else {
+                    "SELECT e.verdict FROM experiments e \
+                     JOIN task_jobs j ON j.job_ref = e.job_ref \
+                     WHERE e.task_ref = ?1 AND j.execution_ref = ?2"
+                };
+                if let Ok(mut stmt) = conn.prepare(exp_sql)
+                    && let Ok(rows) = stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
+                {
+                    for verdict in rows.flatten() {
+                        match verdict.as_str() {
+                            "PASS" => pass = true,
+                            "NO_GO" => nogo = true,
+                            _ => {}
+                        }
+                    }
+                }
+                (false, exp_mem, exp_skill, pass, nogo)
+            }
+        };
+        if already_settled {
+            return;
+        }
+
+        let polarity = if finish_state == model::TASK_CANCELLED {
+            crate::engine::memory::OutcomePolarity::Neutral
+        } else if has_nogo_exp || finish_state == model::TASK_FAILED {
+            crate::engine::memory::OutcomePolarity::Negative(1)
+        } else if has_pass_exp {
+            crate::engine::memory::OutcomePolarity::Positive(3)
+        } else if finish_state == model::TASK_COMPLETED {
+            crate::engine::memory::OutcomePolarity::Positive(2)
+        } else {
+            crate::engine::memory::OutcomePolarity::Neutral
+        };
+
+        let mem_root = crate::engine::memory::memory_root_for_db(&self.path);
+        let cap_root = crate::engine::capsules::capsules_root_for_db(&self.path);
+        if !exposed_memory_ids.is_empty()
+            || !expanded_memory_ids.is_empty()
+            || !expanded_skill_ids.is_empty()
+        {
+            if crate::engine::memory::settle_task_memory_feedback(
+                &mem_root,
+                &cap_root,
+                task.capsule_id.as_deref(),
+                &exposed_memory_ids,
+                &expanded_memory_ids,
+                &expanded_skill_ids,
+                polarity,
+            )
+            .is_ok()
+            {
+                let _ = self.append_event(
+                    task_ref,
+                    Some(execution_ref),
+                    "memory.settled",
+                    "exact",
+                    None,
+                    &json!({
+                        "execution_ref": execution_ref,
+                        "polarity_delta": polarity.delta(),
+                        "expanded_memory_count": expanded_memory_ids.len(),
+                        "skill_count": expanded_skill_ids.len(),
+                    }),
+                );
+            }
+        }
+
+        let is_read_only = crate::engine::tmux_runner::is_read_only_task(Some(self), &task);
+        if !is_read_only
+            && matches!(finish_state, model::TASK_COMPLETED | model::TASK_FAILED)
+            && let Some(cap_id) = task
+                .capsule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty() && *c != "none")
+        {
+            let _ = crate::engine::capsules::record_task_in_capsule_ledger(
+                &cap_root,
+                cap_id,
+                &task.task_ref,
+                &task.title,
+                finish_state,
+                result_text,
+            );
+        }
     }
 
     /// Sweep transient token-tick noise, expired intermediate stream events on
@@ -6976,11 +7181,7 @@ value = 0.0
             })
             .unwrap();
         assert_eq!(explicit_cap_ro.capsule_id.as_deref(), Some("loop-dev"));
-        assert!(
-            !explicit_cap_ro
-                .effective_prompt
-                .contains("inspect_artifact")
-        );
+        assert!(!explicit_cap_ro.effective_prompt.contains("inspect_artifact"));
         assert!(!store.should_distill_completed_task(&explicit_cap_ro, Some("PASS")));
 
         let normal_task = store
@@ -7002,5 +7203,127 @@ value = 0.0
         assert!(normal_task.effective_prompt.contains("inspect_artifact"));
         assert!(store.should_distill_completed_task(&normal_task, Some("PASS")));
         assert!(!store.should_distill_completed_task(&normal_task, Some("FAILED")));
+    }
+
+    #[test]
+    fn v2_submit_expand_finish_settles_memory_utility_and_updates_capsule_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("engine.sqlite3");
+        let store = Store::open(&db_path).unwrap().with_host("imac");
+        let mem_root = crate::engine::memory::memory_root_for_db(store.path());
+        let cap_root = crate::engine::capsules::capsules_root_for_db(store.path());
+        crate::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
+
+        let ws = dir.path().join("loop");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let m_expanded = crate::engine::memory::append_entry_with_meta(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_seed_1"),
+            "Store::finish 必须在 prune_managed_events 之后保留 memory.expanded 事件并结算效用分",
+            Some("Store::finish 结算记忆效用分规范"),
+            vec!["kernel/src/engine/store.rs".into()],
+        )
+        .unwrap();
+        let m_ignored = crate::engine::memory::append_entry_with_meta(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_seed_2"),
+            "MonitorApp 侧边栏胶囊芯片保持 Linear 极简中性色层级",
+            Some("MonitorApp 胶囊芯片视觉层级"),
+            vec!["MonitorApp/**".into()],
+        )
+        .unwrap();
+
+        let task = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "更新 kernel/src/engine/store.rs 的终态结算逻辑".into(),
+                title: Some("落地记忆终态效用结算".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("loop-dev".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(task.effective_prompt.contains("[Loop Memory Index"));
+
+        let queued = store
+            .latest_event_payload(&task.task_ref, "task.queued")
+            .unwrap()
+            .unwrap();
+        let exposed: Vec<String> = queued["exposed_memory_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        assert!(exposed.contains(&m_expanded.id));
+        assert!(exposed.contains(&m_ignored.id));
+
+        assert!(store.claim(&task.task_ref, "exe_v2_1").unwrap());
+        store
+            .append_event(
+                &task.task_ref,
+                Some("exe_v2_1"),
+                "memory.expanded",
+                "exact",
+                None,
+                &json!({
+                    "requested_ids": [format!("m:{}", m_expanded.id)],
+                    "expanded_memory_ids": [m_expanded.id],
+                    "expanded_skill_ids": [],
+                    "not_found": [],
+                }),
+            )
+            .unwrap();
+
+        store
+            .finish(
+                &task.task_ref,
+                "exe_v2_1",
+                Finish {
+                    state: model::TASK_COMPLETED,
+                    result_status: Some("PASS".into()),
+                    result_text: Some("已完成 store.rs 终态效用结算与胶囊台账写入".into()),
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+
+        // Protected event survived terminal pruning
+        assert!(
+            store
+                .latest_event_payload(&task.task_ref, "memory.expanded")
+                .unwrap()
+                .is_some()
+        );
+
+        let entries = crate::engine::memory::read_entries(&mem_root, Some("loop"), None, None, 10);
+        let refreshed_exp = entries.iter().find(|e| e.id == m_expanded.id).unwrap();
+        let refreshed_ign = entries.iter().find(|e| e.id == m_ignored.id).unwrap();
+        assert_eq!(refreshed_exp.utility, 2);
+        assert_eq!(refreshed_exp.exposures, 0);
+        assert!(refreshed_exp.expansions >= 1);
+        assert_eq!(refreshed_ign.utility, 0);
+        assert_eq!(refreshed_ign.exposures, 1);
+
+        let ledger = crate::engine::capsules::load_capsule_ledger(&cap_root, "loop-dev")
+            .unwrap()
+            .expect("capsule ledger created on finish");
+        assert_eq!(ledger.last_task_ref.as_deref(), Some(task.task_ref.as_str()));
+        assert_eq!(ledger.active_goal, "落地记忆终态效用结算");
+        assert!(!ledger.verified_artifacts.is_empty());
     }
 }

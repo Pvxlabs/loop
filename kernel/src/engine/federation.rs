@@ -1692,6 +1692,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "loop_supervisor_escalate"
             | "loop_memory_read"
             | "loop_memory_prompt_preview"
+            | "loop_memory_expand"
             | "loop_cruise_list"
     )
 }

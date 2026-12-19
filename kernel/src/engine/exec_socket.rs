@@ -310,6 +310,7 @@ fn dispatch_with_memory_root(
         "loop_memory_delete" => memory_delete(mem_root, arguments),
         "loop_memory_restore" => memory_restore(mem_root, arguments),
         "loop_memory_prompt_preview" => memory_prompt_preview(mem_root, arguments),
+        "loop_memory_expand" => memory_expand(mem_root, arguments),
         "loop_memory_sync" => memory_sync(mem_root, arguments),
         "loop_memory_consolidate" => memory_consolidate(mem_root, arguments),
         "loop_cruise_list" => cruise_list(mem_root, arguments),
@@ -445,13 +446,16 @@ fn memory_read(root: &Path, arguments: &Value) -> Result<Value> {
         .unwrap_or(20)
         .clamp(1, 100);
     let include_deleted = optional_bool(arguments, "include_deleted")?.unwrap_or(false);
-    Ok(memory::read_summary_json_with_options(
+    let include_invalidated =
+        optional_bool(arguments, "include_invalidated")?.unwrap_or(include_deleted);
+    Ok(memory::read_summary_json_with_full_options(
         root,
         project.as_deref(),
         bucket.as_deref(),
         query.as_deref(),
         limit,
         include_deleted,
+        include_invalidated,
     ))
 }
 
@@ -549,6 +553,31 @@ fn memory_prompt_preview(root: &Path, arguments: &Value) -> Result<Value> {
     })
 }
 
+fn memory_expand(root: &Path, arguments: &Value) -> Result<Value> {
+    let Some(raw_ids) = arguments.get("ids") else {
+        return Err("IDS_REQUIRED".into());
+    };
+    let Some(arr) = raw_ids.as_array() else {
+        return Err("IDS_INVALID".into());
+    };
+    let mut ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err("IDS_INVALID".into());
+        };
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            ids.push(trimmed.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        return Err("IDS_REQUIRED".into());
+    }
+    let capsule_id = optional_str(arguments, "capsule_id")?;
+    let cap_root = capsules::capsules_root_for_memory_root(root);
+    memory::expand_memory_and_skills(root, &cap_root, &ids, capsule_id.as_deref())
+}
+
 fn memory_sync(root: &Path, arguments: &Value) -> Result<Value> {
     let peer = optional_str(arguments, "peer")?
         .or_else(memory::default_sync_peer)
@@ -626,14 +655,22 @@ fn cruise_list(mem_root: &Path, arguments: &Value) -> Result<Value> {
 
 fn cruise_run(mem_root: &Path, arguments: &Value) -> Result<Value> {
     let capsule_id = optional_str(arguments, "capsule_id")?.unwrap_or_else(|| "auto".to_owned());
+    let lane_raw = optional_str(arguments, "lane")?;
+    let lane_mode = cruise::CruiseLaneMode::parse_opt(lane_raw.as_deref())?;
     let cruise_root = mem_root
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(cruise::cruise_dir);
     let capsules_root = capsules::capsules_root_for_memory_root(mem_root);
-    let outcome =
-        cruise::run_cruise_for_capsule(&cruise_root, &capsules_root, mem_root, &capsule_id, &[])?;
+    let outcome = cruise::run_cruise_for_capsule_with_mode(
+        &cruise_root,
+        &capsules_root,
+        mem_root,
+        &capsule_id,
+        &[],
+        lane_mode,
+    )?;
     serde_json::to_value(outcome).map_err(|e| format!("CRUISE_ENCODE:{e}"))
 }
 

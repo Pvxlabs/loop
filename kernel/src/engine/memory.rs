@@ -55,9 +55,22 @@ const MAX_CONSOLIDATE_REALITY_FACTS_CHARS: usize = crate::engine::repo_steward::
 /// Maximum recent commits included from `git log -n 20 --oneline` in `[Project Reality Anchor]`.
 const MAX_CONSOLIDATE_REALITY_GIT_COMMITS: usize = 20;
 
+/// Maximum characters for a compact 1-line L1 index summary per memory entry.
+pub const MAX_ENTRY_SUMMARY_CHARS: usize = 48;
+/// Unexpanded index exposure threshold after which an ignored entry receives a ranking penalty.
+pub const UNEXPANDED_EXPOSURE_DECAY_THRESHOLD: u32 = 15;
+
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero_i32_mem(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32_mem(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: String,
     pub timestamp: String,
@@ -71,6 +84,20 @@ pub struct MemoryEntry {
     pub text: String,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i32_mem")]
+    pub utility: i32,
+    #[serde(default, skip_serializing_if = "is_zero_u32_mem")]
+    pub exposures: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32_mem")]
+    pub expansions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 impl MemoryEntry {
@@ -80,6 +107,50 @@ impl MemoryEntry {
         } else {
             &self.updated_at
         }
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated_at
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .superseded_by
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.deleted && !self.is_invalidated()
+    }
+
+    pub fn is_falsified(&self) -> bool {
+        self.text.to_ascii_uppercase().contains("[FALSIFIED]")
+    }
+
+    /// Return the explicit `summary` when set, otherwise derive a crisp <= 48-char 1-line title.
+    pub fn effective_summary(&self) -> String {
+        if let Some(ref s) = self.summary
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
+        }
+        let clean = self.text.trim();
+        if clean.chars().count() <= MAX_ENTRY_SUMMARY_CHARS {
+            return clean.to_owned();
+        }
+        for sep in ['。', '；', ';'] {
+            if let Some((first, _)) = clean.split_once(sep) {
+                let count = first.trim().chars().count();
+                if (8..=MAX_ENTRY_SUMMARY_CHARS).contains(&count) {
+                    return first.trim().to_owned();
+                }
+            }
+        }
+        let clipped: String = clean
+            .chars()
+            .take(MAX_ENTRY_SUMMARY_CHARS.saturating_sub(1))
+            .collect();
+        format!("{}…", clipped.trim_end())
     }
 }
 
@@ -299,7 +370,7 @@ fn advance_timestamp_after(prev_iso: &str) -> String {
     }
 }
 
-fn compare_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
     match (
         DateTime::parse_from_rfc3339(a),
         DateTime::parse_from_rfc3339(b),
@@ -316,6 +387,10 @@ fn compare_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
 fn compare_entry_lww(a: &MemoryEntry, b: &MemoryEntry) -> std::cmp::Ordering {
     compare_timestamps(a.effective_updated_at(), b.effective_updated_at())
         .then_with(|| a.deleted.cmp(&b.deleted))
+        .then_with(|| a.is_invalidated().cmp(&b.is_invalidated()))
+        .then_with(|| a.utility.cmp(&b.utility))
+        .then_with(|| a.expansions.cmp(&b.expansions))
+        .then_with(|| a.exposures.cmp(&b.exposures))
         .then_with(|| a.text.cmp(&b.text))
         .then_with(|| a.host.cmp(&b.host))
         .then_with(|| a.task_ref.cmp(&b.task_ref))
@@ -330,11 +405,28 @@ pub fn append_entry(
     task_ref: Option<&str>,
     text: &str,
 ) -> Result<MemoryEntry> {
+    append_entry_with_meta(root, project, bucket, host, task_ref, text, None, Vec::new())
+}
+
+/// Append a deduplicated entry with optional V2 `summary` and `paths` globs.
+#[allow(clippy::too_many_arguments)]
+pub fn append_entry_with_meta(
+    root: &Path,
+    project: Option<&str>,
+    bucket: &str,
+    host: &str,
+    task_ref: Option<&str>,
+    text: &str,
+    summary: Option<&str>,
+    paths: Vec<String>,
+) -> Result<MemoryEntry> {
     let bucket = resolve_bucket(bucket)?;
     let clean_text = normalize_entry_text(text);
     if clean_text.is_empty() {
         return Err("MEMORY_TEXT_REQUIRED".into());
     }
+    let clean_summary = summary.and_then(normalize_entry_summary);
+    let clean_paths = crate::engine::capsules::normalize_path_globs(paths);
     let scope_project = project
         .map(str::trim)
         .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("global"))
@@ -380,6 +472,17 @@ pub fn append_entry(
                 .or_else(|| prev.task_ref.clone()),
             text: clean_text,
             deleted: false,
+            summary: clean_summary.or_else(|| prev.summary.clone()),
+            paths: if clean_paths.is_empty() {
+                prev.paths.clone()
+            } else {
+                clean_paths
+            },
+            utility: prev.utility,
+            exposures: prev.exposures,
+            expansions: prev.expansions,
+            invalidated_at: None,
+            superseded_by: None,
         };
         entries[pos] = updated.clone();
         updated
@@ -397,6 +500,13 @@ pub fn append_entry(
                 .map(str::to_owned),
             text: clean_text,
             deleted: false,
+            summary: clean_summary,
+            paths: clean_paths,
+            utility: 0,
+            exposures: 0,
+            expansions: 0,
+            invalidated_at: None,
+            superseded_by: None,
         };
         entries.push(fresh.clone());
         fresh
@@ -493,16 +603,253 @@ pub fn delete_entry(root: &Path, id: &str) -> Result<MemoryEntry> {
     })
 }
 
-/// Restore a tombstone-deleted entry by `id` (`deleted=0`, monotonic `updated_at`).
+/// Restore a tombstone-deleted or bi-temporally soft-invalidated entry by `id`
+/// (`deleted=0`, clears `invalidated_at`/`superseded_by`, resets decay counters, monotonic `updated_at`).
 pub fn restore_entry(root: &Path, id: &str) -> Result<MemoryEntry> {
-    let target_id = id.trim();
+    let target_id = id.trim().strip_prefix("m:").unwrap_or(id.trim());
     if target_id.is_empty() {
         return Err("MEMORY_ID_REQUIRED".into());
     }
     mutate_entry_by_id(root, target_id, |entry| {
         entry.deleted = false;
+        entry.invalidated_at = None;
+        entry.superseded_by = None;
+        entry.exposures = 0;
+        if entry.utility < 0 {
+            entry.utility = 0;
+        }
         entry.updated_at = advance_timestamp_after(entry.effective_updated_at());
     })
+}
+
+/// Bi-temporally soft-invalidate a single active entry by `id` (`invalidated_at` + `superseded_by`),
+/// removing it from active prompt indices while keeping it auditable and restorable on disk.
+pub fn soft_invalidate_entry(
+    root: &Path,
+    id: &str,
+    superseded_by: Option<&str>,
+) -> Result<MemoryEntry> {
+    let target_id = id.trim().strip_prefix("m:").unwrap_or(id.trim());
+    if target_id.is_empty() {
+        return Err("MEMORY_ID_REQUIRED".into());
+    }
+    let reason = superseded_by
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual")
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .take(48)
+        .collect::<String>();
+    let final_reason = if reason.is_empty() {
+        "manual".to_owned()
+    } else {
+        reason
+    };
+    let now = model::now();
+    mutate_entry_by_id(root, target_id, |entry| {
+        if entry.invalidated_at.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            entry.invalidated_at = Some(now.clone());
+        }
+        entry.superseded_by = Some(final_reason.clone());
+        entry.updated_at = advance_timestamp_after(entry.effective_updated_at());
+    })
+}
+
+/// Summary metrics emitted by V2 deterministic memory self-healing (`self_heal_v2_entries`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfHealReport {
+    pub scanned_entries: usize,
+    pub summaries_backfilled: usize,
+    pub paths_inferred: usize,
+    pub decayed_invalidated: usize,
+}
+
+/// Conservatively extract up to 4 repo-relative path globs explicitly mentioned in `text`.
+pub fn infer_path_globs_from_text(text: &str) -> Vec<String> {
+    const KNOWN_ROOTS: &[&str] = &[
+        "kernel/",
+        "MonitorApp/",
+        "scripts/",
+        "architecture/",
+        "docs/",
+        "native/",
+        "loop/",
+        "crates/",
+        "src/",
+        "tests/",
+        "apps/",
+        "configs/",
+        ".cargo/",
+        ".github/",
+    ];
+    const KNOWN_EXTS: &[&str] = &[
+        ".rs", ".swift", ".toml", ".json", ".md", ".sh", ".yml", ".yaml", ".sql", ".ts", ".js",
+    ];
+    let mut raw_globs = Vec::new();
+    for raw_tok in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '，' | '；' | '。' | '：'
+            )
+    }) {
+        let mut tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '/'));
+        if let Some((base, line_part)) = tok.split_once(':')
+            && line_part
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
+        {
+            tok = base;
+        }
+        if !tok.contains('/')
+            || tok.contains("://")
+            || raw_tok.starts_with('/')
+            || raw_tok.starts_with('~')
+            || tok.contains("..")
+            || tok.len() < 4
+            || tok.len() > 120
+        {
+            continue;
+        }
+        if !tok.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '*' | '?')
+        }) {
+            continue;
+        }
+        let segs: Vec<&str> = tok.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        if segs.iter().all(|s| s.chars().all(|c| c.is_ascii_digit())) {
+            continue;
+        }
+        if segs.len() == 2 && matches!(segs[1], "decisions" | "research") {
+            continue;
+        }
+        let has_known_root = KNOWN_ROOTS.iter().any(|r| tok.starts_with(r));
+        let has_known_ext = KNOWN_EXTS.iter().any(|ext| tok.ends_with(ext));
+        let has_glob = tok.ends_with("/**") || tok.ends_with("/*");
+        if !(has_known_root || has_known_ext || has_glob) {
+            continue;
+        }
+        let candidate = if raw_tok.ends_with('/') && !has_known_ext && !has_glob {
+            format!("{tok}/**")
+        } else if has_known_root && !has_known_ext && !has_glob && segs.last().is_some_and(|s| !s.contains('.')) {
+            format!("{tok}/**")
+        } else {
+            tok.to_owned()
+        };
+        raw_globs.push(candidate);
+        if raw_globs.len() >= 6 {
+            break;
+        }
+    }
+    let mut normalized = crate::engine::capsules::normalize_path_globs(raw_globs);
+    normalized.truncate(4);
+    normalized
+}
+
+/// Chronic unexpanded exposure threshold for automatic V2 hygiene soft-invalidation.
+pub const HYGIENE_DECAY_EXPOSURES_THRESHOLD: u32 = 20;
+/// Negative utility floor at or below which non-`[FALSIFIED]` entries are soft-invalidated.
+pub const HYGIENE_NEGATIVE_UTILITY_FLOOR: i32 = -3;
+
+/// Deterministic zero-LLM V2 self-healing pass under a single `.sync.lock`:
+/// 1. Backfills missing `summary` on active entries (`> 48` chars).
+/// 2. Infers conservative repo-relative `paths` globs on active entries lacking `paths`.
+/// 3. Soft-invalidates chronically ignored (`exposures >= 20`, `expansions == 0`, `utility <= 0`)
+///    or negative-utility (`utility <= -3`) non-`[FALSIFIED]` entries with auditable lineage.
+pub fn self_heal_v2_entries(root: &Path, projects: &[String]) -> Result<SelfHealReport> {
+    if !root.exists() {
+        return Ok(SelfHealReport::default());
+    }
+    let scope_filter: BTreeSet<String> = projects
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("global"))
+        .map(sanitize_project)
+        .collect();
+    if !projects.is_empty() && scope_filter.is_empty() {
+        return Ok(SelfHealReport::default());
+    }
+
+    let _lock = acquire_sync_lock(root)?;
+    let local_map = collect_local_markdown(root);
+    let now = model::now();
+    let mut report = SelfHealReport::default();
+
+    for (rel, raw) in &local_map {
+        if is_archive_rel_path(rel) {
+            continue;
+        }
+        let (project, bucket) = infer_project_bucket_from_rel(rel);
+        if project == "global" {
+            continue;
+        }
+        if !scope_filter.is_empty() && !scope_filter.contains(&project) {
+            continue;
+        }
+        let (preamble, mut entries) = parse_markdown_document(raw, &project, &bucket);
+        let mut file_touched = false;
+
+        for entry in &mut entries {
+            if !entry.is_active() {
+                continue;
+            }
+            report.scanned_entries += 1;
+
+            if !entry.is_falsified() {
+                let is_chronic_ignored = entry.expansions == 0
+                    && entry.exposures >= HYGIENE_DECAY_EXPOSURES_THRESHOLD
+                    && entry.utility <= 0;
+                let is_neg_utility = entry.utility <= HYGIENE_NEGATIVE_UTILITY_FLOOR;
+                if is_chronic_ignored || is_neg_utility {
+                    entry.invalidated_at = Some(now.clone());
+                    entry.superseded_by = Some(if is_neg_utility {
+                        "auto:negative-utility".to_owned()
+                    } else {
+                        "auto:unexpanded-decay".to_owned()
+                    });
+                    entry.updated_at = advance_timestamp_after(entry.effective_updated_at());
+                    report.decayed_invalidated += 1;
+                    file_touched = true;
+                    continue;
+                }
+            }
+
+            let mut entry_changed = false;
+            if entry.summary.as_deref().is_none_or(|s| s.trim().is_empty())
+                && entry.text.trim().chars().count() > MAX_ENTRY_SUMMARY_CHARS
+            {
+                entry.summary = Some(entry.effective_summary());
+                report.summaries_backfilled += 1;
+                entry_changed = true;
+            }
+            if entry.paths.is_empty() {
+                let inferred = infer_path_globs_from_text(&entry.text);
+                if !inferred.is_empty() {
+                    entry.paths = inferred;
+                    report.paths_inferred += 1;
+                    entry_changed = true;
+                }
+            }
+            if entry_changed {
+                entry.updated_at = advance_timestamp_after(entry.effective_updated_at());
+                file_touched = true;
+            }
+        }
+
+        if file_touched {
+            let header = if preamble.trim().is_empty() {
+                default_header(&project, &bucket, false)
+            } else {
+                preamble
+            };
+            write_atomic(&root.join(rel), &format_markdown_document(&header, &entries))?;
+        }
+    }
+    Ok(report)
 }
 
 fn mutate_entry_by_id<F>(root: &Path, target_id: &str, mutator: F) -> Result<MemoryEntry>
@@ -586,12 +933,58 @@ pub fn read_entries_with_options(
     limit: usize,
     include_deleted: bool,
 ) -> Vec<MemoryEntry> {
-    let mut all = collect_ranked_scope_entries(root, project, bucket, query, include_deleted);
+    read_entries_with_full_options(
+        root,
+        project,
+        bucket,
+        query,
+        limit,
+        include_deleted,
+        include_deleted,
+    )
+}
+
+/// Read and rank entries with independent control over `deleted=1` tombstones and bi-temporally
+/// invalidated (`superseded_by` / `invalidated_at`) entries.
+pub fn read_entries_with_full_options(
+    root: &Path,
+    project: Option<&str>,
+    bucket: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+    include_deleted: bool,
+    include_invalidated: bool,
+) -> Vec<MemoryEntry> {
+    let buckets: Vec<&str> = match bucket.and_then(|b| resolve_bucket(b).ok()) {
+        Some(single) => vec![single],
+        None => vec!["decisions", "research"],
+    };
+    let mut files: Vec<(String, &'static str, PathBuf)> = Vec::new();
+    for b in &buckets {
+        files.push(("global".to_owned(), *b, memory_file_path(root, None, b)));
+    }
+    if let Some(proj) = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("global"))
+    {
+        let clean = sanitize_project(proj);
+        for b in &buckets {
+            files.push((clean.clone(), *b, memory_file_path(root, Some(&clean), b)));
+        }
+    }
+    let mut all = collect_ranked_entries_from_files_v2(
+        files,
+        project,
+        query,
+        None,
+        include_deleted,
+        include_invalidated,
+    );
     all.truncate(limit.max(1));
     all
 }
 
-/// Read and rank active (`deleted=0`) entries strictly within a whitelist of projects.
+/// Read and rank active (`deleted=0` and non-invalidated) entries strictly within a whitelist of projects.
 pub(crate) fn read_whitelist_entries(
     root: &Path,
     projects: &[String],
@@ -633,6 +1026,17 @@ fn collect_ranked_scope_entries(
     collect_ranked_entries_from_files(files, project, query, include_deleted)
 }
 
+fn collect_ranked_whitelist_entries_with_workspace(
+    root: &Path,
+    projects: &[String],
+    primary_project: Option<&str>,
+    query: Option<&str>,
+    workspace: Option<&Path>,
+) -> Vec<MemoryEntry> {
+    let files = build_whitelist_file_list(root, projects);
+    collect_ranked_entries_from_files_v2(files, primary_project, query, workspace, false, false)
+}
+
 fn collect_ranked_whitelist_entries(
     root: &Path,
     projects: &[String],
@@ -640,6 +1044,14 @@ fn collect_ranked_whitelist_entries(
     query: Option<&str>,
     include_deleted: bool,
 ) -> Vec<MemoryEntry> {
+    let files = build_whitelist_file_list(root, projects);
+    collect_ranked_entries_from_files(files, primary_project, query, include_deleted)
+}
+
+fn build_whitelist_file_list(
+    root: &Path,
+    projects: &[String],
+) -> Vec<(String, &'static str, PathBuf)> {
     if projects.is_empty() {
         return Vec::new();
     }
@@ -667,8 +1079,7 @@ fn collect_ranked_whitelist_entries(
             }
         }
     }
-
-    collect_ranked_entries_from_files(files, primary_project, query, include_deleted)
+    files
 }
 
 fn collect_ranked_entries_from_files(
@@ -676,6 +1087,24 @@ fn collect_ranked_entries_from_files(
     project: Option<&str>,
     query: Option<&str>,
     include_deleted: bool,
+) -> Vec<MemoryEntry> {
+    collect_ranked_entries_from_files_v2(
+        files,
+        project,
+        query,
+        None,
+        include_deleted,
+        include_deleted,
+    )
+}
+
+fn collect_ranked_entries_from_files_v2(
+    files: Vec<(String, &'static str, PathBuf)>,
+    project: Option<&str>,
+    query: Option<&str>,
+    workspace: Option<&Path>,
+    include_deleted: bool,
+    include_invalidated: bool,
 ) -> Vec<MemoryEntry> {
     let mut by_id: BTreeMap<String, MemoryEntry> = BTreeMap::new();
     for (proj_name, b, path) in files {
@@ -696,9 +1125,12 @@ fn collect_ranked_entries_from_files(
 
     let mut all: Vec<MemoryEntry> = by_id
         .into_values()
-        .filter(|e| include_deleted || !e.deleted)
+        .filter(|e| {
+            (include_deleted || !e.deleted) && (include_invalidated || !e.is_invalidated())
+        })
         .collect();
 
+    let raw_query = query.unwrap_or("");
     let query_tokens: Vec<String> = query
         .map(workspace_memory::extract_keywords)
         .unwrap_or_default()
@@ -707,8 +1139,8 @@ fn collect_ranked_entries_from_files(
         .collect();
 
     all.sort_by(|a, b| {
-        let sa = relevance_score(a, project, &query_tokens);
-        let sb = relevance_score(b, project, &query_tokens);
+        let sa = relevance_score_with_context(a, project, &query_tokens, workspace, raw_query);
+        let sb = relevance_score_with_context(b, project, &query_tokens, workspace, raw_query);
         sb.cmp(&sa)
             .then_with(|| compare_timestamps(b.effective_updated_at(), a.effective_updated_at()))
             .then_with(|| compare_timestamps(&b.timestamp, &a.timestamp))
@@ -927,10 +1359,284 @@ pub fn inject_memory_into_prompt(
     inject_memory_into_prompt_with_workspace(root, project, None, prompt, max_chars)
 }
 
-/// Compose a prompt with two-tier independent memory budgets:
-/// 1. `[Loop Global Iron Rules]` (`global/`, <= `DEFAULT_GLOBAL_IRON_RULES_CHARS`)
-/// 2. `[Loop Shared Memory]` (capsule non-global `memory_projects` whitelist, <= `max_chars`)
-/// 3. `[Active Memory Capsule: <name>]`, `[Live Repo Facts (FACTS.md)]`, `[Loop Runtime Capabilities]`
+/// Section header prefix for V2 progressive-disclosure L1 Memory & Skill Index.
+pub const MEMORY_INDEX_HEADER_PREFIX: &str = "[Loop Memory Index";
+pub const MEMORY_INDEX_HEADER: &str =
+    "[Loop Memory Index — call loop_memory_expand(ids) for full details]";
+/// Compact character budget for V2 L1 Memory & Skill Index (~12–16 1-line index items).
+pub const DEFAULT_MEMORY_INDEX_CHARS: usize = 900;
+pub const MAX_MEMORY_INDEX_ITEMS: usize = 14;
+pub const MAX_FALSIFIED_INLINE_ITEMS: usize = 2;
+
+/// Structured result of V2 progressive-disclosure prompt composition.
+#[derive(Clone, Debug, Default)]
+pub struct CapsulePromptInjection {
+    pub effective_prompt: String,
+    pub exposed_memory_ids: Vec<String>,
+    pub inlined_skill_ids: Vec<String>,
+    pub indexed_skill_ids: Vec<String>,
+}
+
+/// Terminal outcome signal used to update memory/skill utility scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomePolarity {
+    Positive(i32),
+    Negative(i32),
+    Neutral,
+}
+
+impl OutcomePolarity {
+    pub fn delta(self) -> i32 {
+        match self {
+            Self::Positive(v) => v.max(1),
+            Self::Negative(v) => -(v.abs().max(1)),
+            Self::Neutral => 0,
+        }
+    }
+}
+
+/// Render a compact (~320–440 char) `[Loop Runtime Capabilities]` block tailored to `(provider, read_only)`.
+pub fn render_compact_runtime_capabilities(provider: Option<&str>, read_only: bool) -> String {
+    let is_pi = provider
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("pi"));
+    let mut lines = vec!["[Loop Runtime Capabilities]".to_owned()];
+    if read_only {
+        lines.push(
+            "- Read-only isolation (`LOOP_READONLY=1`): `write`/`edit` and mutating shell/git commands are hard-blocked."
+                .to_owned(),
+        );
+        lines.push(
+            "- Context & memory: trust `[Live Repo Facts (FACTS.md)]` to skip cold-start scans; call `loop_memory_expand(ids)` for any `[Loop Memory Index]` item you need in full."
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "- Long workloads: backtests/replays/sweeps/training MUST use `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" -- <cmd>`; builds/dataprep/ops (>30s) use `loop-job run --name \"<title>\" -- <cmd>`."
+                .to_owned(),
+        );
+        lines.push(
+            "- Repo & memory: trust `[Live Repo Facts (FACTS.md)]` (no manual log appends or ad-hoc `.claude/worktrees/`; use `loop-auto/<slug>` for auto `/cold` archive + merge); call `loop_memory_expand(ids)` to fetch full `[Loop Memory Index]` items on demand."
+                .to_owned(),
+        );
+    }
+    if is_pi {
+        lines.push(
+            "- Pi artifacts (`loop-pi-kit`): call `inspect_artifact` before querying unfamiliar `.json`/`.jsonl`/`.zst`/`.omfm`/`.osig`/`.film` files; batch read probes via `codemode`."
+                .to_owned(),
+        );
+    } else if !read_only {
+        lines.push(
+            "- Script & test hygiene: prefer workspace `.venv/bin/python` with quoted heredocs; run fast `cargo check` / `cargo test --lib` directly without `loop-job`."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
+}
+
+fn format_memory_index_block(
+    entries: Vec<MemoryEntry>,
+    deferred_skills: &[crate::engine::capsules::CapsuleSkill],
+    prompt: &str,
+    index_budget_chars: usize,
+) -> (Option<String>, Vec<String>, Vec<String>) {
+    if entries.is_empty() && deferred_skills.is_empty() {
+        return (None, Vec::new(), Vec::new());
+    }
+    let query_tokens: Vec<String> = workspace_memory::extract_keywords(prompt)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    let mut lines = vec![MEMORY_INDEX_HEADER.to_owned()];
+    let mut used = MEMORY_INDEX_HEADER.chars().count();
+    let mut exposed_mem_ids = Vec::new();
+    let mut indexed_skill_ids = Vec::new();
+
+    // 1. Auto-inline up to 2 keyword-matched `[FALSIFIED]` dead-end warnings so workers never repeat them.
+    let mut falsified_inlined = 0usize;
+    let mut remaining_entries = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if falsified_inlined < MAX_FALSIFIED_INLINE_ITEMS && entry.is_falsified() {
+            let hay = entry.text.to_ascii_lowercase();
+            let matched = query_tokens.is_empty()
+                || query_tokens.iter().any(|tok| hay.contains(tok.as_str()));
+            if matched {
+                let scope = format!("{}/{}", entry.project, entry.bucket);
+                let line = format!("- [FALSIFIED · m:{} | {scope}] {}", entry.id, entry.text);
+                let line_chars = line.chars().count();
+                if used + 1 + line_chars <= index_budget_chars + 240 {
+                    used += 1 + line_chars;
+                    lines.push(line);
+                    exposed_mem_ids.push(entry.id);
+                    falsified_inlined += 1;
+                    continue;
+                }
+            }
+        }
+        remaining_entries.push(entry);
+    }
+
+    // 2. Compact 1-line index items (`- [m:<id> | <proj>/<bucket> | ★<utility>] <summary>`)
+    for entry in remaining_entries {
+        if exposed_mem_ids.len() >= MAX_MEMORY_INDEX_ITEMS {
+            break;
+        }
+        let scope = if entry.project == "global" {
+            "global".to_owned()
+        } else {
+            format!("{}/{}", entry.project, entry.bucket)
+        };
+        let util_tag = if entry.utility > 0 {
+            format!(" | ★{}", entry.utility)
+        } else {
+            String::new()
+        };
+        let line = format!(
+            "- [m:{} | {scope}{util_tag}] {}",
+            entry.id,
+            entry.effective_summary()
+        );
+        let line_chars = line.chars().count();
+        if used + 1 + line_chars > index_budget_chars {
+            continue;
+        }
+        used += 1 + line_chars;
+        lines.push(line);
+        exposed_mem_ids.push(entry.id);
+    }
+
+    // 3. Deferred capsule skills listed as 1-line pointers (`- [s:<id> | skill] <title>`)
+    for skill in deferred_skills {
+        let path_tag = if skill.paths.is_empty() {
+            String::new()
+        } else {
+            format!(" | paths:{}", skill.paths[0])
+        };
+        let line = format!("- [s:{} | skill{path_tag}] {}", skill.id, skill.title);
+        let line_chars = line.chars().count();
+        if used + 1 + line_chars > index_budget_chars + 180 {
+            break;
+        }
+        used += 1 + line_chars;
+        lines.push(line);
+        indexed_skill_ids.push(skill.id.clone());
+    }
+
+    if exposed_mem_ids.is_empty() && indexed_skill_ids.is_empty() {
+        (None, Vec::new(), Vec::new())
+    } else {
+        (Some(lines.join("\n")), exposed_mem_ids, indexed_skill_ids)
+    }
+}
+
+/// Compose a V2 progressive-disclosure prompt with L0 Core (`FACTS.md` + path-scoped capsule rules +
+/// provider/read_only-tailored runtime capabilities) and L1 `[Loop Memory Index]`.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_capsule_prompt_v2(
+    root: &Path,
+    project: Option<&str>,
+    workspace: Option<&Path>,
+    capsule: Option<&crate::engine::capsules::MemoryCapsule>,
+    bare_mode: bool,
+    known_workspaces: &[workspace_memory::WorkspaceMemoryRow],
+    prompt: &str,
+    max_chars: usize,
+    provider: Option<&str>,
+    read_only: bool,
+) -> CapsulePromptInjection {
+    let lead = prompt.trim_start();
+    if lead.starts_with(GLOBAL_IRON_RULES_HEADER)
+        || lead.starts_with("[Loop Global Iron Rules")
+        || lead.starts_with("[Loop Shared Memory")
+        || lead.starts_with(MEMORY_INDEX_HEADER_PREFIX)
+        || lead.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
+        || lead.starts_with(LIVE_REPO_FACTS_HEADER)
+        || lead.starts_with("[Loop Runtime Capabilities]")
+        || bare_mode
+    {
+        return CapsulePromptInjection {
+            effective_prompt: prompt.to_owned(),
+            ..Default::default()
+        };
+    }
+    let Some(cap) = capsule else {
+        return CapsulePromptInjection {
+            effective_prompt: inject_memory_into_prompt_with_workspace_and_provider(
+                root, project, workspace, prompt, max_chars, provider,
+            ),
+            ..Default::default()
+        };
+    };
+    let domain_projects: Vec<String> = cap
+        .memory_projects
+        .iter()
+        .filter(|p| !p.trim().eq_ignore_ascii_case("global"))
+        .cloned()
+        .collect();
+    let ranked_entries = if domain_projects.is_empty() {
+        Vec::new()
+    } else {
+        collect_ranked_whitelist_entries_with_workspace(
+            root,
+            &domain_projects,
+            project,
+            Some(prompt),
+            workspace,
+        )
+    };
+    let facts_block = workspace.and_then(render_live_repo_facts_block);
+    let cap_root = crate::engine::capsules::capsules_root_for_memory_root(root);
+    let cap_render = crate::engine::capsules::render_capsule_v2_for_prompt_with_provider(
+        Some(&cap_root),
+        cap,
+        workspace,
+        known_workspaces,
+        facts_block.is_some(),
+        prompt,
+        provider,
+    );
+    let index_budget = max_chars.min(DEFAULT_MEMORY_INDEX_CHARS).max(320);
+    let (index_block, exposed_memory_ids, indexed_skill_ids) = format_memory_index_block(
+        ranked_entries,
+        &cap_render.deferred_skills,
+        prompt,
+        index_budget,
+    );
+
+    if !cfg!(test) && !cap_render.inlined_skill_ids.is_empty() {
+        let cap_root_bg = cap_root.clone();
+        let cap_id = cap.id.clone();
+        let hit_ids = cap_render.inlined_skill_ids.clone();
+        std::thread::spawn(move || {
+            let _ = crate::engine::capsules::record_skill_hits(&cap_root_bg, &cap_id, &hit_ids);
+        });
+    }
+
+    let mut sections: Vec<String> = Vec::with_capacity(5);
+    sections.push(cap_render.block);
+    if let Some(idx) = index_block {
+        sections.push(idx);
+    }
+    if let Some(facts) = facts_block {
+        sections.push(facts);
+    }
+    sections.push(render_compact_runtime_capabilities(provider, read_only));
+    sections.push(format!("[User Task]\n{prompt}"));
+
+    CapsulePromptInjection {
+        effective_prompt: sections.join("\n\n"),
+        exposed_memory_ids,
+        inlined_skill_ids: cap_render.inlined_skill_ids,
+        indexed_skill_ids,
+    }
+}
+
+/// Compose a prompt with progressive-disclosure Capsule V2 context:
+/// 1. `[Loop Global Iron Rules]` (only when `global/` is non-empty)
+/// 2. `[Active Memory Capsule: <name>]` (path-scoped rules + active ledger)
+/// 3. `[Loop Memory Index]` (1-line summaries + deferred skills + matched `[FALSIFIED]` alerts)
+/// 4. `[Live Repo Facts (FACTS.md)]` + compact `[Loop Runtime Capabilities]`
 #[allow(clippy::too_many_arguments)]
 pub fn inject_memory_into_prompt_with_capsule(
     root: &Path,
@@ -943,15 +1649,7 @@ pub fn inject_memory_into_prompt_with_capsule(
     max_chars: usize,
 ) -> String {
     inject_memory_into_prompt_with_capsule_for_provider(
-        root,
-        project,
-        workspace,
-        capsule,
-        bare_mode,
-        known_workspaces,
-        prompt,
-        max_chars,
-        None,
+        root, project, workspace, capsule, bare_mode, known_workspaces, prompt, max_chars, None,
     )
 }
 
@@ -967,65 +1665,262 @@ pub fn inject_memory_into_prompt_with_capsule_for_provider(
     max_chars: usize,
     provider: Option<&str>,
 ) -> String {
-    let lead = prompt.trim_start();
-    if lead.starts_with(GLOBAL_IRON_RULES_HEADER)
-        || lead.starts_with("[Loop Global Iron Rules")
-        || lead.starts_with("[Loop Shared Memory")
-        || lead.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
-        || lead.starts_with(LIVE_REPO_FACTS_HEADER)
-        || lead.starts_with("[Loop Runtime Capabilities]")
-    {
-        return prompt.to_owned();
+    compose_capsule_prompt_v2(
+        root, project, workspace, capsule, bare_mode, known_workspaces, prompt, max_chars, provider, false,
+    )
+    .effective_prompt
+}
+
+/// Batch-expand memory entries (`m:<id>` or `<id>`), capsule skills (`s:<id>`), and capsule ledgers
+/// (`ledger:<capsule_id>`), recording explicit expansion hits on disk.
+pub fn expand_memory_and_skills(
+    memory_root: &Path,
+    capsules_root: &Path,
+    ids: &[String],
+    capsule_id: Option<&str>,
+) -> Result<Value> {
+    let mut items = Vec::new();
+    let mut not_found = Vec::new();
+    let mut expanded_memory_ids = Vec::new();
+    let mut expanded_skill_ids = Vec::new();
+
+    for raw in ids.iter().take(32) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ledger_cap) = trimmed.strip_prefix("ledger:") {
+            if let Ok(Some(ledger)) =
+                crate::engine::capsules::load_capsule_ledger(capsules_root, ledger_cap)
+            {
+                items.push(json!({
+                    "kind": "ledger",
+                    "id": format!("ledger:{}", ledger.capsule_id),
+                    "capsule_id": ledger.capsule_id,
+                    "ledger": ledger,
+                }));
+            } else {
+                not_found.push(trimmed.to_owned());
+            }
+            continue;
+        }
+        if trimmed.starts_with("s:") {
+            if let Ok(Some((cap_id, skill))) =
+                crate::engine::capsules::expand_skill_by_id(capsules_root, capsule_id, trimmed)
+            {
+                expanded_skill_ids.push(skill.id.clone());
+                items.push(json!({
+                    "kind": "skill",
+                    "id": format!("s:{}", skill.id),
+                    "skill_id": skill.id,
+                    "capsule_id": cap_id,
+                    "title": skill.title,
+                    "body": skill.body,
+                    "paths": skill.paths,
+                    "always_on": skill.always_on,
+                    "hits": skill.hits.saturating_add(1),
+                    "utility_score": skill.utility_score,
+                }));
+            } else {
+                not_found.push(trimmed.to_owned());
+            }
+            continue;
+        }
+
+        let clean_mem_id = trimmed.strip_prefix("m:").unwrap_or(trimmed).trim();
+        if let Ok(entry) = record_entry_expansion(memory_root, clean_mem_id) {
+            expanded_memory_ids.push(entry.id.clone());
+            items.push(json!({
+                "kind": "memory",
+                "id": format!("m:{}", entry.id),
+                "memory_id": entry.id,
+                "project": entry.project,
+                "bucket": entry.bucket,
+                "timestamp": entry.timestamp,
+                "updated_at": entry.effective_updated_at(),
+                "host": entry.host,
+                "task_ref": entry.task_ref,
+                "summary": entry.effective_summary(),
+                "text": entry.text,
+                "paths": entry.paths,
+                "utility": entry.utility,
+                "expansions": entry.expansions,
+                "deleted": entry.deleted,
+                "invalidated_at": entry.invalidated_at,
+                "superseded_by": entry.superseded_by,
+            }));
+        } else if let Ok(Some((cap_id, skill))) =
+            crate::engine::capsules::expand_skill_by_id(capsules_root, capsule_id, clean_mem_id)
+        {
+            expanded_skill_ids.push(skill.id.clone());
+            items.push(json!({
+                "kind": "skill",
+                "id": format!("s:{}", skill.id),
+                "skill_id": skill.id,
+                "capsule_id": cap_id,
+                "title": skill.title,
+                "body": skill.body,
+                "paths": skill.paths,
+                "always_on": skill.always_on,
+                "hits": skill.hits.saturating_add(1),
+                "utility_score": skill.utility_score,
+            }));
+        } else {
+            not_found.push(trimmed.to_owned());
+        }
     }
-    if bare_mode {
-        return prompt.to_owned();
+
+    Ok(json!({
+        "items": items,
+        "expanded_memory_ids": expanded_memory_ids,
+        "expanded_skill_ids": expanded_skill_ids,
+        "not_found": not_found,
+    }))
+}
+
+fn record_entry_expansion(root: &Path, target_id: &str) -> Result<MemoryEntry> {
+    mutate_entry_by_id(root, target_id, |entry| {
+        entry.expansions = entry.expansions.saturating_add(1);
+    })
+}
+
+/// Apply an in-place mutation across all active Markdown files under a single `.sync.lock` pass,
+/// writing each touched file atomically once and returning the count of modified entries.
+fn mutate_active_entries_batch<F>(root: &Path, mut mutator: F) -> Result<usize>
+where
+    F: FnMut(&mut MemoryEntry) -> bool,
+{
+    if !root.exists() {
+        return Ok(0);
     }
-    let Some(cap) = capsule else {
-        return inject_memory_into_prompt_with_workspace_and_provider(
-            root, project, workspace, prompt, max_chars, provider,
-        );
-    };
-    let domain_projects: Vec<String> = cap
-        .memory_projects
+    let _lock = acquire_sync_lock(root)?;
+    let local_map = collect_local_markdown(root);
+    let mut total_touched = 0usize;
+
+    for (rel, raw) in &local_map {
+        if is_archive_rel_path(rel) {
+            continue;
+        }
+        let (project, bucket) = infer_project_bucket_from_rel(rel);
+        let (preamble, mut entries) = parse_markdown_document(raw, &project, &bucket);
+        let mut file_touched = false;
+        for entry in &mut entries {
+            if mutator(entry) {
+                file_touched = true;
+                total_touched += 1;
+            }
+        }
+        if file_touched {
+            let header = if preamble.trim().is_empty() {
+                default_header(&project, &bucket, false)
+            } else {
+                preamble
+            };
+            write_atomic(&root.join(rel), &format_markdown_document(&header, &entries))?;
+        }
+    }
+    Ok(total_touched)
+}
+
+/// Bi-temporally invalidate outdated active entries by ID (`invalidated_at` + `superseded_by`),
+/// keeping them auditable on disk while removing them from active prompt indices.
+pub fn invalidate_entries_by_id(
+    root: &Path,
+    ids: &[String],
+    superseded_by: &str,
+) -> Result<usize> {
+    if ids.is_empty() || !root.exists() {
+        return Ok(0);
+    }
+    let clean_sup = superseded_by.trim();
+    let targets: BTreeSet<String> = ids
         .iter()
-        .filter(|p| !p.trim().eq_ignore_ascii_case("global"))
-        .cloned()
+        .map(|s| s.trim().strip_prefix("m:").unwrap_or(s.trim()).to_owned())
+        .filter(|s| !s.is_empty() && s != clean_sup)
         .collect();
-    let memory_block = if domain_projects.is_empty() {
-        None
-    } else {
-        render_prompt_context_for_projects(root, &domain_projects, project, prompt, max_chars)
-    };
-    let facts_block = workspace.and_then(render_live_repo_facts_block);
-    let (capsule_block, selected_skill_ids) =
-        crate::engine::capsules::render_capsule_block_for_prompt_with_provider(
-            cap,
-            workspace,
-            known_workspaces,
-            facts_block.is_some(),
-            Some(prompt),
-            provider,
-        );
-    if !cfg!(test) && !selected_skill_ids.is_empty() {
-        let cap_root = crate::engine::capsules::capsules_root_for_memory_root(root);
-        let cap_id = cap.id.clone();
-        std::thread::spawn(move || {
-            let _ =
-                crate::engine::capsules::record_skill_hits(&cap_root, &cap_id, &selected_skill_ids);
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let now = model::now();
+    mutate_active_entries_batch(root, |entry| {
+        if !targets.contains(&entry.id) {
+            return false;
+        }
+        if entry.invalidated_at.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            entry.invalidated_at = Some(now.clone());
+        }
+        if !clean_sup.is_empty() {
+            entry.superseded_by = Some(clean_sup.to_owned());
+        }
+        entry.updated_at = advance_timestamp_after(entry.effective_updated_at());
+        true
+    })
+}
+
+/// Settle task outcome feedback across exposed and expanded memory entries and capsule skills
+/// in a single locked batch pass:
+/// - Expanded memories receive `polarity.delta()` utility adjustment and reset unexpanded streak (`exposures = 0`).
+/// - Unexpanded memories that appeared in `[Loop Memory Index]` increment `exposures` so chronically
+///   ignored items automatically decay in ranking.
+pub fn settle_task_memory_feedback(
+    memory_root: &Path,
+    capsules_root: &Path,
+    capsule_id: Option<&str>,
+    exposed_memory_ids: &[String],
+    expanded_memory_ids: &[String],
+    expanded_skill_ids: &[String],
+    polarity: OutcomePolarity,
+) -> Result<()> {
+    let expanded_set: BTreeSet<String> = expanded_memory_ids
+        .iter()
+        .map(|s| s.trim().strip_prefix("m:").unwrap_or(s.trim()).to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let unexpanded_exposed_set: BTreeSet<String> = exposed_memory_ids
+        .iter()
+        .map(|s| s.trim().strip_prefix("m:").unwrap_or(s.trim()).to_owned())
+        .filter(|s| !s.is_empty() && !expanded_set.contains(s))
+        .collect();
+    let delta = polarity.delta();
+
+    if !expanded_set.is_empty() || !unexpanded_exposed_set.is_empty() {
+        let _ = mutate_active_entries_batch(memory_root, |entry| {
+            if expanded_set.contains(&entry.id) {
+                entry.exposures = 0;
+                if entry.expansions == 0 {
+                    entry.expansions = 1;
+                }
+                if delta != 0 {
+                    entry.utility = (entry.utility + delta).clamp(-10, 50);
+                    entry.updated_at = advance_timestamp_after(entry.effective_updated_at());
+                }
+                true
+            } else if unexpanded_exposed_set.contains(&entry.id) {
+                entry.exposures = entry.exposures.saturating_add(1);
+                true
+            } else {
+                false
+            }
         });
     }
-    let capabilities_block = runtime_capabilities_block_for_provider(provider);
-    let mut sections: Vec<String> = Vec::with_capacity(5);
-    if let Some(mem) = memory_block {
-        sections.push(mem);
+
+    if delta != 0
+        && let Some(cap_id) = capsule_id.filter(|c| !c.trim().is_empty() && *c != "none")
+        && !expanded_skill_ids.is_empty()
+    {
+        let clean_skills: Vec<String> = expanded_skill_ids
+            .iter()
+            .map(|s| s.trim().strip_prefix("s:").unwrap_or(s.trim()).to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let _ = crate::engine::capsules::settle_skill_outcomes(
+            capsules_root,
+            cap_id,
+            &clean_skills,
+            delta,
+        );
     }
-    sections.push(capsule_block);
-    if let Some(facts) = facts_block {
-        sections.push(facts);
-    }
-    sections.push(capabilities_block.to_owned());
-    sections.push(format!("[User Task]\n{prompt}"));
-    sections.join("\n\n")
+    Ok(())
 }
 
 /// Compose a prompt with `[Loop Shared Memory]`, `[Live Repo Facts (FACTS.md)]`, and
@@ -1054,6 +1949,7 @@ pub fn inject_memory_into_prompt_with_workspace_and_provider(
     if lead.starts_with(GLOBAL_IRON_RULES_HEADER)
         || lead.starts_with("[Loop Global Iron Rules")
         || lead.starts_with("[Loop Shared Memory")
+        || lead.starts_with(MEMORY_INDEX_HEADER_PREFIX)
         || lead.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
         || lead.starts_with(LIVE_REPO_FACTS_HEADER)
         || lead.starts_with("[Loop Runtime Capabilities]")
@@ -1302,12 +2198,19 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
 
     let mut incoming_md = BTreeMap::new();
     let mut incoming_caps = BTreeMap::new();
+    let mut incoming_ledgers = BTreeMap::new();
     let mut incoming_tombstones = BTreeMap::new();
     let mut incoming_routing_policy: Option<String> = None;
     let mut wants_capsules = false;
+    let mut wants_ledgers = false;
     for (key, value) in incoming {
         if key == ROUTING_POLICY_SYNC_KEY {
             incoming_routing_policy = Some(value);
+        } else if let Some(ledger_name) = key.strip_prefix("__capsule_ledger__/") {
+            wants_ledgers = true;
+            if crate::engine::capsules::is_safe_capsule_filename(ledger_name) {
+                incoming_ledgers.insert(ledger_name.to_owned(), value);
+            }
         } else if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
             wants_capsules = true;
             if cap_name == ".manifest" {
@@ -1337,6 +2240,16 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
             merged.insert(format!("{CAPSULE_SYNC_PREFIX}{name}"), content);
         }
     }
+    if wants_capsules || wants_ledgers {
+        let cap_root = crate::engine::capsules::capsules_root_for_memory_root(root);
+        if let Ok(merged_ledgers) =
+            crate::engine::capsules::merge_capsule_ledger_map_locked(&cap_root, &incoming_ledgers)
+        {
+            for (name, content) in merged_ledgers {
+                merged.insert(format!("__capsule_ledger__/{name}"), content);
+            }
+        }
+    }
     if let Some(ref raw_policy) = incoming_routing_policy {
         let policy_dir = crate::engine::routing_policy::policy_dir_for_memory_root(root);
         if let Ok(Some(merged_policy)) =
@@ -1348,20 +2261,74 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
     serde_json::to_string(&merged).map_err(|e| format!("MEMORY_MERGE_STDIN_ENCODE:{e}"))
 }
 
-const DISTILL_TASK_COMPLETION_SYSTEM_PROMPT: &str = "You distill completed engineering or quant research tasks into durable cross-host memory.\n\
+const DISTILL_TASK_COMPLETION_SYSTEM_PROMPT: &str = "You distill completed engineering or quant research tasks into durable cross-host memory (V2 progressive disclosure + bi-temporal invalidation).\n\
 Return ONLY a JSON array of 0 to 3 items. Each item MUST have:\n\
-{\"bucket\": \"decisions\"|\"research\", \"scope\": \"project\"|\"global\", \"text\": \"一条极简简体中文事实结论（<= 100字）\"}\n\
+{\"bucket\": \"decisions\"|\"research\", \"scope\": \"project\"|\"global\", \"summary\": \"极简索引标题（<= 42字）\", \"text\": \"完整高密度事实结论（<= 160字）\", \"paths\": [\"可选关联相对路径或glob\"], \"supersedes_ids\": [\"被本条新结论推翻或替代的旧记忆id\"]}\n\
 Rules:\n\
-- Language & Style: ALWAYS write `text` in concise Simplified Chinese (简体中文), <= 100 chars per item, zero filler. Keep exact English file paths, CLI commands, symbol/function/field names, error codes, and concrete numbers verbatim.\n\
-- Record ONLY durable, cross-session facts: architectural constraints, verified engineering decisions, reusable contracts/laws, root-cause bug pitfalls, canonical data/file/service paths, or validated/disproven strategy/backtest hypotheses with concrete numbers.\n\
-- EXPLICITLY SKIP transient point-in-time snapshots: one-off version lag or stale binary/build drift (e.g. host behind HEAD or awaiting rebuild/restart), temporary workspace/runtime state drift, pending-verification/to-be-checked status snapshots (待核对现状), or single-incident transient race/error/log snapshots that do not establish a reusable rule.\n\
-- Default to \"scope\": \"project\". Never put repo-specific, file-specific, service-specific, or experiment-specific findings into \"global\".\n\
-- Return [] for routine status checks, read-only progress/log polling, simple git push/sync ops, ephemeral E2E smoke tests, one-off version/binary drift or transient fault snapshots, or vague summaries.\n\
-- Prefer concrete identifiers, metrics, parameters, and paths; never write generic fluff.\n\
-- Never wrap JSON in markdown fences if avoidable; output valid JSON array only.";
+- Language & Style: ALWAYS write `summary` (<= 42 chars) and `text` (<= 160 chars) in concise Simplified Chinese (简体中文), zero filler. Keep exact English file paths, CLI commands, symbol/function/field names, error codes, and concrete numbers verbatim.\n\
+- Path Scoping (`paths`): When a takeaway applies to specific modules/files (e.g. `[\"kernel/src/engine/store.rs\"]`, `[\"MonitorApp/**\"]`), populate `paths` (1-4 repo-relative globs); leave `[]` for repo-wide rules.\n\
+- Bi-Temporal Invalidation (`supersedes_ids`): Compare against `[Existing Active Project Memories]`. If this task replaces, fixes, or falsifies any listed memory, include its exact `id` in `supersedes_ids` so stale facts leave the active index.\n\
+- Record ONLY durable, cross-session facts: architectural constraints, verified engineering decisions, reusable contracts/laws, root-cause bug pitfalls, canonical data/file/service paths, or validated/disproven strategy/backtest hypotheses (`[FALSIFIED]` prefix when disproven) with concrete numbers.\n\
+- EXPLICITLY SKIP transient point-in-time snapshots: one-off version lag or stale binary/build drift, temporary workspace/runtime state drift, pending-verification items (待核对现状), single-incident transient race/error/log snapshots, or routine status/git/smoke checks. Return [] when nothing durable was learned.\n\
+- Default to \"scope\": \"project\". Never put repo/file/service/experiment-specific findings into \"global\".\n\
+- Output valid JSON array only.";
+
+pub(crate) fn apply_distilled_items(
+    root: &Path,
+    resolved_project: Option<&str>,
+    fallback_project: Option<&str>,
+    host_label: &str,
+    task_ref: &str,
+    items: Vec<DistilledItem>,
+) -> Vec<MemoryEntry> {
+    let mut written = Vec::new();
+    for item in items.into_iter().take(3) {
+        let target_proj = resolved_project.or_else(|| {
+            if item.scope == "global" {
+                None
+            } else {
+                fallback_project
+            }
+        });
+        if let Ok(entry) = append_entry_with_meta(
+            root,
+            target_proj,
+            &item.bucket,
+            host_label,
+            Some(task_ref),
+            &item.text,
+            item.summary.as_deref(),
+            item.paths,
+        ) {
+            if !item.supersedes_ids.is_empty() {
+                let valid_old: Vec<String> = item
+                    .supersedes_ids
+                    .into_iter()
+                    .filter(|old_id| old_id.trim() != entry.id)
+                    .collect();
+                let _ = invalidate_entries_by_id(root, &valid_old, &entry.id);
+            }
+            written.push(entry);
+        }
+    }
+    written
+}
+
+/// Convenience wrapper for tests and deterministic callers where project is already resolved.
+#[cfg(test)]
+pub(crate) fn apply_distilled_items_for_test(
+    root: &Path,
+    project: Option<&str>,
+    host_label: &str,
+    task_ref: &str,
+    items: Vec<DistilledItem>,
+) -> Vec<MemoryEntry> {
+    apply_distilled_items(root, project, project, host_label, task_ref, items)
+}
 
 /// Distill 0–3 durable takeaways from a completed task using System 2 (OpenCode Go DeepSeek Flash).
-/// Spends zero AGY quota and skips trivial tasks automatically.
+/// Spends zero AGY quota, auto-extracts L1 `summary` + `paths`, and bi-temporally invalidates
+/// superseded entries in place.
 pub fn distill_task_completion(
     config: &SupervisorConfig,
     root: &Path,
@@ -1394,8 +2361,26 @@ pub fn distill_task_completion(
     let clean_prompt = strip_injected_memory_prefix(prompt);
     let sys = DISTILL_TASK_COMPLETION_SYSTEM_PROMPT;
 
+    let resolved_project = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("global"));
+    let existing_active = if let Some(proj) = resolved_project {
+        read_whitelist_entries(root, &[proj.to_owned()], Some(proj), Some(clean_prompt), 15)
+    } else {
+        Vec::new()
+    };
+    let existing_block = if existing_active.is_empty() {
+        "(none)".to_owned()
+    } else {
+        existing_active
+            .iter()
+            .map(|e| format!("- id={} [{}] {}", e.id, e.bucket, e.effective_summary()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let user = format!(
-        "host: {host_label}\nproject: {proj_label}\ntask_ref: {task_ref}\n\n[Prompt]\n{}\n\n[Result]\n{}",
+        "host: {host_label}\nproject: {proj_label}\ntask_ref: {task_ref}\n\n[Existing Active Project Memories]\n{existing_block}\n\n[Prompt]\n{}\n\n[Result]\n{}",
         clean_prompt.chars().take(1200).collect::<String>(),
         trimmed_result.chars().take(3600).collect::<String>()
     );
@@ -1410,34 +2395,14 @@ pub fn distill_task_completion(
     let raw = completion.content.unwrap_or_default();
     let extracted = parse_distilled_items(&raw);
 
-    // L1 write hygiene: when a task belongs to a concrete project, always route distilled items
-    // to that project's pool so project specifics never pollute `global/`. Cross-project iron
-    // rules enter `global/` via explicit owner writes or L2 `consolidate_memory` promotion.
-    let resolved_project = project
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("global"));
-
-    let mut written = Vec::new();
-    for item in extracted.into_iter().take(3) {
-        let target_proj = resolved_project.or_else(|| {
-            if item.scope == "global" {
-                None
-            } else {
-                project
-            }
-        });
-        if let Ok(entry) = append_entry(
-            root,
-            target_proj,
-            &item.bucket,
-            &host_label,
-            Some(task_ref),
-            &item.text,
-        ) {
-            written.push(entry);
-        }
-    }
-    Ok(written)
+    Ok(apply_distilled_items(
+        root,
+        resolved_project,
+        project,
+        &host_label,
+        task_ref,
+        extracted,
+    ))
 }
 
 // MARK: - L2 Memory Consolidation (DeepSeek Flash, Zero AGY Cost)
@@ -2022,9 +2987,17 @@ where
         let bucket = resolve_bucket(&item.bucket).unwrap_or("decisions");
         if !opts.dry_run {
             let target = (scope_label != "global").then_some(scope_label.as_str());
-            let _ = append_entry(&opts.memory_root, target, bucket, &host_label, None, &text);
+            let merged_id = append_entry(&opts.memory_root, target, bucket, &host_label, None, &text)
+                .map(|e| e.id)
+                .unwrap_or_default();
             for id in &valid_ids {
-                let _ = delete_entry(&opts.memory_root, id);
+                let _ = mutate_entry_by_id(&opts.memory_root, id, |entry| {
+                    entry.deleted = true;
+                    if !merged_id.is_empty() && merged_id != entry.id {
+                        entry.superseded_by = Some(merged_id.clone());
+                    }
+                    entry.updated_at = advance_timestamp_after(entry.effective_updated_at());
+                });
             }
         }
         for id in &valid_ids {
@@ -2096,6 +3069,9 @@ where
         });
     }
 
+    if !opts.dry_run && scope_label != "global" {
+        let _ = self_heal_v2_entries(&opts.memory_root, &scope_vec);
+    }
     let remaining_entries = if opts.dry_run {
         scanned_entries
             .saturating_sub(consumed_ids.len())
@@ -2582,7 +3558,10 @@ fn merge_planned_skills(
             },
             title: draft.title,
             body: draft.body,
+            paths: prev.map(|p| p.paths.clone()).unwrap_or_default(),
+            always_on: prev.is_some_and(|p| p.always_on),
             hits: prev.map(|p| p.hits).unwrap_or(0),
+            utility_score: prev.map(|p| p.utility_score).unwrap_or(0),
             created_at: prev
                 .map(|p| p.created_at.clone())
                 .unwrap_or_else(|| now.clone()),
@@ -2917,6 +3896,7 @@ pub fn strip_injected_memory_prefix(prompt: &str) -> &str {
     if rest.starts_with(GLOBAL_IRON_RULES_HEADER)
         || rest.starts_with("[Loop Global Iron Rules")
         || rest.starts_with("[Loop Shared Memory")
+        || rest.starts_with(MEMORY_INDEX_HEADER_PREFIX)
         || rest.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
         || rest.starts_with(LIVE_REPO_FACTS_HEADER)
         || rest.starts_with("[Loop Runtime Capabilities]")
@@ -3358,6 +4338,9 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
     for (filename, content) in local_caps {
         local_snapshot.insert(format!("{CAPSULE_SYNC_PREFIX}{filename}"), content);
     }
+    for (filename, content) in crate::engine::capsules::collect_local_capsule_ledgers(&cap_root) {
+        local_snapshot.insert(format!("__capsule_ledger__/{filename}"), content);
+    }
     let policy_dir = crate::engine::routing_policy::policy_dir_for_memory_root(root);
     if let Ok(raw_policy) =
         fs::read_to_string(crate::engine::routing_policy::policy_path(&policy_dir))
@@ -3397,12 +4380,17 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
             .map_err(|e| format!("MEMORY_SYNC_MERGE_DECODE:{e}"))?;
         let mut remote_md = BTreeMap::new();
         let mut remote_caps = BTreeMap::new();
+        let mut remote_ledgers = BTreeMap::new();
         let mut remote_tombstones = BTreeMap::new();
         let mut remote_routing_policy: Option<String> = None;
         let mut remote_supports_capsules = false;
         for (key, value) in remote_merged {
             if key == ROUTING_POLICY_SYNC_KEY {
                 remote_routing_policy = Some(value);
+            } else if let Some(ledger_name) = key.strip_prefix("__capsule_ledger__/") {
+                if crate::engine::capsules::is_safe_capsule_filename(ledger_name) {
+                    remote_ledgers.insert(ledger_name.to_owned(), value);
+                }
             } else if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
                 remote_supports_capsules = true;
                 if cap_name == ".manifest" {
@@ -3421,6 +4409,9 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
                 &remote_caps,
                 &remote_tombstones,
             )?;
+        }
+        if !remote_ledgers.is_empty() {
+            let _ = crate::engine::capsules::merge_capsule_ledger_map_locked(&cap_root, &remote_ledgers);
         }
         if let Some(ref raw_policy) = remote_routing_policy {
             let _ = crate::engine::routing_policy::merge_policy_lww_in_dir(&policy_dir, raw_policy);
@@ -3752,12 +4743,18 @@ pub fn spawn_background_title_generation(
     });
 }
 
-#[derive(Deserialize)]
-struct DistilledItem {
-    bucket: String,
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct DistilledItem {
+    pub bucket: String,
     #[serde(default = "default_project_scope")]
-    scope: String,
-    text: String,
+    pub scope: String,
+    pub text: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub supersedes_ids: Vec<String>,
 }
 
 fn default_project_scope() -> String {
@@ -3793,6 +4790,19 @@ fn normalize_entry_text(raw: &str) -> String {
         .collect()
 }
 
+fn normalize_entry_summary(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("-->", "")
+        .chars()
+        .take(MAX_ENTRY_SUMMARY_CHARS)
+        .collect();
+    let trimmed = clean.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 fn default_header(project: &str, bucket: &str, archived: bool) -> String {
     let kind = if bucket == "research" {
         "Research Memory"
@@ -3824,7 +4834,7 @@ fn parse_markdown_document(raw: &str, project: &str, bucket: &str) -> (String, V
             }
             let raw_body = body_lines.join(" ");
             let text = strip_display_prefix(&raw_body);
-            if !text.is_empty() || meta.deleted {
+            if !text.is_empty() || meta.deleted || meta.invalidated_at.is_some() {
                 let updated_at = meta.updated_at.unwrap_or_else(|| meta.ts.clone());
                 entries.push(MemoryEntry {
                     id: meta.id,
@@ -3836,6 +4846,13 @@ fn parse_markdown_document(raw: &str, project: &str, bucket: &str) -> (String, V
                     task_ref: meta.task,
                     text,
                     deleted: meta.deleted,
+                    summary: meta.summary,
+                    paths: meta.paths,
+                    utility: meta.utility,
+                    exposures: meta.exposures,
+                    expansions: meta.expansions,
+                    invalidated_at: meta.invalidated_at,
+                    superseded_by: meta.superseded_by,
                 });
             }
         } else {
@@ -3857,6 +4874,72 @@ struct MarkerMeta {
     host: String,
     task: Option<String>,
     deleted: bool,
+    summary: Option<String>,
+    paths: Vec<String>,
+    utility: i32,
+    exposures: u32,
+    expansions: u32,
+    invalidated_at: Option<String>,
+    superseded_by: Option<String>,
+}
+
+fn tokenize_marker_kv(inner: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let key_start = i;
+        while i < chars.len() && chars[i] != '=' && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '=' {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        let key: String = chars[key_start..i].iter().collect();
+        i += 1; // skip '='
+        let mut val = String::new();
+        if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                    val.push(chars[i]);
+                    i += 1;
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    val.push(chars[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            let val_start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            val = chars[val_start..i].iter().collect();
+        }
+        if !key.is_empty() {
+            out.push((key, val));
+        }
+    }
+    out
+}
+
+fn escape_marker_quoted(raw: &str) -> String {
+    raw.replace("--", "—")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn parse_marker_line(line: &str) -> Option<MarkerMeta> {
@@ -3871,17 +4954,34 @@ fn parse_marker_line(line: &str) -> Option<MarkerMeta> {
     let mut host = "local".to_owned();
     let mut task = None;
     let mut deleted = false;
-    for part in inner.split_whitespace() {
-        if let Some((k, v)) = part.split_once('=') {
-            match k {
-                "id" => id = v.to_owned(),
-                "ts" => ts = v.to_owned(),
-                "updated_at" if !v.is_empty() && v != "-" => updated_at = Some(v.to_owned()),
-                "host" => host = v.to_owned(),
-                "task" if !v.is_empty() && v != "-" => task = Some(v.to_owned()),
-                "deleted" => deleted = matches!(v, "1" | "true" | "yes"),
-                _ => {}
+    let mut summary = None;
+    let mut paths = Vec::new();
+    let mut utility = 0i32;
+    let mut exposures = 0u32;
+    let mut expansions = 0u32;
+    let mut invalidated_at = None;
+    let mut superseded_by = None;
+
+    for (k, v) in tokenize_marker_kv(inner) {
+        match k.as_str() {
+            "id" => id = v,
+            "ts" => ts = v,
+            "updated_at" if !v.is_empty() && v != "-" => updated_at = Some(v),
+            "host" => host = v,
+            "task" if !v.is_empty() && v != "-" => task = Some(v),
+            "deleted" => deleted = matches!(v.as_str(), "1" | "true" | "yes"),
+            "summary" => summary = normalize_entry_summary(&v),
+            "paths" if !v.is_empty() => {
+                paths = crate::engine::capsules::normalize_path_globs(
+                    v.split(',').map(str::to_owned).collect(),
+                );
             }
+            "utility" => utility = v.parse::<i32>().unwrap_or(0).clamp(-10, 50),
+            "exposures" => exposures = v.parse::<u32>().unwrap_or(0),
+            "expansions" => expansions = v.parse::<u32>().unwrap_or(0),
+            "invalidated_at" if !v.is_empty() && v != "-" => invalidated_at = Some(v),
+            "superseded_by" if !v.is_empty() && v != "-" => superseded_by = Some(v),
+            _ => {}
         }
     }
     if id.is_empty() {
@@ -3899,6 +4999,13 @@ fn parse_marker_line(line: &str) -> Option<MarkerMeta> {
         host,
         task,
         deleted,
+        summary,
+        paths,
+        utility,
+        exposures,
+        expansions,
+        invalidated_at,
+        superseded_by,
     })
 }
 
@@ -3923,7 +5030,43 @@ fn format_markdown_document(preamble: &str, entries: &[MemoryEntry]) -> String {
         let day = entry.timestamp.get(..10).unwrap_or("unknown");
         let task_part = entry.task_ref.as_deref().unwrap_or("-");
         let updated_part = entry.effective_updated_at();
-        let deleted_part = if entry.deleted { " deleted=1" } else { "" };
+        let mut extras = String::new();
+        if entry.deleted {
+            extras.push_str(" deleted=1");
+        }
+        if let Some(ref sum) = entry.summary
+            && !sum.trim().is_empty()
+        {
+            extras.push_str(&format!(" summary=\"{}\"", escape_marker_quoted(sum.trim())));
+        }
+        if !entry.paths.is_empty() {
+            extras.push_str(&format!(
+                " paths=\"{}\"",
+                escape_marker_quoted(&entry.paths.join(","))
+            ));
+        }
+        if entry.utility != 0 {
+            extras.push_str(&format!(" utility={}", entry.utility));
+        }
+        if entry.exposures > 0 {
+            extras.push_str(&format!(" exposures={}", entry.exposures));
+        }
+        if entry.expansions > 0 {
+            extras.push_str(&format!(" expansions={}", entry.expansions));
+        }
+        if let Some(ref inv) = entry.invalidated_at
+            && !inv.trim().is_empty()
+        {
+            extras.push_str(&format!(" invalidated_at={}", inv.trim()));
+        }
+        if let Some(ref sup) = entry.superseded_by
+            && !sup.trim().is_empty()
+        {
+            extras.push_str(&format!(
+                " superseded_by=\"{}\"",
+                escape_marker_quoted(sup.trim())
+            ));
+        }
         out.push_str(&format!(
             "<!-- loop-mem:id={} ts={} updated_at={} host={} task={} bucket={}{} -->\n",
             entry.id,
@@ -3932,7 +5075,7 @@ fn format_markdown_document(preamble: &str, entries: &[MemoryEntry]) -> String {
             entry.host,
             task_part,
             entry.bucket,
-            deleted_part
+            extras
         ));
         out.push_str(&format!(
             "- **[{day} · {}]** {}\n\n",
@@ -3942,20 +5085,40 @@ fn format_markdown_document(preamble: &str, entries: &[MemoryEntry]) -> String {
     out
 }
 
-fn relevance_score(entry: &MemoryEntry, project: Option<&str>, query_tokens: &[String]) -> usize {
-    let mut score = 0usize;
+fn relevance_score_with_context(
+    entry: &MemoryEntry,
+    project: Option<&str>,
+    query_tokens: &[String],
+    workspace: Option<&Path>,
+    raw_query: &str,
+) -> i64 {
+    let mut score = 0i64;
     if let Some(proj) = project.map(sanitize_project)
         && entry.project.eq_ignore_ascii_case(&proj)
     {
         score += 20;
     }
     if !query_tokens.is_empty() {
-        let hay = entry.text.to_ascii_lowercase();
+        let hay = match entry.summary.as_deref() {
+            Some(s) => format!("{s} {}", entry.text).to_ascii_lowercase(),
+            None => entry.text.to_ascii_lowercase(),
+        };
         let hits = query_tokens
             .iter()
             .filter(|t| hay.contains(t.as_str()))
-            .count();
+            .count() as i64;
         score += hits * 15;
+    }
+    if !entry.paths.is_empty() && (!raw_query.trim().is_empty() || workspace.is_some()) {
+        if crate::engine::capsules::any_path_glob_matches(&entry.paths, workspace, raw_query) {
+            score += 32;
+        } else {
+            score -= 12;
+        }
+    }
+    score += i64::from(entry.utility.clamp(-10, 50)) * 6;
+    if entry.exposures >= UNEXPANDED_EXPOSURE_DECAY_THRESHOLD && entry.expansions == 0 && !entry.is_falsified() {
+        score -= 18;
     }
     score
 }
@@ -4041,12 +5204,43 @@ pub fn read_summary_json_with_options(
     limit: usize,
     include_deleted: bool,
 ) -> Value {
-    let entries = read_entries_with_options(root, project, bucket, query, limit, include_deleted);
+    read_summary_json_with_full_options(
+        root,
+        project,
+        bucket,
+        query,
+        limit,
+        include_deleted,
+        include_deleted,
+    )
+}
+
+/// Build a JSON summary of memory entries with independent control over `include_deleted` and
+/// bi-temporally invalidated (`include_invalidated`) records.
+pub fn read_summary_json_with_full_options(
+    root: &Path,
+    project: Option<&str>,
+    bucket: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+    include_deleted: bool,
+    include_invalidated: bool,
+) -> Value {
+    let entries = read_entries_with_full_options(
+        root,
+        project,
+        bucket,
+        query,
+        limit,
+        include_deleted,
+        include_invalidated,
+    );
     json!({
         "memory_root": root.to_string_lossy(),
         "project": project,
         "bucket": bucket,
         "include_deleted": include_deleted,
+        "include_invalidated": include_invalidated,
         "count": entries.len(),
         "entries": entries,
     })
@@ -5131,6 +6325,7 @@ mod tests {
                 created_at: "2026-12-01T00:00:00Z".to_owned(),
                 last_used_at: "2026-12-02T00:00:00Z".to_owned(),
                 source_hint: Some("old".to_owned()),
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -5313,6 +6508,7 @@ mod tests {
             task_ref: None,
             text: "legacy decision".to_owned(),
             deleted: false,
+            ..Default::default()
         };
         let prompt = format_consolidation_chunk_user_prompt(
             "reality-demo-repo",
@@ -5345,6 +6541,7 @@ mod tests {
                 task_ref: None,
                 text: text.to_owned(),
                 deleted: false,
+                ..Default::default()
             };
 
         // >14d research (14d + 1s ago) -> marked stale_research=true (>14d).
@@ -5644,5 +6841,241 @@ mod tests {
             "/Users/tinzleung/github/loop",
             "loop"
         ));
+    }
+
+    #[test]
+    fn v2_index_progressive_disclosure_bitemporal_invalidation_and_utility_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_root = dir.path().join("memory");
+        let cap_root = crate::engine::capsules::capsules_root_for_memory_root(&mem_root);
+        let loop_ws = dir.path().join("loop");
+        fs::create_dir_all(&loop_ws).unwrap();
+        fs::write(
+            loop_ws.join("FACTS.md"),
+            "# LOOP Facts\n- `kernel/src/engine/store.rs`: SQLite WAL authority\n",
+        )
+        .unwrap();
+
+        // 1. Seed a long entry, a falsified entry, and an old entry that will be superseded.
+        let old_entry = append_entry(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_old"),
+            "旧路由方案：L1 默认使用 Hydrogen 模型处理日常任务",
+        )
+        .unwrap();
+        let long_body = format!(
+            "SQLite WAL 写锁规范：Store::submit_with_isolation 必须在 IMMEDIATE 事务内原子写入 tasks 与 task.queued 事件，严禁跨进程裸写 {}",
+            "补充背景细节".repeat(18)
+        );
+        let long_entry = append_entry_with_meta(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_wal"),
+            &long_body,
+            Some("SQLite WAL IMMEDIATE 事务锁规范"),
+            vec!["kernel/src/engine/store.rs".to_owned()],
+        )
+        .unwrap();
+        let falsified = append_entry(
+            &mem_root,
+            Some("loop"),
+            "research",
+            "p620",
+            Some("tsk_falsified"),
+            "[FALSIFIED] 在 store.rs 中关闭 busy_timeout 会导致并发 MCP 提交立即报 SQLITE_BUSY",
+        )
+        .unwrap();
+
+        // 2. Bi-temporal invalidation via distilled item with `supersedes_ids`
+        let new_entries = apply_distilled_items_for_test(
+            &mem_root,
+            Some("loop"),
+            "imac",
+            "tsk_new_route",
+            vec![DistilledItem {
+                bucket: "decisions".to_owned(),
+                scope: "project".to_owned(),
+                text: "新路由方案：Hydrogen 已下线并统一替换为 Helium 走 agy CLI".to_owned(),
+                summary: Some("Hydrogen 下线替换为 Helium 走 agy".to_owned()),
+                paths: vec!["kernel/src/engine/supervisor/router.rs".to_owned()],
+                supersedes_ids: vec![old_entry.id.clone()],
+            }],
+        );
+        assert_eq!(new_entries.len(), 1);
+
+        // Superseded entry is hidden from active reads & L1 index, but preserved in audit history!
+        let active_only = read_entries(&mem_root, Some("loop"), None, None, 20);
+        assert!(active_only.iter().all(|e| e.id != old_entry.id));
+        let with_invalidated =
+            read_entries_with_full_options(&mem_root, Some("loop"), None, None, 20, false, true);
+        let old_reloaded = with_invalidated
+            .iter()
+            .find(|e| e.id == old_entry.id)
+            .expect("superseded entry preserved on disk");
+        assert_eq!(
+            old_reloaded.superseded_by.as_deref(),
+            Some(new_entries[0].id.as_str())
+        );
+        assert!(old_reloaded.invalidated_at.is_some());
+
+        // 3. Compose V2 prompt: long entry appears ONLY as 1-line summary in L1 Index,
+        //    matching [FALSIFIED] auto-inlines, superseded entry is absent, total overhead < 2,300 chars!
+        crate::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
+        let loop_cap = crate::engine::capsules::load_capsule(&cap_root, "loop-dev")
+            .unwrap()
+            .unwrap();
+        let user_prompt = "检查 kernel/src/engine/store.rs 的 busy_timeout 与 WAL 事务锁";
+        let composed = compose_capsule_prompt_v2(
+            &mem_root,
+            Some("loop"),
+            Some(&loop_ws),
+            Some(&loop_cap),
+            false,
+            &[],
+            user_prompt,
+            DEFAULT_MEMORY_INDEX_CHARS,
+            Some("agy"),
+            false,
+        );
+        assert!(composed.effective_prompt.contains(MEMORY_INDEX_HEADER_PREFIX));
+        assert!(
+            composed
+                .effective_prompt
+                .contains("SQLite WAL IMMEDIATE 事务锁规范")
+        );
+        assert!(!composed.effective_prompt.contains(&"补充背景细节".repeat(10)));
+        assert!(composed.effective_prompt.contains("[FALSIFIED"));
+        assert!(!composed.effective_prompt.contains("旧路由方案"));
+        // Provider=agy omits pi-only loop-pi-kit line!
+        assert!(!composed.effective_prompt.contains("inspect_artifact"));
+        let injected_overhead = composed
+            .effective_prompt
+            .chars()
+            .count()
+            .saturating_sub(user_prompt.chars().count());
+        assert!(
+            injected_overhead < 2300,
+            "expected V2 overhead < 2300 chars, got {injected_overhead}"
+        );
+        assert_eq!(
+            strip_injected_memory_prefix(&composed.effective_prompt),
+            user_prompt
+        );
+
+        // 4. On-demand expansion fetches full body & increments expansion count
+        let expanded = expand_memory_and_skills(
+            &mem_root,
+            &cap_root,
+            &[
+                format!("m:{}", long_entry.id),
+                format!("m:{}", old_entry.id),
+            ],
+            Some("loop-dev"),
+        )
+        .unwrap();
+        let items = expanded["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0]["text"].as_str().unwrap().contains("补充背景细节"));
+
+        // 5. Outcome-weighted settlement boosts expanded PASS entry & increments unexpanded exposures
+        settle_task_memory_feedback(
+            &mem_root,
+            &cap_root,
+            Some("loop-dev"),
+            &[long_entry.id.clone(), falsified.id.clone()],
+            &[long_entry.id.clone()],
+            &[],
+            OutcomePolarity::Positive(2),
+        )
+        .unwrap();
+        let after_feedback = read_entries(&mem_root, Some("loop"), None, None, 20);
+        let updated_long = after_feedback
+            .iter()
+            .find(|e| e.id == long_entry.id)
+            .unwrap();
+        let updated_falsified = after_feedback
+            .iter()
+            .find(|e| e.id == falsified.id)
+            .unwrap();
+        assert_eq!(updated_long.utility, 2);
+        assert_eq!(updated_long.expansions, 1);
+        assert_eq!(updated_long.exposures, 0);
+        assert_eq!(updated_falsified.exposures, 1);
+
+        // 6. Markdown LWW merge preserves V2 attributes losslessly
+        let disk_md =
+            fs::read_to_string(memory_file_path(&mem_root, Some("loop"), "decisions")).unwrap();
+        let merged_md = merge_markdown_documents(&disk_md, "", "loop", "decisions");
+        let (_, reparsed) = parse_markdown_document(&merged_md, "loop", "decisions");
+        let reparsed_long = reparsed.iter().find(|e| e.id == long_entry.id).unwrap();
+        assert_eq!(reparsed_long.utility, 2);
+        assert_eq!(
+            reparsed_long.summary.as_deref(),
+            Some("SQLite WAL IMMEDIATE 事务锁规范")
+        );
+        assert_eq!(
+            reparsed_long.paths,
+            vec!["kernel/src/engine/store.rs".to_owned()]
+        );
+    }
+    #[test]
+    fn v2_self_heal_backfills_summaries_paths_and_decays_chronic_ignored_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_root = dir.path().join("memory");
+
+        // 1. Long entry without explicit summary or paths, mentioning repo-relative paths.
+        let long_text = "在 kernel/src/engine/store.rs 与 MonitorApp/Sources/Loop/MemoryView.swift 中落地双时态软失效与效用反馈闭环，确保读写锁严格串行化不丢数据";
+        let e_heal = append_entry(&mem_root, Some("loop"), "decisions", "imac", Some("tsk_h1"), long_text).unwrap();
+        assert!(e_heal.summary.is_none());
+        assert!(e_heal.paths.is_empty());
+
+        // 2. Chronically ignored unexpanded entry (exposures >= 20, expansions == 0, utility == 0).
+        let e_ignored = append_entry(&mem_root, Some("loop"), "research", "p620", None, "长期未被展开过的低相关探索笔记").unwrap();
+        mutate_entry_by_id(&mem_root, &e_ignored.id, |e| {
+            e.exposures = 22;
+            e.expansions = 0;
+            e.utility = 0;
+        }).unwrap();
+
+        // 3. [FALSIFIED] entry with high exposures must NEVER be decayed by self-heal.
+        let e_falsified = append_entry(&mem_root, Some("loop"), "research", "p620", None, "[FALSIFIED] 在 store.rs 中跳过 WAL busy_timeout 会触发并发锁冲突").unwrap();
+        mutate_entry_by_id(&mem_root, &e_falsified.id, |e| {
+            e.exposures = 40;
+            e.expansions = 0;
+        }).unwrap();
+
+        let report = self_heal_v2_entries(&mem_root, &["loop".to_owned()]).unwrap();
+        assert_eq!(report.scanned_entries, 3);
+        assert_eq!(report.summaries_backfilled, 2);
+        assert!(report.paths_inferred >= 1);
+        assert_eq!(report.decayed_invalidated, 1);
+
+        let active = read_entries(&mem_root, Some("loop"), None, None, 20);
+        assert_eq!(active.len(), 2);
+        let healed = active.iter().find(|e| e.id == e_heal.id).unwrap();
+        assert!(healed.summary.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(healed.paths.iter().any(|p| p.contains("kernel/src/engine/store.rs")));
+        assert!(healed.paths.iter().any(|p| p.contains("MonitorApp/Sources/Loop/MemoryView.swift")));
+        assert!(active.iter().any(|e| e.id == e_falsified.id));
+
+        // Ignored entry is soft-invalidated (auditable with include_invalidated=true) and restorable!
+        let with_inv = read_entries_with_full_options(&mem_root, Some("loop"), None, None, 20, false, true);
+        let inv = with_inv.iter().find(|e| e.id == e_ignored.id).unwrap();
+        assert!(inv.is_invalidated());
+        assert_eq!(inv.superseded_by.as_deref(), Some("auto:unexpanded-decay"));
+
+        let restored = restore_entry(&mem_root, &e_ignored.id).unwrap();
+        assert!(restored.is_active());
+        assert_eq!(restored.exposures, 0);
+
+        // Manual soft_invalidate_entry also round-trips cleanly.
+        let manual_inv = soft_invalidate_entry(&mem_root, &e_ignored.id, Some("manual:v2-ui")).unwrap();
+        assert!(manual_inv.is_invalidated());
+        assert_eq!(manual_inv.superseded_by.as_deref(), Some("manual:v2-ui"));
     }
 }

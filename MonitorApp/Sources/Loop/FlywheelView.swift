@@ -485,31 +485,79 @@ struct FlywheelDashboardView: View {
         let proposals = pendingCruiseProposals
 
         return VStack(alignment: .leading, spacing: 14) {
-            // Cruise Control Strip
+            // Cruise 2.0 Multi-Lane Control Strip (Linear zero-subtitle density)
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        sectionHeader("PROACTIVE CRUISE · 自动巡航雷达")
-                        Text(store.cruiseConfig.autoIdleEnabled ? "IDLE AUTO ON" : "MANUAL")
-                            .font(DS.Font.mono(8.5, weight: .semibold))
-                            .foregroundStyle(store.cruiseConfig.autoIdleEnabled ? DS.Palette.success : DS.Palette.textTertiary)
-                            .padding(.horizontal, 5.5)
+                HStack(spacing: 8) {
+                    sectionHeader("CRUISE 2.0 · 自动巡航")
+                    let modeBadge: String = {
+                        guard store.cruiseConfig.autoIdleEnabled else { return "MANUAL" }
+                        switch store.cruiseConfig.frequency.lowercased() {
+                        case "continuous": return "CONTINUOUS 15M"
+                        case "hourly": return "HOURLY"
+                        case "daily": return "DAILY"
+                        default: return "IDLE AUTO"
+                        }
+                    }()
+                    Text(modeBadge)
+                        .font(DS.Font.mono(8.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(store.cruiseConfig.autoIdleEnabled ? DS.Palette.success : DS.Palette.textTertiary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill((store.cruiseConfig.autoIdleEnabled ? DS.Palette.success : DS.Palette.textTertiary).opacity(0.12)))
+
+                    let latestTelemetry = store.cruiseLastRuns.values
+                        .sorted { $0.ranAt > $1.ranAt }
+                        .compactMap { $0.lanes?.compactMetricsText }
+                        .first
+                    if let latestTelemetry {
+                        Text(latestTelemetry)
+                            .font(DS.Font.mono(9.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(DS.Palette.textSecondary)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 4).fill((store.cruiseConfig.autoIdleEnabled ? DS.Palette.success : DS.Palette.textTertiary).opacity(0.12)))
+                            .background(RoundedRectangle(cornerRadius: 4).fill(DS.Palette.surfaceSecondary))
                     }
-                    Text("内循环扫描仓库状态、历史记忆与回测缺口；外循环扫描高信噪比研究信号（arXiv / 市场微结构），筛选高价值可执行提案。")
-                        .font(DS.Font.meta)
-                        .foregroundStyle(DS.Palette.textSecondary)
                 }
 
                 Spacer(minLength: 10)
 
-                headerPrimaryButton(
-                    title: isCruising ? "巡航扫描中…" : "立即巡航",
-                    icon: "radar",
-                    spinning: isCruising
-                ) {
-                    Task { await store.triggerCruiseRun(capsuleID: targetCapsule) }
+                HStack(spacing: 6) {
+                    Menu {
+                        Button("强制全车道 (All)") {
+                            Task { await store.triggerCruiseRun(capsuleID: targetCapsule, lane: "auto") }
+                        }
+                        Divider()
+                        Button("记忆自愈 (Hygiene)") {
+                            Task { await store.triggerCruiseRun(capsuleID: targetCapsule, lane: "hygiene") }
+                        }
+                        Button("技能反刍 (Rumination)") {
+                            Task { await store.triggerCruiseRun(capsuleID: targetCapsule, lane: "rumination") }
+                        }
+                        Button("演进提案 (Proposal)") {
+                            Task { await store.triggerCruiseRun(capsuleID: targetCapsule, lane: "proposal") }
+                        }
+                    } label: {
+                        Text("车道")
+                            .font(DS.Font.mono(9.5, weight: .medium))
+                            .foregroundStyle(DS.Palette.textSecondary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(DS.Palette.surfaceSecondary))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DS.Palette.border, lineWidth: 1))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(isCruising)
+
+                    headerPrimaryButton(
+                        title: isCruising ? "巡航中…" : "立即巡航",
+                        icon: "radar",
+                        spinning: isCruising
+                    ) {
+                        Task { await store.triggerCruiseRun(capsuleID: targetCapsule, lane: "auto") }
+                    }
                 }
             }
             .padding(14)

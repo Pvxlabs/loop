@@ -557,4 +557,60 @@ final class CruiseTests: XCTestCase {
         XCTAssertEqual(afterJobs.callbackChat, "Loop-Dev 双向回调联调")
         XCTAssertEqual(afterJobs.readOnly, true)
     }
+
+    func testCruiseV2LaneTelemetryCapsuleLedgerAndContinuousFrequencyDecode() throws {
+        let raw = """
+        {
+          "schema_version": "1",
+          "config": {
+            "auto_idle_enabled": true,
+            "frequency": "continuous",
+            "idle_threshold_minutes": 15,
+            "max_proposals_per_run": 2
+          },
+          "proposals": [],
+          "last_runs": {
+            "loop-dev": {
+              "ran_at": "2026-12-19T09:00:00Z",
+              "status": "ok",
+              "summary": "完成三车道自愈与反刍",
+              "proposal_count": 1,
+              "lanes": {
+                "lane_mode": "all",
+                "hygiene_healed": 3,
+                "hygiene_invalidated": 1,
+                "rumination_skills_updated": 2,
+                "rumination_guardrails_added": 1,
+                "ledger_refreshed": true,
+                "quota_remaining_pct": 81.5
+              }
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let snap = try decoder.decode(CruiseStateSnapshot.self, from: raw)
+        XCTAssertEqual(snap.config.frequency, "continuous")
+        XCTAssertEqual(snap.config.idleThresholdMinutes, 15)
+
+        let run = try XCTUnwrap(snap.lastRuns["loop-dev"])
+        let lanes = try XCTUnwrap(run.lanes)
+        XCTAssertEqual(lanes.laneMode, "all")
+        XCTAssertEqual(lanes.hygieneHealed, 3)
+        XCTAssertEqual(lanes.hygieneInvalidated, 1)
+        XCTAssertEqual(lanes.ruminationSkillsUpdated, 2)
+        XCTAssertEqual(lanes.ruminationGuardrailsAdded, 1)
+        XCTAssertTrue(lanes.ledgerRefreshed)
+        XCTAssertEqual(lanes.quotaRemainingPct, 81.5)
+        XCTAssertEqual(lanes.compactMetricsText, "自愈 3 · 软失效 1 · 技能 +2 · 护栏 +1 · 台账✓")
+
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let reqData = try encoder.encode(CruiseRunRequest(capsuleId: "loop-dev", lane: "hygiene"))
+        let reqObj = try XCTUnwrap(JSONSerialization.jsonObject(with: reqData) as? [String: String])
+        XCTAssertEqual(reqObj["capsule_id"], "loop-dev")
+        XCTAssertEqual(reqObj["lane"], "hygiene")
+    }
 }
