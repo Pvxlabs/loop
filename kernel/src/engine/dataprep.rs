@@ -5,7 +5,7 @@
 //! - Scans `/hot/orion-data/{meta,raw,parquet,tape-cache}` (including `/hot/orion-data/canonical/`) for sealed hot datasets.
 //! - Defaults to the unified `/hot/orion-data/canonical/` hot pool: stages each window in an isolated temp dir,
 //!   runs `stage → gaps → convert → qa → seal → hft-replay prep`, then hardlink-merges into `canonical/`,
-//!   enforces rolling retention (`raw` 14d / `parquet` 30d / `tape` 30d / `scratch` 7d), and refreshes `manifest.json`.
+//!   enforces rolling retention (`raw` 7d / `parquet` 14d / `tape` 14d / `scratch` 5d), and refreshes `manifest.json`.
 //! - Manages the single daily UTC incremental systemd user timer (`orion-dataprep-daily.timer`) on Linux.
 
 use crate::engine::model;
@@ -27,10 +27,10 @@ const DEFAULT_COLD_ROOT: &str = "/cold/orion-market-data/v2-multi-venue";
 const DEFAULT_HOT_ROOT: &str = "/hot/orion-data";
 const CANONICAL_DATASET_ID: &str = "canonical";
 
-const RETENTION_RAW_DAYS: i64 = 14;
-const RETENTION_PARQUET_DAYS: i64 = 30;
-const RETENTION_TAPE_DAYS: i64 = 30;
-const RETENTION_SCRATCH_DAYS: u64 = 7;
+const RETENTION_RAW_DAYS: i64 = 7;
+const RETENTION_PARQUET_DAYS: i64 = 14;
+const RETENTION_TAPE_DAYS: i64 = 14;
+const RETENTION_SCRATCH_DAYS: u64 = 5;
 
 const DAILY_TIMER_UNIT: &str = "orion-dataprep-daily.timer";
 #[cfg(target_os = "linux")]
@@ -1665,17 +1665,44 @@ mod tests {
         let hot = dir.path();
         let stage = hot.join("tmp/_stage_dp_test");
 
-        // Pre-populate an expired raw date (2026-11-25, >14d), a 10d-old raw date (2026-12-02,
-        // retained under 14d raw TTL), and a recent raw date (2026-12-09).
+        // Pre-populate an expired raw date (2026-11-25, >7d), a 10d-old raw date (2026-12-02,
+        // now expired under 7d raw TTL), and a recent raw date (2026-12-09, 3d).
         let old_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-11-25");
-        let keep_10d_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-02");
+        let expired_10d_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-02");
         let keep_raw = hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-09");
         fs::create_dir_all(&old_raw).unwrap();
-        fs::create_dir_all(&keep_10d_raw).unwrap();
+        fs::create_dir_all(&expired_10d_raw).unwrap();
         fs::create_dir_all(&keep_raw).unwrap();
         fs::write(old_raw.join("00.bin"), b"old").unwrap();
-        fs::write(keep_10d_raw.join("00.bin"), b"keep-10d").unwrap();
+        fs::write(expired_10d_raw.join("00.bin"), b"expired-10d").unwrap();
         fs::write(keep_raw.join("00.bin"), b"keep").unwrap();
+
+        // Parquet/tape boundaries under 14d TTL: 2026-11-27 (15d, pruned) vs 2026-11-28 (14d, kept).
+        let old_pq = hot.join("canonical/parquet/2026-11-27");
+        let keep_pq = hot.join("canonical/parquet/2026-11-28");
+        let old_tape = hot.join("canonical/tape/2026-11-27");
+        let keep_tape = hot.join("canonical/tape/2026-11-28");
+        for d in [&old_pq, &keep_pq, &old_tape, &keep_tape] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("part.bin"), b"x").unwrap();
+        }
+
+        // Scratch boundaries under 5d TTL: 6d-old pruned, 4d-old kept.
+        let stale_scratch = hot.join("scratch/stale");
+        let fresh_scratch = hot.join("scratch/fresh");
+        fs::create_dir_all(&stale_scratch).unwrap();
+        fs::create_dir_all(&fresh_scratch).unwrap();
+        fs::write(stale_scratch.join("f"), b"stale").unwrap();
+        fs::write(fresh_scratch.join("f"), b"fresh").unwrap();
+        let now = SystemTime::now();
+        fs::File::open(&stale_scratch)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(6 * 86_400))
+            .unwrap();
+        fs::File::open(&fresh_scratch)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(4 * 86_400))
+            .unwrap();
 
         // Stage a fresh day (2026-12-11) into temp staging dir.
         let staged_raw = stage.join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-11");
@@ -1703,14 +1730,27 @@ mod tests {
         )
         .unwrap();
         assert!(msg.contains("canonical/2026-12-11"));
-        assert!(!old_raw.exists(), "expired (>14d) raw date should be pruned");
-        assert!(keep_10d_raw.exists(), "within-14d raw date (10d) should remain");
-        assert!(keep_raw.exists(), "within-14d raw date (3d) should remain");
+        assert!(!old_raw.exists(), "expired (>7d) raw date should be pruned");
+        assert!(!expired_10d_raw.exists(), "10d raw date should be pruned under 7d TTL");
+        assert!(keep_raw.exists(), "within-7d raw date (3d) should remain");
+        assert!(!old_pq.exists(), "expired (>14d) parquet date should be pruned");
+        assert!(keep_pq.exists(), "at-cutoff (14d) parquet date should remain");
+        assert!(!old_tape.exists(), "expired (>14d) tape date should be pruned");
+        assert!(keep_tape.exists(), "at-cutoff (14d) tape date should remain");
+        assert!(!stale_scratch.exists(), "expired (>5d) scratch entry should be pruned");
+        assert!(fresh_scratch.exists(), "within-5d scratch entry (4d) should remain");
         assert!(hot.join("canonical/raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-11/00.bin").is_file());
         assert!(hot.join("canonical/parquet/2026-12-11/data.parquet").is_file());
         assert!(hot.join("canonical/tape/2026-12-11/BTC.tape").is_file());
         assert!(hot.join("canonical/meta/2026-12-11/_SEALED").is_file());
-        assert!(hot.join("canonical/manifest.json").is_file());
+        let manifest_path = hot.join("canonical/manifest.json");
+        assert!(manifest_path.is_file());
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["retention_days"]["raw"], 7);
+        assert_eq!(manifest["retention_days"]["parquet"], 14);
+        assert_eq!(manifest["retention_days"]["tape"], 14);
+        assert_eq!(manifest["retention_days"]["scratch"], 5);
     }
 
     #[test]
