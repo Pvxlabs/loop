@@ -75,6 +75,9 @@ struct MonitorRootView: View {
                     }
                 }
                 workspace.updateWindowWidth(proxy.size.width)
+                LoopNotificationManager.shared.activeTaskRefProvider = { [weak workspace] in
+                    workspace?.focusedTarget.taskRef
+                }
                 updateManager.start()
             }
             .onReceive(NotificationCenter.default.publisher(for: .loopOpenSSHSettings)) { _ in
@@ -82,6 +85,26 @@ struct MonitorRootView: View {
                 tx.animation = nil
                 withTransaction(tx) {
                     workspace.enterSettings(section: .ssh)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .loopOpenNotificationTarget)) { note in
+                let kind = note.userInfo?["kind"] as? String ?? ""
+                let taskRef = note.userInfo?["taskRef"] as? String
+                var tx = Transaction()
+                tx.animation = nil
+                withTransaction(tx) {
+                    if workspace.isSettingsMode {
+                        workspace.exitSettings()
+                    }
+                    if let taskRef, !taskRef.isEmpty {
+                        if let task = store.allTasks.first(where: { $0.taskRef == taskRef }) {
+                            workspace.open(task: task, store: store, placement: .currentPane)
+                        } else {
+                            store.beginSelection(taskRef, executionRef: nil)
+                        }
+                    } else if kind == "cruiseProposal" {
+                        workspace.openFlywheel(placement: .currentPane)
+                    }
                 }
             }
             .onChange(of: proxy.size.width) { workspace.updateWindowWidth($0) }

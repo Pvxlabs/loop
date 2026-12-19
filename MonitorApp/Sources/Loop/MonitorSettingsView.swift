@@ -21,6 +21,8 @@ struct InlineSettingsPaneView: View {
                 ConnectionSettingsView(store: store)
             case .ssh:
                 SSHSettingsView(monitor: store)
+            case .notifications:
+                NotificationsSettingsView()
             case .appearance:
                 AppearanceSettingsView(store: store)
             case .shortcuts:
@@ -29,6 +31,137 @@ struct InlineSettingsPaneView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DS.Palette.surface)
+    }
+}
+
+private struct NotificationsSettingsView: View {
+    @ObservedObject private var manager = LoopNotificationManager.shared
+
+    private var authLabel: String {
+        switch manager.authorizationStatus {
+        case .authorized, .provisional: return "已授权"
+        case .denied: return "已关闭"
+        case .notDetermined: return "未授权"
+        @unknown default: return "未知"
+        }
+    }
+
+    private var authColor: Color {
+        switch manager.authorizationStatus {
+        case .authorized, .provisional: return DS.Palette.success
+        case .denied: return DS.Palette.error
+        case .notDetermined: return DS.Palette.stale
+        @unknown default: return DS.Palette.textTertiary
+        }
+    }
+
+    var body: some View {
+        LinearSettingsPage(title: "通知") {
+            HStack(spacing: 8) {
+                if let feedback = manager.lastTestFeedback {
+                    Text(feedback)
+                        .font(DS.Font.meta)
+                        .foregroundStyle(DS.Palette.textSecondary)
+                }
+                if manager.authorizationStatus == .denied {
+                    LinearPillButton(title: "系统设置", systemImage: "gearshape") {
+                        manager.openSystemNotificationSettings()
+                    }
+                } else if manager.authorizationStatus == .notDetermined {
+                    LinearPillButton(title: "开启权限", style: .primary) {
+                        Task { await manager.requestAuthorization() }
+                    }
+                }
+                LinearPillButton(title: "测试通知", systemImage: "bell") {
+                    manager.sendTestNotification()
+                }
+            }
+        } content: {
+            LinearSettingsSection("通用") {
+                LinearSettingsRow(
+                    title: "桌面通知",
+                    icon: "bell.badge",
+                    statusColor: authColor,
+                    badge: authLabel,
+                    badgeColor: authColor
+                ) {
+                    Toggle("桌面通知", isOn: $manager.preferences.enabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .tint(DS.Palette.accent)
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(title: "提示音", icon: "speaker.wave.2") {
+                    Toggle("提示音", isOn: $manager.preferences.playSound)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .tint(DS.Palette.accent)
+                        .disabled(!manager.preferences.enabled)
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(title: "正在查看当前任务时静默", icon: "eye.slash") {
+                    Toggle("正在查看当前任务时静默", isOn: $manager.preferences.onlyWhenInactive)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .tint(DS.Palette.accent)
+                        .disabled(!manager.preferences.enabled)
+                }
+            }
+
+            LinearSettingsSection("事件") {
+                LinearSettingsRow(title: "等待输入 / 审批", icon: "exclamationmark.bubble", statusColor: DS.Palette.warning) {
+                    Toggle("等待输入 / 审批", isOn: $manager.preferences.waitingInput)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .tint(DS.Palette.accent)
+                        .disabled(!manager.preferences.enabled)
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(title: "任务失败", icon: "xmark.circle", statusColor: DS.Palette.error) {
+                    Toggle("任务失败", isOn: $manager.preferences.taskFailed)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .tint(DS.Palette.accent)
+                        .disabled(!manager.preferences.enabled)
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(title: "任务完成", icon: "checkmark.circle", statusColor: DS.Palette.success) {
+                    Toggle("任务完成", isOn: $manager.preferences.taskCompleted)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .tint(DS.Palette.accent)
+                        .disabled(!manager.preferences.enabled)
+                }
+
+                LinearSettingsDivider(inset: 54)
+
+                LinearSettingsRow(title: "Cruise 新提案", icon: "sparkles", statusColor: DS.Palette.accent) {
+                    Toggle("Cruise 新提案", isOn: $manager.preferences.cruiseProposal)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .tint(DS.Palette.accent)
+                        .disabled(!manager.preferences.enabled)
+                }
+            }
+        }
+        .task {
+            await manager.refreshAuthorizationStatus()
+        }
     }
 }
 

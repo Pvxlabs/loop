@@ -332,4 +332,203 @@ final class LoopCoreTests: XCTestCase {
         XCTAssertEqual(act.items.count, 1)
         XCTAssertEqual(act.nextCursor, "cur_1")
     }
+
+    // MARK: - Notification Engine Tests
+
+    private func makeTask(
+        ref: String,
+        title: String,
+        host: String = "workstation-p620",
+        state: String,
+        stage: String,
+        summary: String? = nil,
+        blocker: String? = nil
+    ) -> ObservedTask {
+        let now = "2026-12-18T11:00:00Z"
+        return ObservedTask(
+            schemaVersion: "1",
+            taskRef: ref,
+            executionRef: "exe_1",
+            project: "loop",
+            title: title,
+            host: host,
+            state: state,
+            stage: stage,
+            executionState: state,
+            executionStage: stage,
+            model: ModelIdentity(logical: "agy", resolved: "gemini-4-neon-high"),
+            reasoning: nil,
+            currentActivity: CurrentActivity(kind: "status", label: stage, observedAt: now),
+            blocker: blocker.map { Blocker(code: "input", message: $0) },
+            timestamps: TaskTimestamps(
+                createdAt: now,
+                updatedAt: now,
+                lastProgressAt: now,
+                startedAt: now,
+                completedAt: nil,
+                observedAt: now
+            ),
+            elapsedSeconds: 12,
+            codexRunning: state == "RUNNING",
+            retryRequired: false,
+            mutationBoundary: MutationBoundary(
+                observerReadOnly: false,
+                allowedActions: ["send_input", "cancel"],
+                executionOperationClasses: nil,
+                executionSurface: "tmux",
+                authorityStatus: "ok"
+            ),
+            routing: Routing(
+                host: RouteComponent(identifier: host, status: "resolved"),
+                surface: RouteComponent(identifier: "tmux", status: "resolved"),
+                provider: RouteComponent(identifier: "agy", status: "resolved"),
+                transport: RouteComponent(identifier: "https", status: "resolved")
+            ),
+            phases: [],
+            progressPercent: nil,
+            progressBasis: "reported",
+            recentEvents: EventPage(
+                schemaVersion: nil,
+                taskRef: ref,
+                observedAt: now,
+                items: [],
+                nextCursor: "",
+                hasMore: false,
+                coverage: "recent"
+            ),
+            hostOperations: [],
+            hostOperationsHasMore: false,
+            finalResult: summary.map { text in
+                FinalResult(
+                    executionRef: "exe_1",
+                    status: state,
+                    summary: text,
+                    validation: nil,
+                    blockers: nil,
+                    nextState: nil,
+                    receivedAt: now,
+                    changedFiles: nil,
+                    textTruncated: false,
+                    redaction: "none"
+                )
+            },
+            artifacts: [],
+            artifactsStatus: "none",
+            menuState: state.lowercased(),
+            parentTaskId: nil,
+            jobs: [],
+            readOnly: false
+        )
+    }
+
+    func testNotificationTrackerPrimesBaselineAndEmitsTransitions() {
+        var tracker = LoopNotificationTracker()
+        let prefs = LoopNotificationPreferences.default
+
+        let initial = [
+            makeTask(ref: "tsk_run1", title: "Alpha Build", state: "RUNNING", stage: "RUNNING"),
+            makeTask(ref: "tsk_run2", title: "Beta Audit", state: "RUNNING", stage: "RUNNING"),
+            makeTask(ref: "tsk_run3", title: "Gamma Test", state: "RUNNING", stage: "RUNNING"),
+            makeTask(ref: "tsk_old_done", title: "Old Done", state: "COMPLETED", stage: "COMPLETED"),
+            makeTask(ref: "tsk_pending_abc", title: "Pending", state: "WAITING_INPUT", stage: "WAITING_INPUT")
+        ]
+        // Cold-start baseline emits zero notifications.
+        XCTAssertTrue(tracker.ingestTasks(initial, preferences: prefs).isEmpty)
+
+        // Transition tasks into waitingInput, failed, and completed.
+        let next = [
+            makeTask(ref: "tsk_run1", title: "Alpha Build", state: "WAITING_INPUT", stage: "WAITING_INPUT", blocker: "需要确认部署目标"),
+            makeTask(ref: "tsk_run2", title: "Beta Audit", state: "FAILED", stage: "FAILED", blocker: "cargo test 失败"),
+            makeTask(ref: "tsk_run3", title: "Gamma Test", state: "COMPLETED", stage: "COMPLETED", summary: "42 tests passed"),
+            makeTask(ref: "tsk_old_done", title: "Old Done", state: "COMPLETED", stage: "COMPLETED"),
+            makeTask(ref: "tsk_pending_abc", title: "Pending", state: "FAILED", stage: "FAILED")
+        ]
+        let emitted = tracker.ingestTasks(next, preferences: prefs)
+        XCTAssertEqual(emitted.count, 3)
+        // High priority events (waitingInput / taskFailed) sort before taskCompleted.
+        XCTAssertTrue(emitted[0].isHighPriority)
+        XCTAssertTrue(emitted[1].isHighPriority)
+        XCTAssertEqual(emitted[2].kind, .taskCompleted)
+        XCTAssertEqual(emitted[2].taskRef, "tsk_run3")
+        XCTAssertEqual(emitted[2].body, "42 tests passed")
+
+        let waiting = emitted.first { $0.kind == .waitingInput }
+        XCTAssertEqual(waiting?.title, "需要输入 · p620")
+        XCTAssertEqual(waiting?.subtitle, "Alpha Build")
+        XCTAssertEqual(waiting?.body, "需要确认部署目标")
+
+        // Identical subsequent snapshot emits zero duplicates.
+        XCTAssertTrue(tracker.ingestTasks(next, preferences: prefs).isEmpty)
+    }
+
+    func testNotificationTrackerCruiseProposalsAndPreferences() {
+        var tracker = LoopNotificationTracker()
+        let baseProposal = CruiseProposal(
+            id: "crp_1",
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            title: "既有提案",
+            proposalType: "体验优化",
+            impact: "基线提案不应触发提醒",
+            whyNow: "基线",
+            actionPrompt: "check",
+            demoHint: nil,
+            sourceUrl: nil,
+            sourceLabel: nil,
+            status: "pending",
+            createdAt: "2026-12-18T10:00:00Z",
+            decidedAt: nil,
+            dismissReason: nil
+        )
+        XCTAssertTrue(tracker.ingestCruiseProposals([baseProposal], preferences: .default).isEmpty)
+
+        let newPending = CruiseProposal(
+            id: "crp_2",
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            title: "新增桌面通知",
+            proposalType: "体验优化",
+            impact: "任务状态变化时即时提醒",
+            whyNow: "高优先级",
+            actionPrompt: "implement",
+            demoHint: nil,
+            sourceUrl: nil,
+            sourceLabel: nil,
+            status: "pending",
+            createdAt: "2026-12-18T11:00:00Z",
+            decidedAt: nil,
+            dismissReason: nil
+        )
+        let newDismissed = CruiseProposal(
+            id: "crp_3",
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            title: "已忽略提案",
+            proposalType: nil,
+            impact: nil,
+            whyNow: "忽略",
+            actionPrompt: "noop",
+            demoHint: nil,
+            sourceUrl: nil,
+            sourceLabel: nil,
+            status: "dismissed",
+            createdAt: "2026-12-18T11:01:00Z",
+            decidedAt: "2026-12-18T11:02:00Z",
+            dismissReason: nil
+        )
+
+        var disabledCruisePrefs = LoopNotificationPreferences.default
+        disabledCruisePrefs.cruiseProposal = false
+        XCTAssertTrue(tracker.ingestCruiseProposals([baseProposal, newPending, newDismissed], preferences: disabledCruisePrefs).isEmpty)
+
+        // Reset and re-verify with cruiseProposal enabled.
+        tracker.reset()
+        XCTAssertTrue(tracker.ingestCruiseProposals([baseProposal], preferences: .default).isEmpty)
+        let events = tracker.ingestCruiseProposals([baseProposal, newPending, newDismissed], preferences: .default)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events[0].kind, .cruiseProposal)
+        XCTAssertEqual(events[0].proposalId, "crp_2")
+        XCTAssertEqual(events[0].title, "Cruise 新提案 · Loop 开发")
+        XCTAssertEqual(events[0].subtitle, "新增桌面通知")
+    }
 }

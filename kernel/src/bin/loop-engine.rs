@@ -168,6 +168,11 @@ fn run() -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let cruise_watcher = cruise::spawn_idle_watcher(store.clone(), stop.clone());
+    let memory_consolidate_watcher =
+        loop_decision_kernel::engine::memory::spawn_auto_consolidate_watcher(
+            store.clone(),
+            stop.clone(),
+        );
     let hub_pusher = federation::spawn_hub_task_pusher(store.clone(), config.clone(), stop.clone());
     let mut signals = Vec::new();
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -186,6 +191,7 @@ fn run() -> Result<()> {
     if let Some(handle) = hub_pusher {
         let _ = handle.join();
     }
+    let _ = memory_consolidate_watcher.join();
     let _ = cruise_watcher.join();
     if let Some(handle) = external {
         external::stop(handle);

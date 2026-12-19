@@ -18,6 +18,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     case keys = "Keys"
     case connection = "Connection"
     case ssh = "SSH"
+    case notifications = "Notifications"
     case appearance = "Appearance"
     case shortcuts = "Shortcuts"
 
@@ -30,6 +31,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .keys: return "API Keys"
         case .connection: return "节点与连接"
         case .ssh: return "SSH 与设备"
+        case .notifications: return "通知"
         case .appearance: return "外观与字体"
         case .shortcuts: return "快捷键"
         }
@@ -42,6 +44,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .keys: return "key"
         case .connection: return "bolt.horizontal"
         case .ssh: return "terminal"
+        case .notifications: return "bell"
         case .appearance: return "circle.lefthalf.filled"
         case .shortcuts: return "keyboard"
         }

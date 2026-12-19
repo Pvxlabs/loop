@@ -2123,6 +2123,9 @@
   "MonitorApp/LoopRemoteKit/Sources/LoopCore/RemoteModels.swift": {
    "role": "ui"
   },
+  "MonitorApp/LoopRemoteKit/Sources/LoopCore/NotificationEngine.swift": {
+   "role": "ui"
+  },
   "MonitorApp/LoopRemoteKit/Sources/LoopCore/TimestampParser.swift": {
    "role": "ui"
   },
@@ -2147,6 +2150,9 @@
   "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteMarkdownView.swift": {
    "role": "ui"
   },
+  "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteNotificationManager.swift": {
+   "role": "ui"
+  },
   "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemotePairingSheet.swift": {
    "role": "ui"
   },
@@ -2154,6 +2160,9 @@
    "role": "ui"
   },
   "MonitorApp/LoopRemoteKit/Sources/LoopRemoteUI/RemoteTaskDetailView.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/Sources/Loop/LoopNotificationManager.swift": {
    "role": "ui"
   },
   "MonitorApp/LoopRemoteApp/LoopRemoteApp.swift": {

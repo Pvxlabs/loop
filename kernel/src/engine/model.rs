@@ -651,7 +651,7 @@ pub const PI_DEFAULT_MODEL: &str = "gemini-4-neon";
 ///
 /// `pi` supports `provider/model`, so a fully-qualified selection is passed
 /// through untouched. Bare `deepseek-*` names map to `opencode-go`, other bare
-/// names (`gemini-4-neon`, `gemini-4-hydrogen`) belong to the Google AI Ultra
+/// names (`gemini-4-neon`, `gemini-4-helium`) belong to the Google AI Ultra
 /// plan, and an absent selection uses Loop's default model there.
 pub fn pi_cli_model(model: Option<&str>) -> (Option<&'static str>, &str) {
     match model.map(str::trim).filter(|value| !value.is_empty()) {

@@ -24,6 +24,8 @@ struct LoopRemoteApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active:
+                        store.notifications.start()
+                        Task { await store.notifications.refreshAuthorizationStatus() }
                         if store.isPaired {
                             store.startPolling()
                             Task { await store.refreshNow() }

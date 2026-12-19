@@ -56,7 +56,7 @@ MCP 正常流程：读取精确任务/原生 URI上下文 → prepare 用户指�
 | `LOOP_RUST_SOCKET`、`LOOP_RUST_UID` | 标准 MCP 必填；指定已有 Authority，缺失拒绝启动 | [MCP](../kernel/src/bin/loop-mcp.rs) |
 | `LOOP_RUST_OBSERVATION_READS=1` | 标准 MCP 可选观察目录开关；默认不打开该目录 | [MCP](../kernel/src/bin/loop-mcp.rs) |
 | `LOOP_DEVICE_BINARY`、`LOOP_NODE_BINARY` | CLI binary 显式选择；否则按 launcher 的 release/PATH 查找 | [CLI](../bin/loop) |
-| `LOOP_MCP_RELAY` | relay 选择；默认源码 `kernel/target/release/loop-mcp-relay`，自定义 target 时必须显式设置 | [relay launcher](../bin/loop-context-mcp) |
+| `LOOP_MCP_RELAY` | relay 选择；launcher 默认查找 `kernel/target/release/loop-mcp-relay`，P620 使用 `/work/cache/loop-engine-target` 等外置 target 时必须显式设置（如 `/work/cache/loop-engine-target/release/loop-mcp-relay`） | [relay launcher](../bin/loop-context-mcp) |
 | `LOOP_PROVIDER_BINARY` | Helper Provider 程序选择；不存在时按 daemon 既有默认路径解析 | [daemon](../kernel/src/node_daemon.rs) |
 | `LOOP_AUTHORITY=rust` | Node 选择 Rust Authority 配置；仍需正确 socket/UID | [daemon](../kernel/src/node_daemon.rs) |
 | `LOOP_OBSERVER_TOKEN` | 必填 32..256 字符 URL-safe credential；不写入文档或日志 | [Observer](../kernel/src/observer_runtime.rs) |

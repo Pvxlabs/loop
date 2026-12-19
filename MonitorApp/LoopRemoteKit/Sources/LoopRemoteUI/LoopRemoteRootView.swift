@@ -48,6 +48,7 @@ public struct LoopRemoteRootView: View {
     @State private var composerDefaultNode = "auto"
     @State private var showCruise = false
     @State private var showPairing = false
+    @State private var showNotifications = false
 
     @Namespace private var filterNamespace
 
@@ -175,6 +176,35 @@ public struct LoopRemoteRootView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showNotifications) {
+            RemoteNotificationSettingsSheet(notifications: store.notifications)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .overlay(alignment: .top) {
+            if let banner = store.notifications.activeBanner {
+                RemoteNotificationBannerView(
+                    event: banner,
+                    onTap: {
+                        store.notifications.activateBanner(banner)
+                    },
+                    onDismiss: {
+                        withAnimation(RemoteMotion.snappy) {
+                            store.notifications.dismissBanner()
+                        }
+                    }
+                )
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(100)
+            }
+        }
+        .animation(RemoteMotion.snappy, value: store.notifications.activeBanner?.id)
+        .onChange(of: store.notifications.pendingRoute) { _, route in
+            guard let route else { return }
+            _ = store.notifications.consumePendingRoute()
+            handleNotificationRoute(route)
+        }
         .confirmationDialog(
             "Cancel running task?",
             isPresented: $showCancelConfirm,
@@ -193,6 +223,7 @@ public struct LoopRemoteRootView: View {
             }
         }
         .task {
+            store.notifications.start()
             if store.isPaired && !store.isDemoMode {
                 store.startPolling()
             }
@@ -782,6 +813,12 @@ public struct LoopRemoteRootView: View {
             }
 
             Button {
+                showNotifications = true
+            } label: {
+                Label("Notifications", systemImage: "bell")
+            }
+
+            Button {
                 showPairing = true
             } label: {
                 Label("Hub Pairing", systemImage: "link")
@@ -891,6 +928,21 @@ public struct LoopRemoteRootView: View {
     }
 
     // MARK: - Helpers
+
+    private func handleNotificationRoute(_ route: RemoteNotificationRoute) {
+        switch route {
+        case .task(let taskRef):
+            if let task = store.liveSnapshot(for: taskRef) {
+                store.markInboxRead(task)
+                activeTab = .tasks
+                tasksPath = [.task(NavigatedRemoteTask(task: task))]
+            } else {
+                activeTab = .inbox
+            }
+        case .cruise:
+            showCruise = true
+        }
+    }
 
     private func copyToPasteboard(_ value: String) {
         #if os(iOS)

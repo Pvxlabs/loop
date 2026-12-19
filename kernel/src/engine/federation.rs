@@ -555,6 +555,7 @@ fn tool_rpc_timeout(tool: &str, clean_args: &Value, connect_timeout_s: u64) -> D
                 .min(30_000);
             (ms.div_ceil(1000)).saturating_add(10)
         }
+        "loop_memory_consolidate" => 180,
         "loop_cruise_run"
         | "loop_memory_learn"
         | "loop_supervisor_run"

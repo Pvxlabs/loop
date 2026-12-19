@@ -2036,6 +2036,196 @@ where
     })
 }
 
+/// Minimum active entries in `global` before background auto-consolidation triggers.
+pub const AUTO_CONSOLIDATE_GLOBAL_THRESHOLD: usize = 8;
+/// Minimum active entries in a project scope before background auto-consolidation triggers.
+pub const AUTO_CONSOLIDATE_PROJECT_THRESHOLD: usize = 40;
+/// Per-scope cooldown in seconds for background auto-consolidation (24 hours).
+pub const AUTO_CONSOLIDATE_COOLDOWN_SECS: u64 = 86_400;
+/// Polling interval in seconds for the background auto-consolidate watcher (10 minutes).
+const AUTO_CONSOLIDATE_POLL_SECS: u64 = 600;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AutoConsolidateState {
+    #[serde(default)]
+    last_run_unix: BTreeMap<String, u64>,
+}
+
+fn auto_consolidate_state_path(memory_root: &Path) -> PathBuf {
+    memory_root.join(".auto-consolidate-state.json")
+}
+
+fn load_auto_consolidate_state(memory_root: &Path) -> AutoConsolidateState {
+    let path = auto_consolidate_state_path(memory_root);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AutoConsolidateState>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_auto_consolidate_state(memory_root: &Path, state: &AutoConsolidateState) {
+    let path = auto_consolidate_state_path(memory_root);
+    if let Ok(encoded) = serde_json::to_string_pretty(state) {
+        let _ = write_atomic(&path, &format!("{encoded}\n"));
+    }
+}
+
+/// List all scopes (`global` + active projects) along with their active (`deleted=0`) entry counts.
+pub fn list_active_scope_counts(memory_root: &Path) -> Vec<(String, usize)> {
+    let mut scopes = BTreeSet::new();
+    scopes.insert("global".to_owned());
+    for rel in collect_local_markdown(memory_root).keys() {
+        if is_archive_rel_path(rel) {
+            continue;
+        }
+        let (proj, _) = infer_project_bucket_from_rel(rel);
+        scopes.insert(proj);
+    }
+    let mut counts: Vec<(String, usize)> = scopes
+        .into_iter()
+        .map(|scope| {
+            let active = collect_ranked_whitelist_entries(
+                memory_root,
+                std::slice::from_ref(&scope),
+                None,
+                None,
+                false,
+            )
+            .len();
+            (scope, active)
+        })
+        .filter(|(_, active)| *active > 0)
+        .collect();
+    counts.sort_by(|a, b| {
+        let a_global = a.0 == "global";
+        let b_global = b.0 == "global";
+        b_global
+            .cmp(&a_global)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    counts
+}
+
+/// Consolidate `global` and all active project scopes with at least `min_entries` active entries.
+pub fn consolidate_all_active_scopes(
+    config: &SupervisorConfig,
+    memory_root: &Path,
+    host: &str,
+    dry_run: bool,
+    min_entries: usize,
+) -> Result<Vec<ConsolidateReport>> {
+    let scopes = list_active_scope_counts(memory_root);
+    let mut reports = Vec::new();
+    for (scope, active_count) in scopes {
+        if scope != "global" && active_count < min_entries.max(1) {
+            continue;
+        }
+        let opts = ConsolidateOptions {
+            memory_root: memory_root.to_path_buf(),
+            project: Some(scope),
+            host: host.to_owned(),
+            dry_run,
+        };
+        reports.push(consolidate_memory(config, &opts)?);
+    }
+    Ok(reports)
+}
+
+/// Select the highest-priority scope eligible for background auto-consolidation.
+fn pick_next_auto_consolidate_scope(
+    memory_root: &Path,
+    state: &AutoConsolidateState,
+    now_unix: u64,
+) -> Option<String> {
+    let counts = list_active_scope_counts(memory_root);
+    let mut best_project: Option<(String, usize)> = None;
+    for (scope, active) in counts {
+        let last = state.last_run_unix.get(&scope).copied().unwrap_or(0);
+        if now_unix.saturating_sub(last) < AUTO_CONSOLIDATE_COOLDOWN_SECS {
+            continue;
+        }
+        if scope == "global" {
+            if active > AUTO_CONSOLIDATE_GLOBAL_THRESHOLD {
+                return Some(scope);
+            }
+        } else if active >= AUTO_CONSOLIDATE_PROJECT_THRESHOLD
+            && best_project.as_ref().is_none_or(|(_, cnt)| active > *cnt)
+        {
+            best_project = Some((scope, active));
+        }
+    }
+    best_project.map(|(scope, _)| scope)
+}
+
+/// Run at most one idle background memory consolidation pass (System 2 DeepSeek Flash, zero AGY quota).
+pub fn check_and_run_auto_consolidate_once(
+    store: &crate::engine::Store,
+) -> Result<Option<ConsolidateReport>> {
+    if std::env::var("LOOP_AUTO_CONSOLIDATE_DISABLED").as_deref() == Ok("1") {
+        return Ok(None);
+    }
+    if store.active_task_count()? > 0 {
+        return Ok(None);
+    }
+    let sup_cfg = SupervisorConfig::load();
+    if sup_cfg
+        .opencode_go_api_key
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return Ok(None);
+    }
+    let root = memory_root_for_db(store.path());
+    let mut state = load_auto_consolidate_state(&root);
+    let now_unix = model::unix_now();
+    let Some(scope) = pick_next_auto_consolidate_scope(&root, &state, now_unix) else {
+        return Ok(None);
+    };
+    let opts = ConsolidateOptions {
+        memory_root: root.clone(),
+        project: Some(scope.clone()),
+        host: detect_host_label(),
+        dry_run: false,
+    };
+    let report = consolidate_memory(&sup_cfg, &opts)?;
+    state.last_run_unix.insert(scope, model::unix_now());
+    save_auto_consolidate_state(&root, &state);
+    let has_mutations = report.merged_count > 0
+        || report.archived_count > 0
+        || report.demoted_to_project > 0
+        || report.promoted_to_global > 0
+        || report.skills_updated > 0
+        || report.skills_pruned > 0;
+    if has_mutations && let Some(peer) = default_sync_peer() {
+        let _ = sync_with_peer(&root, &peer);
+    }
+    Ok(Some(report))
+}
+
+/// Spawn the lightweight background memory consolidation watcher inside `loop-engine`.
+/// Runs at most 1 bloated scope per 24h when idle, using System 2 DeepSeek Flash (zero AGY quota).
+pub fn spawn_auto_consolidate_watcher(
+    store: std::sync::Arc<crate::engine::Store>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("loop-mem-consolidate".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                for _ in 0..AUTO_CONSOLIDATE_POLL_SECS {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                let _ = check_and_run_auto_consolidate_once(&store);
+            }
+        })
+        .expect("spawn loop-mem-consolidate thread")
+}
+
 // MARK: - Self-Evolving Skills Consolidation & Direct Learning (DeepSeek Flash, Zero AGY Cost)
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

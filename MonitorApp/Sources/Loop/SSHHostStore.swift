@@ -235,10 +235,10 @@ struct CLIModelPreset: Identifiable, Equatable {
                     group: 1
                 ),
                 CLIModelPreset(
-                    id: "gemini-4-hydrogen",
-                    label: "Gemini 4 Hydrogen",
-                    shortBadge: "Gemini 4 Hydrogen",
-                    compactBadge: "4 Hydrogen",
+                    id: "gemini-4-helium",
+                    label: "Gemini 4 Helium",
+                    shortBadge: "Gemini 4 Helium",
+                    compactBadge: "4 Helium",
                     supportedEfforts: [.low, .medium, .high, .xhigh],
                     usesAgyEffortSuffix: true,
                     group: 1
@@ -319,10 +319,10 @@ struct CLIModelPreset: Identifiable, Equatable {
                     group: 1
                 ),
                 CLIModelPreset(
-                    id: "gemini-4-hydrogen",
-                    label: "Gemini 4 Hydrogen",
-                    shortBadge: "Gemini 4 Hydrogen",
-                    compactBadge: "4 Hydrogen",
+                    id: "gemini-4-helium",
+                    label: "Gemini 4 Helium",
+                    shortBadge: "Gemini 4 Helium",
+                    compactBadge: "4 Helium",
                     supportedEfforts: [.low, .medium, .high, .xhigh, .max],
                     usesAgyEffortSuffix: false,
                     group: 1

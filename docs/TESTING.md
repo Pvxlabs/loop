@@ -25,12 +25,12 @@ adoption 撤销回归位于 `native_routing` 与 `mcp_retirement_qualification`�
 批准/API 身份、幂等回执、迟到 nonce 提交拒绝、已登记请求拒绝、其他任务/lease 不变，
 以及 MCP 不调用 Provider。沿用下述私有状态执行两套测试和完整 Rust 回归。
 
-需要 Rust 1.98+、Git、C linker、OpenSSL CLI。先创建属于本任务的目录，P620 构建放 `/lab`，
+需要 Rust 1.98+、Git、C linker、OpenSSL CLI。先创建属于本任务的目录，P620 构建放 `/work/cache/loop-engine-target`，
 状态和临时资格仓库放 `/data/artifacts`；Unix socket 路径应短。以下路径为占位值，替换后执行。
 保留原工具链/cache 的显式 `CARGO_HOME`、`RUSTUP_HOME`；不要继承生产 LOOP 环境变量。
 
 ```sh
-export CARGO_TARGET_DIR=/lab/runtime-worktrees/p620/your-task/target
+export CARGO_TARGET_DIR=/work/cache/loop-engine-target
 # 创建自己的 0700 HOME/XDG/TMPDIR 后，给测试子进程传入私有环境。
 cargo build --locked --manifest-path kernel/Cargo.toml --bins --examples
 "$CARGO_TARGET_DIR/debug/loop-source-audit" --check-structure

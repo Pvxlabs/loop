@@ -19,13 +19,13 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
 
         let first = DispatchStore(defaults: defaults)
         first.selectedCLI = "agy"
-        first.setSelectedModelID("gemini-4-hydrogen", for: "agy")
+        first.setSelectedModelID("gemini-4-helium", for: "agy")
         first.setSelectedEffort(.xhigh, for: "agy")
 
         // Relaunch store from same UserDefaults.
         let reloaded = DispatchStore(defaults: defaults)
         XCTAssertEqual(reloaded.selectedCLI, "agy")
-        XCTAssertEqual(reloaded.selectedModelID(for: "agy"), "gemini-4-hydrogen")
+        XCTAssertEqual(reloaded.selectedModelID(for: "agy"), "gemini-4-helium")
         XCTAssertEqual(reloaded.selectedEffort(for: "agy"), .xhigh)
     }
 
@@ -37,12 +37,12 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
         XCTAssertEqual(store.selectedCLI, "pi")
 
         // Changing model inside an existing agy conversation should remember agy for next + Loop.
-        store.setSelectedModelID("gemini-4-hydrogen", for: "agy")
+        store.setSelectedModelID("gemini-4-helium", for: "agy")
         XCTAssertEqual(store.selectedCLI, "agy")
 
         let reloaded = DispatchStore(defaults: defaults)
         XCTAssertEqual(reloaded.selectedCLI, "agy")
-        XCTAssertEqual(reloaded.selectedModelID(for: "agy"), "gemini-4-hydrogen")
+        XCTAssertEqual(reloaded.selectedModelID(for: "agy"), "gemini-4-helium")
     }
 
     func testSwitchingTargetDoesNotResetSavedCLI() {
@@ -52,7 +52,7 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
         defaults.set(["claude"], forKey: "monitor.dispatch.localCLIs.v1")
         let store = DispatchStore(defaults: defaults)
         store.selectedCLI = "agy"
-        store.setSelectedModelID("gemini-4-hydrogen", for: "agy")
+        store.setSelectedModelID("gemini-4-helium", for: "agy")
 
         store.selectedTarget = .ssh(alias: "p620")
         XCTAssertEqual(store.selectedCLI, "agy")
@@ -155,15 +155,15 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
         XCTAssertEqual(carbonSuffixed.preset.id, "gemini-4-carbon")
         XCTAssertEqual(carbonSuffixed.effort, .high)
 
-        let hydrogen = CLIModelPreset.resolveForTask(
+        let helium = CLIModelPreset.resolveForTask(
             provider: "agy",
-            resolvedModel: "gemini-4-hydrogen-high",
+            resolvedModel: "gemini-4-helium-high",
             logicalModel: "agy",
             reasoning: "high"
         )
-        XCTAssertEqual(hydrogen.preset.id, "gemini-4-hydrogen")
-        XCTAssertEqual(hydrogen.preset.compactBadge, "4 Hydrogen")
-        XCTAssertEqual(hydrogen.effort, .high)
+        XCTAssertEqual(helium.preset.id, "gemini-4-helium")
+        XCTAssertEqual(helium.preset.compactBadge, "4 Helium")
+        XCTAssertEqual(helium.effort, .high)
 
         let claudeDefault = CLIModelPreset.resolveForTask(
             provider: "claude",
@@ -203,10 +203,10 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
         XCTAssertEqual(inherited.effort, "high")
 
         // Explicit per-thread override only changes that thread and never mutates global default.
-        store.setThreadModelID("gemini-4-hydrogen", for: neonTask, threadIdentity: threadID)
+        store.setThreadModelID("gemini-4-helium", for: neonTask, threadIdentity: threadID)
         store.setThreadEffort(.xhigh, for: neonTask, threadIdentity: threadID)
         let overridden = store.resolvedFollowUpDispatchConfig(for: neonTask, threadIdentity: threadID)
-        XCTAssertEqual(overridden.model, "gemini-4-hydrogen-xhigh")
+        XCTAssertEqual(overridden.model, "gemini-4-helium-xhigh")
         XCTAssertEqual(overridden.effort, "xhigh")
         XCTAssertEqual(store.selectedModelID(for: "agy"), "gemini-4-carbon")
 

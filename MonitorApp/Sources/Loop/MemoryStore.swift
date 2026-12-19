@@ -248,6 +248,11 @@ private struct MemoryConsolidateEnvelope: Codable {
     let synced: MemorySyncReport?
 }
 
+private struct MemoryConsolidateBatchEnvelope: Codable {
+    let reports: [MemoryConsolidateReport]
+    let synced: MemorySyncReport?
+}
+
 struct MemoryLearnSkillReport: Equatable, Sendable {
     let capsuleId: String
     let capsuleName: String
@@ -1671,10 +1676,19 @@ final class MemoryStore: ObservableObject {
             }
 
             var decodedReport: MemoryConsolidateReport?
-            if let data = stdout.data(using: .utf8),
-               let envelope = try? JSONDecoder().decode(MemoryConsolidateEnvelope.self, from: data) {
-                decodedReport = envelope.report
-                if syncReport == nil { syncReport = envelope.synced }
+            var batchSummary: String?
+            if let data = stdout.data(using: .utf8) {
+                if let envelope = try? JSONDecoder().decode(MemoryConsolidateEnvelope.self, from: data) {
+                    decodedReport = envelope.report
+                    if syncReport == nil { syncReport = envelope.synced }
+                } else if let batch = try? JSONDecoder().decode(MemoryConsolidateBatchEnvelope.self, from: data) {
+                    if syncReport == nil { syncReport = batch.synced }
+                    let merged = batch.reports.reduce(0) { $0 + $1.mergedCount }
+                    let archived = batch.reports.reduce(0) { $0 + $1.archivedCount }
+                    let demoted = batch.reports.reduce(0) { $0 + $1.demotedToProject }
+                    batchSummary = "全库蒸馏完成（\(batch.reports.count) 个作用域）：合并 \(merged) 组、归档 \(archived) 条、下沉 \(demoted) 条"
+                    decodedReport = batch.reports.first
+                }
             }
 
             applyMutationSuccess(
@@ -1686,7 +1700,9 @@ final class MemoryStore: ObservableObject {
                 scope: activeScope,
                 query: query
             )
-            if let report = decodedReport {
+            if let batchSummary {
+                lastConsolidateMessage = batchSummary
+            } else if let report = decodedReport {
                 lastConsolidateMessage = report.summary
             } else {
                 lastConsolidateMessage = "记忆整理已完成"

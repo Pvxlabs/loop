@@ -44,6 +44,6 @@ Git bundle 和处置记录位于：
 [文档索引](README.md#历史资料恢复)。归档分支、Git 历史、已安装 release、数据库、
 凭据、回退包和生产服务仍按原契约维护。源码提交不表示运行部署或远端推送。
 
-P620 的非数据虚拟环境和构建放在任务所属 `/lab/runtime-worktrees/p620/<task>/`；
+P620 的非数据虚拟环境和构建放在任务所属 `/lab/runtime-worktrees/p620/<task>/`（历史基准；现行 P620 Rust 构建统一位于 `/work/cache/loop-engine-target`，见 `.cargo/config.toml` 与 [ENGINE_UNIFIED_V1.md](ENGINE_UNIFIED_V1.md)）；
 证据和临时资格仓库按 `AGENTS.md` 使用任务所属 `/data/artifacts/<task>/`。
 新生成的报告不再加入产品源码；必要长期契约和唯一回归留在仓库中。

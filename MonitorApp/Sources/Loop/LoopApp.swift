@@ -20,6 +20,7 @@ struct LoopApp: App {
                 .frame(minWidth: DS.Metric.windowMinWidth, minHeight: DS.Metric.windowMinHeight)
                 .onAppear {
                     appDelegate.installMenu(store: store) { openWindow(id: "monitor") }
+                    LoopNotificationManager.shared.start()
                     store.start()
                     supervisor.fallbackSSHHostProvider = { [weak store] in
                         guard let store else { return nil }
@@ -65,6 +66,7 @@ final class MonitorAppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MonitorMenuBar?
     private weak var mainWindow: NSWindow?
     private var closeObserver: NSObjectProtocol?
+    private var notificationOpenObserver: NSObjectProtocol?
     var openWindow: (() -> Void)?
 
     func installMenu(store: MonitorStore, openWindow: @escaping () -> Void) {
@@ -111,6 +113,13 @@ final class MonitorAppDelegate: NSObject, NSApplicationDelegate {
            let icon = NSImage(contentsOf: url) {
             NSApp.applicationIconImage = icon
         }
+        notificationOpenObserver = NotificationCenter.default.addObserver(
+            forName: .loopOpenNotificationTarget, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.showMonitor()
+            }
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -118,6 +127,7 @@ final class MonitorAppDelegate: NSObject, NSApplicationDelegate {
 
     deinit {
         if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        if let notificationOpenObserver { NotificationCenter.default.removeObserver(notificationOpenObserver) }
     }
 }
 

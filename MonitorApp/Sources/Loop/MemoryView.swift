@@ -283,6 +283,8 @@ struct MemoryView: View {
                         .foregroundStyle(DS.Palette.success)
                 }
 
+                topBarConsolidateMenu
+
                 promptBudgetIndicator
 
                 MemoryMeshStatusCapsule(
@@ -498,6 +500,60 @@ struct MemoryView: View {
             }
             .padding(.vertical, 1)
         }
+    }
+
+    private var topBarConsolidateMenu: some View {
+        let currentTarget: String = {
+            if let cap = activePreviewCapsule {
+                return cap.memoryProjects.first { $0.caseInsensitiveCompare("global") != .orderedSame } ?? "global"
+            }
+            return selectedScope.cliProjectArgument ?? "global"
+        }()
+        return Menu {
+            Button("蒸馏当前作用域（\(currentTarget)）") {
+                Task {
+                    await memoryStore.consolidateMemory(
+                        project: currentTarget,
+                        sshAlias: p620Alias,
+                        activeScope: selectedScope,
+                        query: searchText
+                    )
+                    await store.refreshCapsules()
+                }
+            }
+            Button("一键蒸馏全部作用域") {
+                Task {
+                    await memoryStore.consolidateMemory(
+                        project: "all",
+                        sshAlias: p620Alias,
+                        activeScope: selectedScope,
+                        query: searchText
+                    )
+                    await store.refreshCapsules()
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if memoryStore.isConsolidating {
+                    ProgressView().controlSize(.mini).scaleEffect(0.65)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DS.Palette.accent)
+                }
+                Text(memoryStore.isConsolidating ? "蒸馏中…" : "蒸馏整理")
+                    .font(DS.Font.mono(9.5, weight: .medium))
+                    .foregroundStyle(DS.Palette.textPrimary)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(DS.Palette.surfaceSecondary))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DS.Palette.border, lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(memoryStore.isConsolidating)
+        .help("使用 DeepSeek Flash 随时蒸馏合并冗余记忆并同步（零 AGY 配额）")
     }
 
     private var promptBudgetIndicator: some View {

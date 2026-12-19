@@ -47,6 +47,9 @@ public final class RemoteHubStore {
     public var lastActionError: String?
     public var isRefreshing: Bool = false
 
+    // Notifications (local + foreground Liquid Glass banner)
+    public let notifications = RemoteNotificationManager()
+
     // Proactive Cruise & Memory Capsules
     public var capsules: [MemoryCapsule] = MemoryCapsule.builtinDefaults
     public var cruiseConfig: CruiseConfig = .defaultConfig
@@ -478,6 +481,7 @@ public final class RemoteHubStore {
         defaults.set(Array(inboxReadRefs.prefix(400)), forKey: Self.inboxReadDefaultsKey)
         defaults.set(Array(inboxUnreadRefs.prefix(400)), forKey: Self.inboxUnreadDefaultsKey)
         defaults.set(Array(inboxDismissedRefs.prefix(400)), forKey: Self.inboxDismissedDefaultsKey)
+        notifications.syncBadgeCount(inboxUnreadCount)
     }
 
     // MARK: - Proactive Cruise Control (`/v1/cruise`)
@@ -491,6 +495,10 @@ public final class RemoteHubStore {
         }
         if cruiseLastRuns != snap.lastRuns {
             cruiseLastRuns = snap.lastRuns
+        }
+        if !isDemoMode {
+            notifications.processCruiseProposals(snap.proposals)
+            notifications.syncBadgeCount(inboxUnreadCount)
         }
     }
 
@@ -631,6 +639,7 @@ public final class RemoteHubStore {
         self.connectionState = .connected
         self.lastSyncedAt = Date()
         self.lastActionError = nil
+        self.notifications.resetTracker()
         await refreshNow()
         startPolling()
     }
@@ -644,6 +653,7 @@ public final class RemoteHubStore {
 
     public func enterDemoMode() {
         stopPolling()
+        notifications.resetTracker()
         client = nil
         let sample = RemoteDemoData.initialTasks()
         activeTasks = sample.active
@@ -659,6 +669,8 @@ public final class RemoteHubStore {
 
     public func unpair() {
         stopPolling()
+        notifications.resetTracker()
+        notifications.syncBadgeCount(0)
         if !isDemoMode {
             RemoteKeychainStore.deleteToken()
             UserDefaults.standard.removeObject(forKey: Self.endpointDefaultsKey)
@@ -752,6 +764,10 @@ public final class RemoteHubStore {
             if let fetchedCapsules, !fetchedCapsules.isEmpty {
                 self.capsules = fetchedCapsules
             }
+            self.notifications.processTasks(active.items + recent.items) { [weak self] task in
+                self?.threadTitle(for: task) ?? task.remoteDisplayTitle
+            }
+            self.notifications.syncBadgeCount(self.inboxUnreadCount)
             self.connectionState = .connected
             self.lastSyncedAt = Date()
         } catch {

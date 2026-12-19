@@ -812,6 +812,9 @@ final class MonitorStore: ObservableObject {
         if cruiseLastRuns != snap.lastRuns {
             cruiseLastRuns = snap.lastRuns
         }
+        if syntheticScenario == nil {
+            LoopNotificationManager.shared.processCruiseProposals(snap.proposals)
+        }
     }
 
     /// Rebuild the remote-origin half of `localArchives` from the server truth
@@ -1889,6 +1892,7 @@ final class MonitorStore: ObservableObject {
 
     private func resetForNewSource() {
         sourceToken += 1
+        LoopNotificationManager.shared.resetTracker()
         listRequestGeneration += 1
         selectionToken += 1
         titleExtractionTask?.cancel()
@@ -2119,6 +2123,11 @@ final class MonitorStore: ObservableObject {
                 activeTasks: nextActive,
                 recentTasks: fullRefreshDue ? recent : []
             )
+            if syntheticScenario == nil {
+                LoopNotificationManager.shared.processTasks(allTasks) { [weak self] task in
+                    self?.threadTitle(for: task) ?? task.remoteDisplayTitle
+                }
+            }
             if wasActiveEmpty && !active.isEmpty {
                 pollSleepTask?.cancel()
                 pollSleepTask = nil

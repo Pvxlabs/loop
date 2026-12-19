@@ -318,6 +318,37 @@ fn run() -> Result<(), String> {
             let config = SupervisorConfig::load();
             let root = memory::memory_root();
             let host_label = host.unwrap_or_else(memory::detect_host_label);
+            let is_all = project
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("all") || p.trim() == "*");
+            if is_all {
+                let reports = memory::consolidate_all_active_scopes(
+                    &config,
+                    &root,
+                    &host_label,
+                    dry_run,
+                    1,
+                )?;
+                let has_mutations = reports.iter().any(|r| {
+                    r.merged_count > 0
+                        || r.archived_count > 0
+                        || r.demoted_to_project > 0
+                        || r.promoted_to_global > 0
+                        || r.skills_updated > 0
+                        || r.skills_pruned > 0
+                });
+                let synced = if !dry_run && has_mutations {
+                    maybe_sync_peer(&root, no_sync, peer)
+                } else {
+                    None
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"reports": reports, "synced": synced}))
+                        .map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
             let opts = memory::ConsolidateOptions {
                 memory_root: root.clone(),
                 project,

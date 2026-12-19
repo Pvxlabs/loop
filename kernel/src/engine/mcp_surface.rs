@@ -111,6 +111,22 @@ pub fn registry() -> Value {
                 },
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
             }),
+            json!({
+                "name": "loop_memory_consolidate",
+                "description": "Distill and consolidate shared Markdown memory on demand using System 2 DeepSeek Flash (zero AGY quota): merges duplicates, demotes leaked global entries, archives stale/superseded items, and optionally syncs across nodes. Pass project='all' to consolidate all active scopes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string", "description": "Target scope: 'global', a project name, or 'all' for all active scopes." },
+                        "host": { "type": "string" },
+                        "dry_run": { "type": "boolean", "default": false },
+                        "sync": { "type": "boolean", "default": true },
+                        "peer": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+            }),
         ];
         for extra in extra_tools {
             let name = extra["name"].as_str().unwrap_or("");
@@ -218,6 +234,7 @@ fn default_tool_annotations(name: &str) -> Value {
             | "loop_memory_delete"
             | "loop_memory_restore"
             | "loop_memory_sync"
+            | "loop_memory_consolidate"
             | "loop_memory_learn"
             | "loop_cruise_run"
     );
@@ -559,6 +576,7 @@ impl Surface {
             "loop_memory_restore" => self.memory_restore(arguments),
             "loop_memory_prompt_preview" => self.memory_prompt_preview(arguments),
             "loop_memory_sync" => self.memory_sync(arguments),
+            "loop_memory_consolidate" => self.memory_consolidate(arguments),
             "loop_memory_learn" => self.memory_learn(arguments),
             "loop_cruise_list" => self.cruise_list(arguments),
             "loop_cruise_run" => self.cruise_run(arguments),
@@ -1685,6 +1703,63 @@ impl Surface {
         serde_json::to_value(report).map_err(|e| format!("MEMORY_ENCODE:{e}"))
     }
 
+    fn memory_consolidate(&self, arguments: &Value) -> Result<Value> {
+        let project = optional_str(arguments, "project")?;
+        let host = optional_str(arguments, "host")?.unwrap_or_else(memory::detect_host_label);
+        let dry_run = optional_bool(arguments, "dry_run")?.unwrap_or(false);
+        let sync = optional_bool(arguments, "sync")?.unwrap_or(true);
+        let peer = optional_str(arguments, "peer")?;
+        let root = memory::memory_root_for_db(self.store.path());
+        let config = SupervisorConfig::load();
+        let is_all = project
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("all") || p.trim() == "*");
+        if is_all {
+            let reports = memory::consolidate_all_active_scopes(&config, &root, &host, dry_run, 1)?;
+            let has_mutations = reports.iter().any(|r| {
+                r.merged_count > 0
+                    || r.archived_count > 0
+                    || r.demoted_to_project > 0
+                    || r.promoted_to_global > 0
+                    || r.skills_updated > 0
+                    || r.skills_pruned > 0
+            });
+            let sync_report = if !dry_run && sync && has_mutations {
+                peer.or_else(memory::default_sync_peer)
+                    .and_then(|target| memory::sync_with_peer(&root, &target).ok())
+            } else {
+                None
+            };
+            return Ok(json!({
+                "reports": reports,
+                "synced": sync_report,
+            }));
+        }
+        let opts = memory::ConsolidateOptions {
+            memory_root: root.clone(),
+            project,
+            host,
+            dry_run,
+        };
+        let report = memory::consolidate_memory(&config, &opts)?;
+        let has_mutations = report.merged_count > 0
+            || report.archived_count > 0
+            || report.demoted_to_project > 0
+            || report.promoted_to_global > 0
+            || report.skills_updated > 0
+            || report.skills_pruned > 0;
+        let sync_report = if !dry_run && sync && has_mutations {
+            peer.or_else(memory::default_sync_peer)
+                .and_then(|target| memory::sync_with_peer(&root, &target).ok())
+        } else {
+            None
+        };
+        Ok(json!({
+            "report": report,
+            "synced": sync_report,
+        }))
+    }
+
     fn memory_learn(&self, arguments: &Value) -> Result<Value> {
         let text = optional_str(arguments, "text")?;
         let url = optional_str(arguments, "url")?;
@@ -1829,6 +1904,7 @@ fn is_known_tool(name: &str) -> bool {
             | "loop_memory_restore"
             | "loop_memory_prompt_preview"
             | "loop_memory_sync"
+            | "loop_memory_consolidate"
             | "loop_memory_learn"
             | "loop_cruise_list"
             | "loop_cruise_run"

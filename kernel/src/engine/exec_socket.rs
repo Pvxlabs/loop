@@ -310,6 +310,7 @@ fn dispatch_with_memory_root(
         "loop_memory_restore" => memory_restore(mem_root, arguments),
         "loop_memory_prompt_preview" => memory_prompt_preview(mem_root, arguments),
         "loop_memory_sync" => memory_sync(mem_root, arguments),
+        "loop_memory_consolidate" => memory_consolidate(mem_root, arguments),
         "loop_cruise_list" => cruise_list(mem_root, arguments),
         "loop_cruise_run" => cruise_run(mem_root, arguments),
         "loop_cruise_config" => cruise_config(mem_root, arguments),
@@ -546,6 +547,62 @@ fn memory_sync(root: &Path, arguments: &Value) -> Result<Value> {
         .ok_or_else(|| "MEMORY_SYNC_PEER_REQUIRED".to_owned())?;
     let report = memory::sync_with_peer(root, &peer)?;
     serde_json::to_value(report).map_err(|e| format!("MEMORY_ENCODE:{e}"))
+}
+
+fn memory_consolidate(root: &Path, arguments: &Value) -> Result<Value> {
+    let project = optional_str(arguments, "project")?;
+    let host = optional_str(arguments, "host")?.unwrap_or_else(memory::detect_host_label);
+    let dry_run = optional_bool(arguments, "dry_run")?.unwrap_or(false);
+    let sync = optional_bool(arguments, "sync")?.unwrap_or(true);
+    let peer = optional_str(arguments, "peer")?;
+    let config = SupervisorConfig::load();
+    let is_all = project
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("all") || p.trim() == "*");
+    if is_all {
+        let reports = memory::consolidate_all_active_scopes(&config, root, &host, dry_run, 1)?;
+        let has_mutations = reports.iter().any(|r| {
+            r.merged_count > 0
+                || r.archived_count > 0
+                || r.demoted_to_project > 0
+                || r.promoted_to_global > 0
+                || r.skills_updated > 0
+                || r.skills_pruned > 0
+        });
+        let sync_report = if !dry_run && sync && has_mutations {
+            peer.or_else(memory::default_sync_peer)
+                .and_then(|target| memory::sync_with_peer(root, &target).ok())
+        } else {
+            None
+        };
+        return Ok(json!({
+            "reports": reports,
+            "synced": sync_report,
+        }));
+    }
+    let opts = memory::ConsolidateOptions {
+        memory_root: root.to_path_buf(),
+        project,
+        host,
+        dry_run,
+    };
+    let report = memory::consolidate_memory(&config, &opts)?;
+    let has_mutations = report.merged_count > 0
+        || report.archived_count > 0
+        || report.demoted_to_project > 0
+        || report.promoted_to_global > 0
+        || report.skills_updated > 0
+        || report.skills_pruned > 0;
+    let sync_report = if !dry_run && sync && has_mutations {
+        peer.or_else(memory::default_sync_peer)
+            .and_then(|target| memory::sync_with_peer(root, &target).ok())
+    } else {
+        None
+    };
+    Ok(json!({
+        "report": report,
+        "synced": sync_report,
+    }))
 }
 
 fn cruise_list(mem_root: &Path, arguments: &Value) -> Result<Value> {
