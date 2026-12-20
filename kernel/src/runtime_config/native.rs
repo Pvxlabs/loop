@@ -276,11 +276,12 @@ mod tests {
     #[test]
     fn existing_link_parent_precedes_lexical_parent_and_missing_suffix() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("real/deep")).unwrap();
-        std::os::unix::fs::symlink("real/deep", dir.path().join("alias")).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/deep")).unwrap();
+        std::os::unix::fs::symlink("real/deep", root.join("alias")).unwrap();
         assert_eq!(
             resolve(&dir.path().join("alias/../missing/./leaf")).unwrap(),
-            dir.path().join("real/missing/leaf")
+            root.join("real/missing/leaf")
         );
     }
     #[test]
@@ -294,6 +295,7 @@ mod tests {
     #[test]
     fn finite_long_link_chains_resolve_and_cycles_remain_nonstrict() {
         let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
         for i in 0..64 {
             std::os::unix::fs::symlink(
                 format!("link{}", i + 1),
@@ -304,12 +306,12 @@ mod tests {
         std::os::unix::fs::symlink("destination", dir.path().join("link64")).unwrap();
         assert_eq!(
             resolve(&dir.path().join("link0/child")).unwrap(),
-            dir.path().join("destination/child")
+            root.join("destination/child")
         );
         std::os::unix::fs::symlink("cycle", dir.path().join("cycle")).unwrap();
         assert_eq!(
             resolve(&dir.path().join("cycle/child")).unwrap(),
-            dir.path().join("cycle/child")
+            root.join("cycle/child")
         );
         assert_eq!(
             expanduser(Path::new("~//repo")).unwrap(),

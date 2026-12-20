@@ -26,6 +26,8 @@ const MAX_RECENT_RUNS: usize = 12;
 const DEFAULT_COLD_ROOT: &str = "/cold/orion-market-data/v2-multi-venue";
 const DEFAULT_HOT_ROOT: &str = "/hot/orion-data";
 const CANONICAL_DATASET_ID: &str = "canonical";
+const CANONICAL_LOCK_FILE: &str = ".canonical.lock";
+const CANONICAL_PINS_FILE: &str = "pins.json";
 
 const RETENTION_RAW_DAYS: i64 = 7;
 const RETENTION_PARQUET_DAYS: i64 = 14;
@@ -1114,6 +1116,155 @@ fn merge_tree_hardlink(src: &Path, dst: &Path) -> Result<(u64, u64), String> {
     Ok((files, bytes))
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CanonicalPinsFile {
+    #[serde(default)]
+    pinned_dates: Vec<String>,
+    #[serde(default)]
+    expires_at_utc: Option<String>,
+}
+
+struct CanonicalLockGuard(fs::File);
+
+impl Drop for CanonicalLockGuard {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+fn acquire_canonical_lock(hot_root: &Path) -> Result<CanonicalLockGuard, String> {
+    fs::create_dir_all(hot_root)
+        .map_err(|e| format!("create hot_root {}: {e}", hot_root.display()))?;
+    let lock_path = hot_root.join(CANONICAL_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open canonical lock {}: {e}", lock_path.display()))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| format!("flock canonical lock {}: {e}", lock_path.display()))?;
+    Ok(CanonicalLockGuard(file))
+}
+
+fn parse_strict_yyyy_mm_dd(raw: &str) -> Option<NaiveDate> {
+    let s = raw.trim();
+    if s.len() != 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+}
+
+fn load_active_pinned_dates_at(
+    canonical_root: &Path,
+    now_utc: chrono::DateTime<Utc>,
+) -> Result<BTreeSet<String>, String> {
+    let pins_path = canonical_root.join(CANONICAL_PINS_FILE);
+    let meta = match fs::symlink_metadata(&pins_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(err) => return Err(format!("stat {}: {err}", pins_path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "invalid {}: must be a regular file",
+            pins_path.display()
+        ));
+    }
+    let raw = {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            let fd = rustix::fs::openat(
+                rustix::fs::CWD,
+                &pins_path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| format!("open {}: {e}", pins_path.display()))?;
+            let mut file = fs::File::from(fd);
+            let fmeta = file
+                .metadata()
+                .map_err(|e| format!("fstat {}: {e}", pins_path.display()))?;
+            if !fmeta.file_type().is_file() {
+                return Err(format!(
+                    "invalid {}: opened fd is not a regular file",
+                    pins_path.display()
+                ));
+            }
+            let mut buf = String::new();
+            file.read_to_string(&mut buf)
+                .map_err(|e| format!("read {}: {e}", pins_path.display()))?;
+            buf
+        }
+        #[cfg(not(unix))]
+        {
+            fs::read_to_string(&pins_path)
+                .map_err(|e| format!("read {}: {e}", pins_path.display()))?
+        }
+    };
+    let parsed = serde_json::from_str::<CanonicalPinsFile>(&raw)
+        .map_err(|e| format!("parse {}: {e}", pins_path.display()))?;
+
+    let mut expired = false;
+    if let Some(exp_raw) = parsed.expires_at_utc.as_deref() {
+        let exp_trimmed = exp_raw.trim();
+        if exp_trimmed.is_empty() {
+            return Err(format!(
+                "invalid expires_at_utc in {}: empty string",
+                pins_path.display()
+            ));
+        }
+        let exp_utc = chrono::DateTime::parse_from_rfc3339(exp_trimmed)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+            .or_else(|| {
+                parse_strict_yyyy_mm_dd(exp_trimmed)
+                    .and_then(|d| d.and_hms_nano_opt(23, 59, 59, 999_999_999))
+                    .map(|ndt| Utc.from_utc_datetime(&ndt))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "invalid expires_at_utc {:?} in {}",
+                    exp_raw,
+                    pins_path.display()
+                )
+            })?;
+        if now_utc > exp_utc {
+            expired = true;
+        }
+    }
+
+    let mut dates = BTreeSet::new();
+    for entry in &parsed.pinned_dates {
+        let d = parse_strict_yyyy_mm_dd(entry).ok_or_else(|| {
+            format!(
+                "invalid pinned_dates entry {:?} in {}: expected YYYY-MM-DD",
+                entry,
+                pins_path.display()
+            )
+        })?;
+        dates.insert(d.format("%Y-%m-%d").to_string());
+    }
+
+    if expired {
+        return Ok(BTreeSet::new());
+    }
+    Ok(dates)
+}
+
 fn extract_date_from_name(name: &str) -> Option<NaiveDate> {
     // Matches exact `YYYY-MM-DD`, `YYYY-MM-DD.ext`, or `..._YYYY-MM-DD...` / `dt=YYYY-MM-DD`.
     let bytes = name.as_bytes();
@@ -1135,8 +1286,11 @@ fn extract_date_from_name(name: &str) -> Option<NaiveDate> {
     None
 }
 
-fn prune_dated_tree(root: &Path, cutoff: NaiveDate) -> u64 {
-    if !root.is_dir() {
+fn prune_dated_tree(root: &Path, cutoff: NaiveDate, pinned_dates: &BTreeSet<String>) -> u64 {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if !root_meta.file_type().is_dir() {
         return 0;
     }
     let mut removed = 0u64;
@@ -1145,10 +1299,18 @@ fn prune_dated_tree(root: &Path, cutoff: NaiveDate) -> u64 {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(d) = extract_date_from_name(&name) {
+            let ds = d.format("%Y-%m-%d").to_string();
+            if pinned_dates.contains(&ds) {
+                continue;
+            }
             if d < cutoff {
-                let ok = if path.is_dir() {
+                let ok = if ft.is_dir() {
                     fs::remove_dir_all(&path).is_ok()
                 } else {
                     fs::remove_file(&path).is_ok()
@@ -1159,8 +1321,8 @@ fn prune_dated_tree(root: &Path, cutoff: NaiveDate) -> u64 {
                 continue;
             }
         }
-        if path.is_dir() {
-            removed += prune_dated_tree(&path, cutoff);
+        if ft.is_dir() {
+            removed += prune_dated_tree(&path, cutoff, pinned_dates);
             // Clean up empty intermediate directories after pruning.
             if fs::read_dir(&path)
                 .map(|mut it| it.next().is_none())
@@ -1173,8 +1335,62 @@ fn prune_dated_tree(root: &Path, cutoff: NaiveDate) -> u64 {
     removed
 }
 
+const MAX_SCRATCH_SCAN_DEPTH: usize = 32;
+
+fn scan_scratch_subtree(
+    dir: &Path,
+    dir_meta: &fs::Metadata,
+    depth: usize,
+) -> (bool, Option<SystemTime>) {
+    let mut latest = dir_meta.modified().ok();
+    if depth > MAX_SCRATCH_SCAN_DEPTH {
+        return (true, latest);
+    }
+    let mut has_keep = false;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (true, latest);
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return (true, latest);
+        };
+        if entry.file_name() == ".keep" {
+            has_keep = true;
+        }
+        let child_path = entry.path();
+        let child_meta = match fs::symlink_metadata(&child_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return (true, latest),
+        };
+        if let Ok(m) = child_meta.modified() {
+            latest = Some(match latest {
+                Some(cur) if cur >= m => cur,
+                _ => m,
+            });
+        }
+        if child_meta.file_type().is_dir() {
+            let (child_keep, child_latest) =
+                scan_scratch_subtree(&child_path, &child_meta, depth + 1);
+            if child_keep {
+                has_keep = true;
+            }
+            if let Some(cm) = child_latest {
+                latest = Some(match latest {
+                    Some(cur) if cur >= cm => cur,
+                    _ => cm,
+                });
+            }
+        }
+    }
+    (has_keep, latest)
+}
+
 fn prune_scratch_dir(scratch_dir: &Path, max_age_days: u64) -> u64 {
-    if !scratch_dir.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(scratch_dir) else {
+        return 0;
+    };
+    if !root_meta.file_type().is_dir() {
         return 0;
     }
     let cutoff = SystemTime::now()
@@ -1185,20 +1401,33 @@ fn prune_scratch_dir(scratch_dir: &Path, max_age_days: u64) -> u64 {
         return 0;
     };
     for entry in entries.flatten() {
+        if entry.file_name() == ".keep" {
+            continue;
+        }
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if mtime < cutoff {
-            let ok = if path.is_dir() {
-                fs::remove_dir_all(&path).is_ok()
-            } else {
-                fs::remove_file(&path).is_ok()
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if fs::symlink_metadata(path.join(".keep")).is_ok() {
+                continue;
+            }
+            let (has_keep, latest_mtime) = scan_scratch_subtree(&path, &meta, 0);
+            if has_keep {
+                continue;
+            }
+            let Some(mtime) = latest_mtime else {
+                continue;
             };
-            if ok {
+            if mtime < cutoff && fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        } else {
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            if mtime < cutoff && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
@@ -1207,7 +1436,10 @@ fn prune_scratch_dir(scratch_dir: &Path, max_age_days: u64) -> u64 {
 }
 
 fn scan_tree_dates_and_bytes(root: &Path, dates: &mut BTreeSet<String>) -> u64 {
-    if !root.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if !root_meta.file_type().is_dir() {
         return 0;
     }
     let mut total = 0u64;
@@ -1216,14 +1448,21 @@ fn scan_tree_dates_and_bytes(root: &Path, dates: &mut BTreeSet<String>) -> u64 {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(d) = extract_date_from_name(&name) {
             dates.insert(d.format("%Y-%m-%d").to_string());
         }
-        if path.is_dir() {
+        if ft.is_dir() {
             total += scan_tree_dates_and_bytes(&path, dates);
-        } else if let Ok(m) = entry.metadata() {
-            total += m.len();
+        } else if ft.is_file() {
+            total += meta.len();
         }
     }
     total
@@ -1253,7 +1492,14 @@ fn ensure_canonical_compat_symlinks(hot_root: &Path) {
     }
 }
 
-fn write_canonical_manifest(canonical_root: &Path) -> Result<(), String> {
+static MANIFEST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_canonical_manifest(
+    canonical_root: &Path,
+    now_utc: chrono::DateTime<Utc>,
+) -> Result<(), String> {
+    let pinned_dates = load_active_pinned_dates_at(canonical_root, now_utc)?;
+
     let mut raw_dates = BTreeSet::new();
     let raw_bytes = scan_tree_dates_and_bytes(&canonical_root.join("raw"), &mut raw_dates);
 
@@ -1268,7 +1514,11 @@ fn write_canonical_manifest(canonical_root: &Path) -> Result<(), String> {
     if let Ok(entries) = fs::read_dir(canonical_root.join("meta")) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() && p.join("_SEALED").is_file() {
+            if p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir())
+                && p.join("_SEALED")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_file())
+            {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if NaiveDate::parse_from_str(&name, "%Y-%m-%d").is_ok() {
                     sealed_meta.insert(name);
@@ -1276,6 +1526,8 @@ fn write_canonical_manifest(canonical_root: &Path) -> Result<(), String> {
             }
         }
     }
+
+    let sorted_pinned: Vec<String> = pinned_dates.into_iter().collect();
 
     let manifest = serde_json::json!({
         "schema_version": "1",
@@ -1286,6 +1538,7 @@ fn write_canonical_manifest(canonical_root: &Path) -> Result<(), String> {
             "tape": RETENTION_TAPE_DAYS,
             "scratch": RETENTION_SCRATCH_DAYS,
         },
+        "pinned_dates": sorted_pinned,
         "raw": {
             "dates": raw_dates.into_iter().collect::<Vec<_>>(),
             "bytes": raw_bytes,
@@ -1301,12 +1554,27 @@ fn write_canonical_manifest(canonical_root: &Path) -> Result<(), String> {
         "sealed_meta": sealed_meta.into_iter().collect::<Vec<_>>(),
     });
 
-    let tmp = canonical_root.join(format!(".manifest.json.tmp.{}", std::process::id()));
+    fs::create_dir_all(canonical_root)
+        .map_err(|e| format!("create canonical_root {}: {e}", canonical_root.display()))?;
+    let seq = MANIFEST_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = canonical_root.join(format!(".manifest.json.tmp.{}.{seq}", std::process::id()));
     let body =
         serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
-    fs::write(&tmp, body).map_err(|e| format!("write manifest: {e}"))?;
-    fs::rename(&tmp, canonical_root.join("manifest.json"))
-        .map_err(|e| format!("rename manifest: {e}"))
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create manifest tmp {}: {e}", tmp.display()))?;
+        if let Err(e) = std::io::Write::write_all(&mut f, body.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("write manifest tmp {}: {e}", tmp.display()));
+        }
+    }
+    fs::rename(&tmp, canonical_root.join("manifest.json")).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename manifest: {e}")
+    })
 }
 
 fn merge_and_prune_canonical(
@@ -1317,6 +1585,7 @@ fn merge_and_prune_canonical(
     include_tape: bool,
     today_utc: NaiveDate,
 ) -> Result<String, String> {
+    let _canonical_lock = acquire_canonical_lock(hot_root)?;
     let canonical_root = hot_root.join(CANONICAL_DATASET_ID);
     let date_tag = start_utc
         .get(0..10)
@@ -1357,22 +1626,28 @@ fn merge_and_prune_canonical(
 
     ensure_canonical_compat_symlinks(hot_root);
 
+    let now_utc = chrono::DateTime::<Utc>::from(SystemTime::now());
+    let pinned_dates = load_active_pinned_dates_at(&canonical_root, now_utc)?;
+
     let pruned_raw = prune_dated_tree(
         &canonical_root.join("raw"),
         today_utc - ChronoDuration::days(RETENTION_RAW_DAYS),
+        &pinned_dates,
     );
     let pruned_parquet = prune_dated_tree(
         &canonical_root.join("parquet"),
         today_utc - ChronoDuration::days(RETENTION_PARQUET_DAYS),
+        &pinned_dates,
     );
     let pruned_tape = prune_dated_tree(
         &canonical_root.join("tape"),
         today_utc - ChronoDuration::days(RETENTION_TAPE_DAYS),
+        &pinned_dates,
     );
     let pruned_scratch = prune_scratch_dir(&hot_root.join("scratch"), RETENTION_SCRATCH_DAYS);
     let total_pruned = pruned_raw + pruned_parquet + pruned_tape + pruned_scratch;
 
-    write_canonical_manifest(&canonical_root)?;
+    write_canonical_manifest(&canonical_root, now_utc)?;
 
     let gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     Ok(format!(
@@ -1723,9 +1998,23 @@ mod tests {
         let fresh_scratch = hot.join("scratch/fresh");
         fs::create_dir_all(&stale_scratch).unwrap();
         fs::create_dir_all(&fresh_scratch).unwrap();
-        fs::write(stale_scratch.join("f"), b"stale").unwrap();
-        fs::write(fresh_scratch.join("f"), b"fresh").unwrap();
+        let stale_file = stale_scratch.join("f");
+        let fresh_file = fresh_scratch.join("f");
+        fs::write(&stale_file, b"stale").unwrap();
+        fs::write(&fresh_file, b"fresh").unwrap();
         let now = SystemTime::now();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_file)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(6 * 86_400))
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&fresh_file)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(4 * 86_400))
+            .unwrap();
         fs::File::open(&stale_scratch)
             .unwrap()
             .set_modified(now - Duration::from_secs(6 * 86_400))
@@ -1799,10 +2088,485 @@ mod tests {
         assert!(manifest_path.is_file());
         let manifest: Value =
             serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["schema_version"], "1");
         assert_eq!(manifest["retention_days"]["raw"], 7);
         assert_eq!(manifest["retention_days"]["parquet"], 14);
         assert_eq!(manifest["retention_days"]["tape"], 14);
         assert_eq!(manifest["retention_days"]["scratch"], 5);
+        assert_eq!(manifest["pinned_dates"], serde_json::json!([]));
+        assert!(hot.join(".canonical.lock").is_file());
+    }
+
+    #[test]
+    fn canonical_lock_is_exclusive_and_unlocks_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = acquire_canonical_lock(dir.path()).unwrap();
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".canonical.lock"))
+            .unwrap();
+        assert!(
+            rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .is_err(),
+            "second file description must observe active flock"
+        );
+        drop(guard);
+        assert!(
+            rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok(),
+            "flock must be explicitly unlocked on Drop"
+        );
+        let _ = rustix::fs::flock(&probe, rustix::fs::FlockOperation::Unlock);
+    }
+
+    #[test]
+    fn pins_json_protects_dated_trees_until_expiry_and_updates_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot = dir.path();
+        let canonical = hot.join("canonical");
+        let stage = hot.join("tmp/_stage_pins");
+
+        let pinned_old_raw = canonical.join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-11-15");
+        let unpinned_old_raw = canonical.join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-11-16");
+        let pinned_old_pq = canonical.join("parquet/2026-11-10");
+        let pinned_old_tape = canonical.join("tape/2026-11-10");
+        for d in [
+            &pinned_old_raw,
+            &unpinned_old_raw,
+            &pinned_old_pq,
+            &pinned_old_tape,
+        ] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("00.bin"), b"pinned-data").unwrap();
+        }
+
+        fs::create_dir_all(stage.join("raw/v2-multi-venue")).unwrap();
+        fs::create_dir_all(stage.join("meta")).unwrap();
+        fs::write(stage.join("meta/_SEALED"), "ok").unwrap();
+
+        let future_exp = (chrono::DateTime::<Utc>::from(SystemTime::now())
+            + ChronoDuration::hours(24))
+        .to_rfc3339();
+        fs::write(
+            canonical.join("pins.json"),
+            serde_json::json!({
+                "pinned_dates": ["2026-11-15", "2026-11-10", "2026-11-15"],
+                "expires_at_utc": future_exp,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        merge_and_prune_canonical(
+            hot,
+            &stage,
+            "2026-12-11T00:00:00+00:00",
+            false,
+            false,
+            today,
+        )
+        .unwrap();
+
+        assert!(
+            pinned_old_raw.is_dir(),
+            "active pin must protect >7d raw date"
+        );
+        assert!(
+            pinned_old_pq.is_dir(),
+            "active pin must protect >14d parquet date"
+        );
+        assert!(
+            pinned_old_tape.is_dir(),
+            "active pin must protect >14d tape date"
+        );
+        assert!(
+            !unpinned_old_raw.exists(),
+            "unpinned old raw date must still be pruned"
+        );
+
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(canonical.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["pinned_dates"],
+            serde_json::json!(["2026-11-10", "2026-11-15"])
+        );
+
+        // Once `expires_at_utc` is in the past, pins release and old trees are pruned.
+        let past_exp = (chrono::DateTime::<Utc>::from(SystemTime::now())
+            - ChronoDuration::hours(1))
+        .to_rfc3339();
+        fs::write(
+            canonical.join("pins.json"),
+            serde_json::json!({
+                "pinned_dates": ["2026-11-15", "2026-11-10"],
+                "expires_at_utc": past_exp,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        merge_and_prune_canonical(
+            hot,
+            &stage,
+            "2026-12-11T00:00:00+00:00",
+            false,
+            false,
+            today,
+        )
+        .unwrap();
+
+        assert!(
+            !pinned_old_raw.exists(),
+            "expired pins.json must allow pruning old raw date"
+        );
+        assert!(
+            !pinned_old_pq.exists(),
+            "expired pins.json must allow pruning old parquet date"
+        );
+        assert!(
+            !pinned_old_tape.exists(),
+            "expired pins.json must allow pruning old tape date"
+        );
+        let manifest_after: Value =
+            serde_json::from_str(&fs::read_to_string(canonical.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest_after["pinned_dates"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn corrupt_or_symlink_or_invalid_pins_json_fails_closed_without_pruning_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot = dir.path();
+        let canonical = hot.join("canonical");
+        let stage = hot.join("tmp/_stage_pins_failclosed");
+
+        let expired_raw = canonical.join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-11-01");
+        let expired_pq = canonical.join("parquet/2026-11-01");
+        let expired_tape = canonical.join("tape/2026-11-01");
+        for d in [&expired_raw, &expired_pq, &expired_tape] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("00.bin"), b"precious-pinned").unwrap();
+        }
+
+        // Seed a baseline valid manifest so we can prove failed runs never clobber it with `[]`.
+        let future_exp = (chrono::DateTime::<Utc>::from(SystemTime::now())
+            + ChronoDuration::hours(24))
+        .to_rfc3339();
+        let pins_path = canonical.join("pins.json");
+        fs::write(
+            &pins_path,
+            serde_json::json!({
+                "pinned_dates": ["2026-11-01"],
+                "expires_at_utc": future_exp,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let now_utc = chrono::DateTime::<Utc>::from(SystemTime::now());
+        write_canonical_manifest(&canonical, now_utc).unwrap();
+
+        let staged_raw = stage.join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-11");
+        fs::create_dir_all(&staged_raw).unwrap();
+        fs::write(staged_raw.join("00.bin"), b"fresh-staged").unwrap();
+        fs::create_dir_all(stage.join("meta")).unwrap();
+        fs::write(stage.join("meta/_SEALED"), "ok").unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+
+        // 1. Corrupt JSON syntax -> merges staged window, refuses to prune or overwrite manifest.
+        fs::write(&pins_path, "{broken-json").unwrap();
+        assert!(
+            merge_and_prune_canonical(
+                hot,
+                &stage,
+                "2026-12-11T00:00:00+00:00",
+                false,
+                false,
+                today
+            )
+            .is_err()
+        );
+        assert!(
+            canonical
+                .join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-11/00.bin")
+                .is_file(),
+            "staged files must still be merged inside lock before pin check"
+        );
+        assert!(expired_raw.is_dir() && expired_pq.is_dir() && expired_tape.is_dir());
+        assert!(write_canonical_manifest(&canonical, now_utc).is_err());
+
+        // 2. Invalid `expires_at_utc` (malformed string & empty string) -> fails closed.
+        for bad_exp in ["not-a-timestamp", "2026-02-30", ""] {
+            fs::write(
+                &pins_path,
+                serde_json::json!({
+                    "pinned_dates": ["2026-11-01"],
+                    "expires_at_utc": bad_exp,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(
+                merge_and_prune_canonical(
+                    hot,
+                    &stage,
+                    "2026-12-11T00:00:00+00:00",
+                    false,
+                    false,
+                    today,
+                )
+                .is_err(),
+                "invalid expires_at_utc {bad_exp:?} must fail closed"
+            );
+            assert!(expired_raw.is_dir() && expired_pq.is_dir() && expired_tape.is_dir());
+        }
+
+        // 3. Invalid date inside `pinned_dates` -> fails closed (never silently dropped).
+        fs::write(
+            &pins_path,
+            serde_json::json!({
+                "pinned_dates": ["2026-11-01", "bad-date"],
+                "expires_at_utc": future_exp,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            merge_and_prune_canonical(
+                hot,
+                &stage,
+                "2026-12-11T00:00:00+00:00",
+                false,
+                false,
+                today
+            )
+            .is_err()
+        );
+        assert!(expired_raw.is_dir() && expired_pq.is_dir() && expired_tape.is_dir());
+
+        // 4. `pins.json` replaced by a symlink -> fails closed.
+        #[cfg(unix)]
+        {
+            let external_pins = hot.join("external_pins.json");
+            fs::write(
+                &external_pins,
+                serde_json::json!({ "pinned_dates": ["2026-11-01"] }).to_string(),
+            )
+            .unwrap();
+            fs::remove_file(&pins_path).unwrap();
+            std::os::unix::fs::symlink(&external_pins, &pins_path).unwrap();
+            assert!(
+                merge_and_prune_canonical(
+                    hot,
+                    &stage,
+                    "2026-12-11T00:00:00+00:00",
+                    false,
+                    false,
+                    today,
+                )
+                .is_err(),
+                "symlink pins.json must fail closed"
+            );
+            assert!(expired_raw.is_dir() && expired_pq.is_dir() && expired_tape.is_dir());
+        }
+
+        // Baseline manifest `pinned_dates` remained intact across every rejected run.
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(canonical.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["pinned_dates"], serde_json::json!(["2026-11-01"]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_scratch_subtree_fails_closed_on_excessive_depth_and_read_dir_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+
+        // 1. Subtree exceeding depth 32 (34 nested subdirectories, all backdated 10d) -> retained.
+        let deep_top = scratch.join("deep_tree");
+        let mut cur = deep_top.clone();
+        let mut nested_dirs = vec![cur.clone()];
+        for idx in 0..34 {
+            cur = cur.join(format!("d{idx}"));
+            nested_dirs.push(cur.clone());
+        }
+        fs::create_dir_all(&cur).unwrap();
+        let deep_leaf = cur.join("old.bin");
+        fs::write(&deep_leaf, b"old").unwrap();
+        backdate_path_nofollow(&deep_leaf, 10);
+        for d in nested_dirs.iter().rev() {
+            backdate_path_nofollow(d, 10);
+        }
+
+        // 2. Subtree with an unreadable directory (`read_dir` fails) -> retained.
+        let locked_top = scratch.join("unreadable_tree");
+        let locked_child = locked_top.join("inner");
+        fs::create_dir_all(&locked_child).unwrap();
+        let inner_file = locked_child.join("secret.bin");
+        fs::write(&inner_file, b"keep").unwrap();
+        backdate_path_nofollow(&inner_file, 10);
+        fs::set_permissions(&locked_child, fs::Permissions::from_mode(0o000)).unwrap();
+        backdate_path_nofollow(&locked_child, 10);
+        backdate_path_nofollow(&locked_top, 10);
+
+        let meta_locked = fs::symlink_metadata(&locked_child).unwrap();
+        let read_dir_failed = fs::read_dir(&locked_child).is_err();
+        if read_dir_failed {
+            let (keep_on_err, _) = scan_scratch_subtree(&locked_child, &meta_locked, 0);
+            assert!(
+                keep_on_err,
+                "read_dir failure must fail closed with has_keep = true"
+            );
+        }
+
+        let removed = prune_scratch_dir(&scratch, RETENTION_SCRATCH_DAYS);
+        // Restore permissions immediately so tempdir cleanup always succeeds.
+        fs::set_permissions(&locked_child, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(removed, 0);
+        assert!(
+            deep_top.is_dir() && deep_leaf.is_file(),
+            "depth > 32 subtree must be retained"
+        );
+        if read_dir_failed {
+            assert!(
+                locked_top.is_dir() && inner_file.is_file(),
+                "unreadable subtree must be retained"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn backdate_path_nofollow(path: &Path, age_days: u64) {
+        let target_time = SystemTime::now() - Duration::from_secs(age_days * 86_400);
+        let dur = target_time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let ts = rustix::fs::Timespec {
+            tv_sec: dur.as_secs() as _,
+            tv_nsec: dur.subsec_nanos() as _,
+        };
+        let times = rustix::fs::Timestamps {
+            last_access: ts,
+            last_modification: ts,
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &times,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_scratch_and_dated_trees_respect_nested_mtime_keep_markers_and_never_traverse_symlinks()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        let external = dir.path().join("external_precious");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let precious_file = external.join("2026-10-01_secret.bin");
+        fs::write(&precious_file, b"do-not-delete").unwrap();
+        backdate_path_nofollow(&precious_file, 30);
+        backdate_path_nofollow(&external, 30);
+
+        // 1. Top-level `.keep` file (10d old) -> must survive.
+        let top_keep = scratch.join(".keep");
+        fs::write(&top_keep, b"").unwrap();
+        backdate_path_nofollow(&top_keep, 10);
+
+        // 2. Top-level subdir with `.keep` inside (10d old) -> must survive.
+        let kept_subdir = scratch.join("kept_exp");
+        fs::create_dir_all(&kept_subdir).unwrap();
+        let inner_keep = kept_subdir.join(".keep");
+        let inner_old = kept_subdir.join("old.log");
+        fs::write(&inner_keep, b"").unwrap();
+        fs::write(&inner_old, b"log").unwrap();
+        backdate_path_nofollow(&inner_keep, 10);
+        backdate_path_nofollow(&inner_old, 10);
+        backdate_path_nofollow(&kept_subdir, 10);
+
+        // 3. Top-level subdir whose own dir mtime is 10d old, but nested child file was just updated -> must survive.
+        let active_nested_dir = scratch.join("active_sweep");
+        let nested_sub = active_nested_dir.join("round_2");
+        fs::create_dir_all(&nested_sub).unwrap();
+        let fresh_leaf = nested_sub.join("metrics.json");
+        fs::write(&fresh_leaf, b"{}").unwrap();
+        backdate_path_nofollow(&nested_sub, 10);
+        backdate_path_nofollow(&active_nested_dir, 10);
+        // `fresh_leaf` retains current mtime (< 5d).
+
+        // 4. Genuinely stale subdir (10d old across dir and all inner files) -> must be pruned.
+        let dead_dir = scratch.join("dead_sweep");
+        fs::create_dir_all(&dead_dir).unwrap();
+        let dead_leaf = dead_dir.join("out.txt");
+        fs::write(&dead_leaf, b"dead").unwrap();
+        backdate_path_nofollow(&dead_leaf, 10);
+        backdate_path_nofollow(&dead_dir, 10);
+
+        // 5. Expired top-level symlink pointing to `external_precious` -> only symlink removed, target untouched.
+        let scratch_link = scratch.join("link_to_external");
+        std::os::unix::fs::symlink(&external, &scratch_link).unwrap();
+        backdate_path_nofollow(&scratch_link, 10);
+
+        let removed = prune_scratch_dir(&scratch, RETENTION_SCRATCH_DAYS);
+        assert_eq!(
+            removed, 2,
+            "only dead_sweep and link_to_external should be removed"
+        );
+        assert!(top_keep.exists(), "top-level .keep must survive");
+        assert!(kept_subdir.is_dir(), "subdir with .keep must survive");
+        assert!(
+            active_nested_dir.is_dir() && fresh_leaf.is_file(),
+            "subdir with recently updated nested file must survive"
+        );
+        assert!(!dead_dir.exists(), "stale subdir must be pruned");
+        assert!(
+            scratch_link.symlink_metadata().is_err(),
+            "expired top-level scratch symlink itself must be unlinked"
+        );
+        assert!(
+            precious_file.is_file(),
+            "symlink target directory and files must never be deleted"
+        );
+
+        // 6. `prune_dated_tree` & `scan_tree_dates_and_bytes` must never follow symlinks either.
+        let raw_tree = dir.path().join("canonical/raw");
+        fs::create_dir_all(&raw_tree).unwrap();
+        let undated_escape = raw_tree.join("escape_link");
+        let dated_escape = raw_tree.join("2026-10-01");
+        std::os::unix::fs::symlink(&external, &undated_escape).unwrap();
+        std::os::unix::fs::symlink(&external, &dated_escape).unwrap();
+
+        let mut scanned_dates = BTreeSet::new();
+        let scanned_bytes = scan_tree_dates_and_bytes(&raw_tree, &mut scanned_dates);
+        assert_eq!(scanned_bytes, 0, "symlinks must not be traversed for bytes");
+        assert!(
+            scanned_dates.is_empty(),
+            "symlinks must not inject target dates into manifest"
+        );
+
+        let cutoff = NaiveDate::from_ymd_opt(2026, 12, 05).unwrap();
+        let pruned = prune_dated_tree(&raw_tree, cutoff, &BTreeSet::new());
+        assert_eq!(pruned, 1, "expired dated symlink itself should be unlinked");
+        assert!(dated_escape.symlink_metadata().is_err());
+        assert!(
+            undated_escape.symlink_metadata().is_ok(),
+            "undated symlink is neither followed nor unlinked"
+        );
+        assert!(
+            precious_file.is_file(),
+            "external target must remain untouched after dated tree prune"
+        );
     }
 
     #[test]

@@ -1255,6 +1255,7 @@ mod tests {
                 demo_hint: None,
                 source_url: None,
                 source_label: None,
+                read_only: false,
                 status: cruise::CruiseProposalStatus::Pending,
                 created_at: model::now(),
                 decided_at: None,
@@ -1347,6 +1348,7 @@ mod tests {
                 demo_hint: None,
                 source_url: None,
                 source_label: None,
+                read_only: false,
                 status: cruise::CruiseProposalStatus::Pending,
                 created_at: model::now(),
                 decided_at: None,
@@ -1637,7 +1639,7 @@ mod tests {
         assert_eq!(status, 200);
         assert!(nodes.get("active_count").is_some() || nodes.get("nodes").is_some());
 
-        // 2. POST /v1/tasks submits a queued task
+        // 2. POST /v1/tasks submits a queued task (and forwards read_only: true end-to-end)
         let submit_body = json!({
             "prompt": "验证远程提交",
             "title": "验证远程提交",
@@ -1647,7 +1649,26 @@ mod tests {
         .to_string();
         let (status, submitted) = http_call("POST", "/v1/tasks", Some(&submit_body));
         assert_eq!(status, 200);
+        assert_eq!(submitted["read_only"], false);
         let task_ref = submitted["task_ref"].as_str().unwrap().to_owned();
+
+        let ro_submit_body = json!({
+            "prompt": "验证远程只读巡检提案提交",
+            "title": "验证只读透传",
+            "workspace": dir.path().to_string_lossy(),
+            "provider": "pi",
+            "read_only": true
+        })
+        .to_string();
+        let (ro_status, ro_submitted) = http_call("POST", "/v1/tasks", Some(&ro_submit_body));
+        assert_eq!(ro_status, 200);
+        assert_eq!(ro_submitted["read_only"], true);
+        let ro_task_ref = ro_submitted["task_ref"].as_str().unwrap();
+        let ro_row = store.get_task(ro_task_ref).unwrap().unwrap();
+        assert!(crate::engine::tmux_runner::is_read_only_task(
+            Some(&store),
+            &ro_row
+        ));
 
         // 3. GET /v1/tasks/{ref}/pane succeeds for existing task and 404s for missing
         let (status, pane) = http_call("GET", &format!("/v1/tasks/{task_ref}/pane?lines=40"), None);

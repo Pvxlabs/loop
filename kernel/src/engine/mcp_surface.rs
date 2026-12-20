@@ -713,7 +713,19 @@ impl Surface {
         }
         let mut raw_model = optional_str(arguments, "model")?;
         let mut raw_effort = optional_str(arguments, "effort")?;
-        let routing_decision = if is_auto {
+        let inherited_continue_provider = if continue_session && is_auto {
+            if prompt.trim().is_empty() {
+                return Err("PROMPT_REQUIRED".into());
+            }
+            match (parent_task_id.as_deref(), parent_row.as_ref()) {
+                (_, Some(parent)) => Some(parent.provider.clone()),
+                (None, None) => return Err("CONTINUE_SESSION_REQUIRES_PARENT".into()),
+                (Some(_), None) => return Err("PARENT_TASK_NOT_FOUND".into()),
+            }
+        } else {
+            None
+        };
+        let routing_decision = if is_auto && inherited_continue_provider.is_none() {
             let decision = self.supervisor_harness().route_task(RouteRequest {
                 prompt: prompt.to_owned(),
                 workspace: Some(resolution.workspace.clone()),
@@ -736,9 +748,8 @@ impl Surface {
         } else {
             None
         };
-        let provider = routing_decision
-            .as_ref()
-            .map(|d| d.provider.clone())
+        let provider = inherited_continue_provider
+            .or_else(|| routing_decision.as_ref().map(|d| d.provider.clone()))
             .unwrap_or(raw_provider);
         let encoded_model =
             model::encode_model_effort(raw_model.as_deref(), raw_effort.as_deref())?;
@@ -3167,6 +3178,78 @@ esac
     }
 
     #[test]
+    fn surface_continue_session_auto_provider_inherits_parent_model_and_enforces_firewall() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("auto_continue_fw.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let surface = Surface::new(Arc::clone(&store)).without_exec_socket();
+
+        let parent = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "agy",
+                    "model": "claude-opus-5-5-high",
+                    "effort": "medium",
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "初审 store.rs L1150-L1210",
+                    "execution_mode": "tmux",
+                    "capsule_id": "none",
+                    "read_only": true
+                }),
+            )
+            .unwrap();
+        let parent_ref = parent["task_ref"].as_str().unwrap().to_owned();
+        store.request_cancel(&parent_ref).unwrap();
+
+        // Omitting both `provider` (defaults to "auto") and `model` while passing `effort: "high"`
+        // must inherit `agy` + `claude-opus-5-5-high@high` + `read_only: true` instead of rerouting.
+        let continued = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "复核修复切片",
+                    "parent_task_id": parent_ref,
+                    "continue_session": true,
+                    "effort": "high",
+                    "execution_mode": "tmux"
+                }),
+            )
+            .unwrap();
+        assert_eq!(continued["provider"], "agy");
+        assert_eq!(continued["model"], "claude-opus-5-5-high");
+        assert_eq!(continued["effort"], "high");
+        assert_eq!(continued["read_only"], true);
+
+        // Once `routing-policy.json` revokes `claude-opus-5-5`, an omitted-model `auto` continue
+        // must fail with `MODEL_ROUTING_POLICY_INVALID` instead of silently switching to Helium/Pi.
+        let mut policy = crate::engine::routing_policy::RoutingPolicy::default();
+        policy
+            .providers
+            .get_mut("agy")
+            .unwrap()
+            .allowed_models
+            .retain(|m| !m.contains("claude-opus-5-5"));
+        policy.audit_policy.model = "gemini-4-carbon-high".into();
+        crate::engine::routing_policy::save_for_db(&db, policy).unwrap();
+
+        let err = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "workspace": dir.path().to_string_lossy(),
+                    "prompt": "策略吊销后省略 provider/model 续接",
+                    "parent_task_id": parent_ref,
+                    "continue_session": true,
+                    "execution_mode": "tmux"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err, "MODEL_ROUTING_POLICY_INVALID");
+    }
+
+    #[test]
     fn read_only_mode_firewall_blocks_write_tools_and_allows_read_tools() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("ro_firewall.sqlite3");
@@ -3800,7 +3883,16 @@ esac
         )
         .unwrap();
         assert_eq!(expand_resp["result"]["isError"], false);
-        assert_eq!(expand_resp["result"]["structuredContent"]["items"].as_array().map(Vec::len), Some(2)); assert_eq!(expand_resp["result"]["structuredContent"]["expanded_memory_ids"], json!([entry.id]));
+        assert_eq!(
+            expand_resp["result"]["structuredContent"]["items"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            expand_resp["result"]["structuredContent"]["expanded_memory_ids"],
+            json!([entry.id])
+        );
 
         let cruise_resp = handle(
             &surface,

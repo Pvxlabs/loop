@@ -531,4 +531,58 @@ final class LoopCoreTests: XCTestCase {
         XCTAssertEqual(events[0].title, "Cruise 新提案 · Loop 开发")
         XCTAssertEqual(events[0].subtitle, "新增桌面通知")
     }
+
+    func testCruiseProposalInferReadOnlyFailsClosedOnReadOnlyMarkers() throws {
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "全程只读，不要执行 git commit"
+            )
+        )
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "不修改文件、不提交代码"
+            )
+        )
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "架构演进",
+                actionPrompt: "禁止修改任何文件"
+            )
+        )
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "\(CruiseProposal.readOnlyMarker)\n核查最近 git commit 与提交代码历史"
+            )
+        )
+        XCTAssertFalse(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "收敛补丁并执行 git commit"
+            )
+        )
+
+        // Even if an older server payload explicitly serialized `"read_only": false`,
+        // decoding fails closed to `true` when read-only markers are present.
+        let payload = """
+        {
+          "id": "crp_neg_git_commit",
+          "capsule_id": "loop-dev",
+          "capsule_name": "Loop 开发",
+          "title": "只读复核",
+          "proposal_type": "架构演进",
+          "why_now": "复核边界",
+          "action_prompt": "全程只读，不要执行 git commit",
+          "read_only": false,
+          "status": "pending",
+          "created_at": "2026-12-20T02:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try decoder.decode(CruiseProposal.self, from: payload)
+        XCTAssertTrue(decoded.readOnly)
+    }
 }

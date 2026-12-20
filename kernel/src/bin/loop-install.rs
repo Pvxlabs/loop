@@ -8,10 +8,18 @@ mod command;
 struct Native;
 impl System for Native {
     fn groups(&mut self, name: &str, gid: u32) -> Result<Vec<u32>> {
-        let name = std::ffi::CString::new(name).map_err(|_| "ACCOUNT_INVALID")?;
-        nix::unistd::getgrouplist(&name, nix::unistd::Gid::from_raw(gid))
-            .map(|v| v.iter().map(|g| g.as_raw()).collect())
-            .map_err(|e| e.to_string())
+        #[cfg(target_os = "linux")]
+        {
+            let name = std::ffi::CString::new(name).map_err(|_| "ACCOUNT_INVALID")?;
+            nix::unistd::getgrouplist(&name, nix::unistd::Gid::from_raw(gid))
+                .map(|v| v.iter().map(|g| g.as_raw()).collect())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (name, gid);
+            Err("LINUX_INSTALL_HOST_REQUIRED".into())
+        }
     }
     fn non_login(&mut self, name: &str) -> Result<bool> {
         let a = nix::unistd::User::from_name(name)

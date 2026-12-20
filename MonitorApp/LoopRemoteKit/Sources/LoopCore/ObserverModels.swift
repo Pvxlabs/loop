@@ -1238,10 +1238,36 @@ public struct CruiseProposal: Codable, Identifiable, Sendable, Equatable {
     public let demoHint: String?
     public let sourceUrl: String?
     public let sourceLabel: String?
+    public let readOnly: Bool
     public let status: String
     public let createdAt: String
     public let decidedAt: String?
     public let dismissReason: String?
+
+    public static let readOnlyMarker = "[LOOP_READONLY]"
+    public static let criticReadOnlyHeader = "[Independent Read-Only Critic Audit"
+
+    public static func inferReadOnly(proposalType: String?, actionPrompt: String) -> Bool {
+        if actionPrompt.contains(Self.readOnlyMarker)
+            || actionPrompt.contains(Self.criticReadOnlyHeader) {
+            return true
+        }
+        if let pt = proposalType?.trimmingCharacters(in: .whitespacesAndNewlines),
+           pt == "运维巡检" || pt == "外部预警" {
+            return true
+        }
+        let readOnlyMarkers = [
+            "不要修改任何文件",
+            "不修改文件",
+            "不要改代码",
+            "不改代码",
+            "全程只读",
+            "禁止创建或修改",
+            "不执行任何删除",
+            "禁止修改任何文件",
+        ]
+        return readOnlyMarkers.contains { actionPrompt.contains($0) }
+    }
 
     public init(
         id: String,
@@ -1255,6 +1281,7 @@ public struct CruiseProposal: Codable, Identifiable, Sendable, Equatable {
         demoHint: String? = nil,
         sourceUrl: String? = nil,
         sourceLabel: String? = nil,
+        readOnly: Bool? = nil,
         status: String = "pending",
         createdAt: String = "",
         decidedAt: String? = nil,
@@ -1271,10 +1298,39 @@ public struct CruiseProposal: Codable, Identifiable, Sendable, Equatable {
         self.demoHint = demoHint
         self.sourceUrl = sourceUrl
         self.sourceLabel = sourceLabel
+        self.readOnly = readOnly ?? Self.inferReadOnly(proposalType: proposalType, actionPrompt: actionPrompt)
         self.status = status
         self.createdAt = createdAt
         self.decidedAt = decidedAt
         self.dismissReason = dismissReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, capsuleId, capsuleName, title, proposalType, impact, whyNow, actionPrompt
+        case demoHint, sourceUrl, sourceLabel, readOnly, status, createdAt, decidedAt, dismissReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        capsuleId = try c.decode(String.self, forKey: .capsuleId)
+        capsuleName = try c.decode(String.self, forKey: .capsuleName)
+        title = try c.decode(String.self, forKey: .title)
+        let decodedType = try c.decodeIfPresent(String.self, forKey: .proposalType)
+        proposalType = decodedType
+        impact = try c.decodeIfPresent(String.self, forKey: .impact)
+        whyNow = try c.decode(String.self, forKey: .whyNow)
+        let decodedPrompt = try c.decode(String.self, forKey: .actionPrompt)
+        actionPrompt = decodedPrompt
+        demoHint = try c.decodeIfPresent(String.self, forKey: .demoHint)
+        sourceUrl = try c.decodeIfPresent(String.self, forKey: .sourceUrl)
+        sourceLabel = try c.decodeIfPresent(String.self, forKey: .sourceLabel)
+        readOnly = (try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false)
+            || Self.inferReadOnly(proposalType: decodedType, actionPrompt: decodedPrompt)
+        status = try c.decode(String.self, forKey: .status)
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        decidedAt = try c.decodeIfPresent(String.self, forKey: .decidedAt)
+        dismissReason = try c.decodeIfPresent(String.self, forKey: .dismissReason)
     }
 
     /// Validated external HTTP(S) URL for Outer Loop proposals.

@@ -11,10 +11,11 @@
 use crate::engine::{Result, model};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
@@ -24,7 +25,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 pub const POLICY_SCHEMA_VERSION: &str = "1";
 pub const POLICY_FILE_NAME: &str = "routing-policy.json";
@@ -32,12 +33,14 @@ const POLICY_LOCK_FILE_NAME: &str = ".routing-policy.lock";
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static POLICY_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static POLICY_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     exists: bool,
     modified: Option<SystemTime>,
     len: u64,
+    content_fingerprint: [u8; 32],
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -49,36 +52,45 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn from_meta(meta: Option<&fs::Metadata>) -> Self {
-        match meta {
-            Some(m) => Self {
-                exists: true,
-                modified: m.modified().ok(),
-                len: m.len(),
-                #[cfg(unix)]
-                dev: m.dev(),
-                #[cfg(unix)]
-                ino: m.ino(),
-                #[cfg(unix)]
-                ctime: m.ctime(),
-                #[cfg(unix)]
-                ctime_nsec: m.ctime_nsec(),
-            },
-            None => Self {
-                exists: false,
-                modified: None,
-                len: 0,
-                #[cfg(unix)]
-                dev: 0,
-                #[cfg(unix)]
-                ino: 0,
-                #[cfg(unix)]
-                ctime: 0,
-                #[cfg(unix)]
-                ctime_nsec: 0,
-            },
+    fn missing() -> Self {
+        Self {
+            exists: false,
+            modified: None,
+            len: 0,
+            content_fingerprint: [0u8; 32],
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime: 0,
+            #[cfg(unix)]
+            ctime_nsec: 0,
         }
     }
+
+    fn from_meta_with_fingerprint(meta: &fs::Metadata, content_fingerprint: [u8; 32]) -> Self {
+        Self {
+            exists: true,
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            content_fingerprint,
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+/// Cryptographic SHA-256 content fingerprint used to defeat same-inode /
+/// same-timestamp-granularity / same-length replacement collisions in `POLICY_CACHE`.
+fn content_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -90,12 +102,18 @@ struct CachedPolicy {
 
 static POLICY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPolicy>>> = OnceLock::new();
 
-fn cache_lock() -> &'static Mutex<HashMap<PathBuf, CachedPolicy>> {
-    POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn cache_lock() -> MutexGuard<'static, HashMap<PathBuf, CachedPolicy>> {
+    POLICY_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
-fn write_mutex() -> &'static Mutex<()> {
-    POLICY_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+fn write_mutex_lock() -> MutexGuard<'static, ()> {
+    POLICY_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 struct PolicyWriteGuard {
@@ -103,10 +121,14 @@ struct PolicyWriteGuard {
     _mutex: MutexGuard<'static, ()>,
 }
 
+impl Drop for PolicyWriteGuard {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self._flock, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 fn acquire_policy_write_lock(dir: &Path) -> Result<PolicyWriteGuard> {
-    let mutex = write_mutex()
-        .lock()
-        .map_err(|_| "ROUTING_POLICY_LOCK_POISONED".to_owned())?;
+    let mutex = write_mutex_lock();
     fs::create_dir_all(dir).map_err(|e| format!("ROUTING_POLICY_DIR_CREATE:{e}"))?;
     #[cfg(unix)]
     {
@@ -507,6 +529,13 @@ pub fn model_matches_allowed(provider: &str, allowed: &str, candidate: &str) -> 
     false
 }
 
+pub fn strip_pi_provider_prefix(model_id: &str) -> &str {
+    model_id
+        .strip_prefix("opencode-go/")
+        .or_else(|| model_id.strip_prefix("google-ai-ultra/"))
+        .unwrap_or(model_id)
+}
+
 pub fn targets_match_identity(
     target_provider: &str,
     target_model: &str,
@@ -532,9 +561,7 @@ pub fn targets_match_identity(
         return true;
     }
     if tp == "pi" {
-        let tm_bare = tm.strip_prefix("opencode-go/").unwrap_or(&tm);
-        let cm_bare = cm.strip_prefix("opencode-go/").unwrap_or(&cm);
-        return tm_bare == cm_bare;
+        return strip_pi_provider_prefix(&tm) == strip_pi_provider_prefix(&cm);
     }
     if tp == "agy" {
         return strip_agy_effort_suffix(&tm) == strip_agy_effort_suffix(&cm);
@@ -745,6 +772,47 @@ impl RoutingPolicy {
         Ok(())
     }
 
+    /// Authoritative post-inheritance submission firewall checking model allowlists,
+    /// CLI-default fallback restrictions (including effort-only `@high` encodings),
+    /// and `audit_policy.read_only` enforcement.
+    pub fn validate_submission_with_mode(
+        &self,
+        provider: &str,
+        raw_model: Option<&str>,
+        read_only: bool,
+        require_explicit_when_cli_default_disallowed: bool,
+    ) -> Result<()> {
+        self.validate_submission(provider, raw_model)?;
+        let prov = provider.trim().to_ascii_lowercase();
+        let (base_opt, _) = model::split_model_effort(raw_model);
+        match base_opt {
+            None => {
+                if require_explicit_when_cli_default_disallowed
+                    && self
+                        .providers
+                        .get(&prov)
+                        .is_some_and(|cfg| !cfg.allow_cli_default)
+                {
+                    return Err("MODEL_ROUTING_POLICY_INVALID".into());
+                }
+            }
+            Some(base) => {
+                if self.audit_policy.read_only
+                    && targets_match_identity(
+                        &self.audit_policy.provider,
+                        &self.audit_policy.model,
+                        &prov,
+                        base,
+                    )
+                    && !read_only
+                {
+                    return Err("MODEL_ROUTING_POLICY_INVALID".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn default_model_for(&self, provider: &str) -> Option<&str> {
         let prov = provider.trim().to_ascii_lowercase();
         self.providers
@@ -815,8 +883,8 @@ pub fn policy_path(dir: &Path) -> PathBuf {
 }
 
 fn fallback_last_good(path: &Path) -> RoutingPolicy {
-    if let Ok(guard) = cache_lock().lock()
-        && let Some(entry) = guard.get(path)
+    let guard = cache_lock();
+    if let Some(entry) = guard.get(path)
         && let Some(good) = entry.last_good.as_ref()
     {
         return good.clone();
@@ -824,40 +892,84 @@ fn fallback_last_good(path: &Path) -> RoutingPolicy {
     RoutingPolicy::default()
 }
 
-/// Hot-load `routing-policy.json` from `dir` using `(dev, ino, ctime_nsec, mtime, len, exists)`
-/// caching so steady-state checks cost a single `stat()` (~1µs) while external file edits take
-/// effect immediately. Never renames or mutates files on the read path; on transient mid-write or
-/// invalid external edits, retains `last_good` without pinning the bad stamp.
+fn commit_cache_if_fresh(path: &Path, gen_before: u64, entry: CachedPolicy) -> bool {
+    let mut guard = cache_lock();
+    if POLICY_CACHE_GEN.load(Ordering::SeqCst) != gen_before {
+        return false;
+    }
+    guard.insert(path.to_path_buf(), entry);
+    true
+}
+
+fn invalidate_stamp_if_fresh(path: &Path, gen_before: u64, fallback: RoutingPolicy) -> bool {
+    let mut guard = cache_lock();
+    if POLICY_CACHE_GEN.load(Ordering::SeqCst) != gen_before {
+        return false;
+    }
+    if let Some(entry) = guard.get_mut(path) {
+        // Invalidate stamp so future reads re-probe once an external editor finishes writing.
+        entry.stamp = None;
+        entry.active = fallback;
+    }
+    true
+}
+
+/// Hot-load `routing-policy.json` from `dir` using a single fd (`open` -> `fstat` -> read bytes)
+/// plus a SHA-256 content fingerprint (`POLICY_CACHE` keyed by dev/ino/ctime/mtime/len/sha256).
+/// Never renames or mutates files on the read path; on transient mid-write or invalid external
+/// edits, retains `last_good` without pinning the bad stamp. Cache backfills are generation-guarded
+/// so a stale read can never roll back a newer concurrent write.
 pub fn load_policy(dir: &Path) -> RoutingPolicy {
     let path = policy_path(dir);
-    let meta = fs::metadata(&path).ok();
-    let stamp = FileStamp::from_meta(meta.as_ref());
+    let gen_before = POLICY_CACHE_GEN.load(Ordering::SeqCst);
 
-    if let Ok(guard) = cache_lock().lock()
-        && let Some(hit) = guard.get(&path)
-        && hit.stamp.as_ref() == Some(&stamp)
-    {
-        return hit.active.clone();
-    }
-
-    if !stamp.exists {
-        let default_policy = RoutingPolicy::default();
-        if let Ok(mut guard) = cache_lock().lock() {
-            let prev_good = guard.get(&path).and_then(|e| e.last_good.clone());
-            guard.insert(
-                path,
+    let opened = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(_) => {
+            let default_policy = RoutingPolicy::default();
+            let prev_good = cache_lock().get(&path).and_then(|e| e.last_good.clone());
+            commit_cache_if_fresh(
+                &path,
+                gen_before,
                 CachedPolicy {
-                    stamp: Some(stamp),
+                    stamp: Some(FileStamp::missing()),
                     active: default_policy.clone(),
                     last_good: prev_good,
                 },
             );
+            return default_policy;
         }
-        return default_policy;
+    };
+
+    let meta = match opened.metadata() {
+        Ok(meta) => meta,
+        Err(_) => {
+            let fallback = fallback_last_good(&path);
+            invalidate_stamp_if_fresh(&path, gen_before, fallback.clone());
+            return fallback;
+        }
+    };
+
+    let mut bytes = Vec::new();
+    let mut file = opened;
+    if file.read_to_end(&mut bytes).is_err() {
+        let fallback = fallback_last_good(&path);
+        invalidate_stamp_if_fresh(&path, gen_before, fallback.clone());
+        return fallback;
+    }
+    let stamp = FileStamp::from_meta_with_fingerprint(&meta, content_fingerprint(&bytes));
+
+    {
+        let guard = cache_lock();
+        if let Some(hit) = guard.get(&path)
+            && hit.stamp.as_ref() == Some(&stamp)
+        {
+            return hit.active.clone();
+        }
     }
 
-    let valid_opt = fs::read_to_string(&path).ok().and_then(|raw| {
-        let mut parsed = serde_json::from_str::<RoutingPolicy>(&raw).ok()?;
+    let valid_opt = std::str::from_utf8(&bytes).ok().and_then(|raw| {
+        let mut parsed = serde_json::from_str::<RoutingPolicy>(raw).ok()?;
         parsed.normalize();
         parsed.validate().ok()?;
         Some(parsed)
@@ -865,27 +977,20 @@ pub fn load_policy(dir: &Path) -> RoutingPolicy {
 
     match valid_opt {
         Some(valid) => {
-            if let Ok(mut guard) = cache_lock().lock() {
-                guard.insert(
-                    path,
-                    CachedPolicy {
-                        stamp: Some(stamp),
-                        active: valid.clone(),
-                        last_good: Some(valid.clone()),
-                    },
-                );
-            }
+            commit_cache_if_fresh(
+                &path,
+                gen_before,
+                CachedPolicy {
+                    stamp: Some(stamp),
+                    active: valid.clone(),
+                    last_good: Some(valid.clone()),
+                },
+            );
             valid
         }
         None => {
             let fallback = fallback_last_good(&path);
-            if let Ok(mut guard) = cache_lock().lock()
-                && let Some(entry) = guard.get_mut(&path)
-            {
-                // Invalidate stamp so future reads re-probe once an external editor finishes writing.
-                entry.stamp = None;
-                entry.active = fallback.clone();
-            }
+            invalidate_stamp_if_fresh(&path, gen_before, fallback.clone());
             fallback
         }
     }
@@ -959,17 +1064,53 @@ fn incoming_wins_lww(inc: &RoutingPolicy, local: &RoutingPolicy) -> bool {
     }
 }
 
-fn read_valid_disk_policy(path: &Path) -> Option<RoutingPolicy> {
-    let raw = fs::read_to_string(path).ok()?;
-    let mut parsed = serde_json::from_str::<RoutingPolicy>(&raw).ok()?;
+#[derive(Clone, Debug, PartialEq)]
+enum DiskPolicyState {
+    Missing,
+    Valid(RoutingPolicy),
+    Invalid(String),
+}
+
+fn read_valid_disk_policy(path: &Path) -> DiskPolicyState {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DiskPolicyState::Missing,
+        Err(err) => return DiskPolicyState::Invalid(err.to_string()),
+    };
+    let mut parsed = match serde_json::from_str::<RoutingPolicy>(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => return DiskPolicyState::Invalid(err.to_string()),
+    };
     parsed.normalize();
-    parsed.validate().ok()?;
-    Some(parsed)
+    if let Err(err) = parsed.validate() {
+        return DiskPolicyState::Invalid(err);
+    }
+    DiskPolicyState::Valid(parsed)
+}
+
+/// Read, normalize, and validate the on-disk policy for sync snapshots so half-written or
+/// malformed JSON is never sent to peers.
+pub fn read_valid_policy_snapshot(dir: &Path) -> Option<String> {
+    match read_valid_disk_policy(&policy_path(dir)) {
+        DiskPolicyState::Valid(policy) => serde_json::to_string_pretty(&policy).ok(),
+        DiskPolicyState::Missing | DiskPolicyState::Invalid(_) => None,
+    }
 }
 
 /// Normalize, validate, stamp server-authoritative monotonic `updated_at` under cross-process lock,
 /// and atomically persist `routing-policy.json`.
-pub fn save_policy(dir: &Path, mut policy: RoutingPolicy) -> Result<RoutingPolicy> {
+pub fn save_policy(dir: &Path, policy: RoutingPolicy) -> Result<RoutingPolicy> {
+    save_policy_cas(dir, policy, None)
+}
+
+/// Same as `save_policy`, with an optional optimistic-lock precondition: when
+/// `expected_updated_at` is `Some`, the on-disk `updated_at` must match or the write is rejected
+/// with `ROUTING_POLICY_CONFLICT` without mutating the file or cache.
+pub fn save_policy_cas(
+    dir: &Path,
+    mut policy: RoutingPolicy,
+    expected_updated_at: Option<&str>,
+) -> Result<RoutingPolicy> {
     let _lock = acquire_policy_write_lock(dir)?;
     // Ignore client-supplied `updated_at` on authoritative local writes so malformed or future
     // client timestamps can never poison LWW convergence.
@@ -978,9 +1119,15 @@ pub fn save_policy(dir: &Path, mut policy: RoutingPolicy) -> Result<RoutingPolic
     policy.validate()?;
 
     let path = policy_path(dir);
-    let prev_updated = read_valid_disk_policy(&path)
-        .map(|p| p.updated_at)
-        .unwrap_or_default();
+    let prev_updated = match read_valid_disk_policy(&path) {
+        DiskPolicyState::Valid(previous) => previous.updated_at,
+        DiskPolicyState::Missing | DiskPolicyState::Invalid(_) => String::new(),
+    };
+    if let Some(expected) = expected_updated_at
+        && prev_updated != expected
+    {
+        return Err("ROUTING_POLICY_CONFLICT".into());
+    }
     policy.updated_at = advance_timestamp_after(&prev_updated);
     validate_merge_timestamp(&policy.updated_at)?;
     policy.validate()?;
@@ -999,7 +1146,15 @@ fn merge_policy_locked(
 ) -> Result<Option<RoutingPolicy>> {
     let _lock = acquire_policy_write_lock(dir)?;
     let path = policy_path(dir);
-    let local_opt = read_valid_disk_policy(&path);
+    let local_state = read_valid_disk_policy(&path);
+    if let DiskPolicyState::Invalid(_) = local_state {
+        return Err("ROUTING_POLICY_INVALID".into());
+    }
+    let local_opt = match local_state {
+        DiskPolicyState::Valid(policy) => Some(policy),
+        DiskPolicyState::Missing => None,
+        DiskPolicyState::Invalid(_) => unreachable!(),
+    };
 
     let (chosen, should_write) = match (local_opt, incoming_opt) {
         (Some(local), Some(inc)) => {
@@ -1066,13 +1221,37 @@ fn write_policy_atomic_locked(dir: &Path, policy: &RoutingPolicy) -> Result<()> 
         std::process::id()
     ));
     {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("ROUTING_POLICY_TMP_CREATE:{e}"))?;
-        f.write_all(encoded.as_bytes())
-            .map_err(|e| format!("ROUTING_POLICY_TMP_WRITE:{e}"))?;
-        f.write_all(b"\n")
-            .map_err(|e| format!("ROUTING_POLICY_TMP_WRITE:{e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("ROUTING_POLICY_TMP_SYNC:{e}"))?;
+        #[cfg(unix)]
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("ROUTING_POLICY_TMP_CREATE:{e}"))?;
+        #[cfg(not(unix))]
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("ROUTING_POLICY_TMP_CREATE:{e}"))?;
+        #[cfg(unix)]
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("ROUTING_POLICY_TMP_CHMOD:{e}")
+            })?;
+        f.write_all(encoded.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("ROUTING_POLICY_TMP_WRITE:{e}")
+        })?;
+        f.write_all(b"\n").map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("ROUTING_POLICY_TMP_WRITE:{e}")
+        })?;
+        f.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("ROUTING_POLICY_TMP_SYNC:{e}")
+        })?;
     }
     fs::rename(&tmp, &path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -1084,16 +1263,15 @@ fn write_policy_atomic_locked(dir: &Path, policy: &RoutingPolicy) -> Result<()> 
 
     // Invalidate `stamp` rather than stat-ing post-rename so a concurrent writer can never pin
     // its metadata onto an older policy snapshot, while updating `last_good` immediately.
-    if let Ok(mut guard) = cache_lock().lock() {
-        guard.insert(
-            path,
-            CachedPolicy {
-                stamp: None,
-                active: policy.clone(),
-                last_good: Some(policy.clone()),
-            },
-        );
-    }
+    POLICY_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
+    cache_lock().insert(
+        path,
+        CachedPolicy {
+            stamp: None,
+            active: policy.clone(),
+            last_good: Some(policy.clone()),
+        },
+    );
     Ok(())
 }
 
@@ -1305,5 +1483,260 @@ mod tests {
                 .unwrap();
         let parsed_future: RoutingPolicy = serde_json::from_str(&after_future).unwrap();
         assert_eq!(parsed_future.quota_thresholds.opencode_5h_l0_min_pct, 20.0);
+    }
+
+    #[test]
+    fn stale_load_backfill_is_rejected_after_policy_generation_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = policy_path(dir.path());
+        let mut older = RoutingPolicy::default();
+        older.updated_at = "2026-12-19T10:00:00.000Z".into();
+        older.quota_thresholds.opencode_5h_l0_min_pct = 11.0;
+        let mut newer = older.clone();
+        newer.updated_at = "2026-12-19T11:00:00.000Z".into();
+        newer.quota_thresholds.opencode_5h_l0_min_pct = 22.0;
+        {
+            let _lock = acquire_policy_write_lock(dir.path()).unwrap();
+            write_policy_atomic_locked(dir.path(), &older).unwrap();
+        }
+        let gen_before = POLICY_CACHE_GEN.load(Ordering::SeqCst);
+        // Simulate a concurrent writer landing while a reader still holds `older`.
+        {
+            let _lock = acquire_policy_write_lock(dir.path()).unwrap();
+            write_policy_atomic_locked(dir.path(), &newer).unwrap();
+        }
+        assert_ne!(POLICY_CACHE_GEN.load(Ordering::SeqCst), gen_before);
+        let committed = commit_cache_if_fresh(
+            &path,
+            gen_before,
+            CachedPolicy {
+                stamp: None,
+                active: older.clone(),
+                last_good: Some(older.clone()),
+            },
+        );
+        assert!(!committed);
+        // Truncated disk must fall back to the newer `last_good`, not the stale read.
+        fs::write(&path, "{\"schema_version\": \"1\"").unwrap();
+        let fallback = load_policy(dir.path());
+        assert_eq!(fallback.quota_thresholds.opencode_5h_l0_min_pct, 22.0);
+    }
+
+    #[test]
+    fn equal_length_replacement_reloads_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = policy_path(dir.path());
+        let mut first = RoutingPolicy::default();
+        first.updated_at = "2026-12-19T10:00:00.000Z".into();
+        first.quota_thresholds.opencode_5h_l0_min_pct = 15.0;
+        let mut second = first.clone();
+        second.quota_thresholds.opencode_5h_l0_min_pct = 29.5;
+        let first_json = serde_json::to_string_pretty(&first).unwrap();
+        let second_json = serde_json::to_string_pretty(&second).unwrap();
+        assert_eq!(first_json.len(), second_json.len());
+        assert_ne!(first_json, second_json);
+        fs::write(&path, &first_json).unwrap();
+        assert_eq!(
+            load_policy(dir.path())
+                .quota_thresholds
+                .opencode_5h_l0_min_pct,
+            15.0
+        );
+        fs::write(&path, &second_json).unwrap();
+        assert_eq!(
+            load_policy(dir.path())
+                .quota_thresholds
+                .opencode_5h_l0_min_pct,
+            29.5
+        );
+    }
+
+    #[test]
+    fn save_policy_cas_conflicts_on_stale_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let baseline = save_policy(dir.path(), RoutingPolicy::default()).unwrap();
+        let mut first = baseline.clone();
+        first.quota_thresholds.opencode_5h_l0_min_pct = 21.0;
+        let first_saved = save_policy_cas(dir.path(), first, Some(&baseline.updated_at)).unwrap();
+        assert_ne!(first_saved.updated_at, baseline.updated_at);
+        let mut second = baseline.clone();
+        second.quota_thresholds.opencode_5h_l0_min_pct = 33.0;
+        let err = save_policy_cas(dir.path(), second, Some(&baseline.updated_at)).unwrap_err();
+        assert_eq!(err, "ROUTING_POLICY_CONFLICT");
+        assert_eq!(
+            load_policy(dir.path())
+                .quota_thresholds
+                .opencode_5h_l0_min_pct,
+            21.0
+        );
+    }
+
+    #[test]
+    fn truncated_json_merge_is_rejected_and_read_path_never_renames_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = save_policy(dir.path(), RoutingPolicy::default()).unwrap();
+        let path = policy_path(dir.path());
+        let truncated = "{\"schema_version\": \"1\", \"tiers\": {";
+        fs::write(&path, truncated).unwrap();
+        let mut incoming = saved.clone();
+        incoming.quota_thresholds.opencode_5h_l0_min_pct = 30.0;
+        let result =
+            merge_policy_lww_in_dir(dir.path(), &serde_json::to_string(&incoming).unwrap());
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), truncated);
+        let fallback = load_policy(dir.path());
+        assert_eq!(fallback.quota_thresholds.opencode_5h_l0_min_pct, 15.0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), truncated);
+        let corrupt: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert!(corrupt.is_empty());
+    }
+
+    #[test]
+    fn validate_submission_with_mode_enforces_audit_readonly_and_effort_only_cli_default() {
+        let mut policy = RoutingPolicy::default();
+        policy.providers.get_mut("agy").unwrap().allow_cli_default = false;
+
+        // Audit model (`claude-opus-5-5-high`) requires `read_only = true` when `audit_policy.read_only` is set.
+        assert_eq!(
+            policy
+                .validate_submission_with_mode(
+                    "agy",
+                    Some("claude-opus-5-5-high@high"),
+                    false,
+                    true
+                )
+                .unwrap_err(),
+            "MODEL_ROUTING_POLICY_INVALID"
+        );
+        assert!(
+            policy
+                .validate_submission_with_mode("agy", Some("claude-opus-5-5-high@high"), true, true)
+                .is_ok()
+        );
+
+        // Effort-only `@high` (base model omitted) must NOT bypass `allow_cli_default = false`.
+        assert_eq!(
+            policy
+                .validate_submission_with_mode("agy", Some("@high"), true, true)
+                .unwrap_err(),
+            "MODEL_ROUTING_POLICY_INVALID"
+        );
+    }
+
+    #[test]
+    fn sha256_fingerprint_lock_drop_unix_0600_and_pi_prefix_matching() {
+        let fp_a = content_fingerprint(b"alpha");
+        let fp_b = content_fingerprint(b"beta");
+        assert_eq!(fp_a.len(), 32);
+        assert_ne!(fp_a, fp_b);
+
+        // `targets_match_identity` strips both `opencode-go/` and `google-ai-ultra/` for `pi`.
+        assert!(targets_match_identity(
+            "pi",
+            "opencode-go/deepseek-v4.1-flash",
+            "pi",
+            "deepseek-v4.1-flash@high"
+        ));
+        assert!(targets_match_identity(
+            "pi",
+            "google-ai-ultra/gemini-4-neon",
+            "pi",
+            "gemini-4-neon"
+        ));
+        assert!(targets_match_identity(
+            "pi",
+            "gemini-4-neon",
+            "pi",
+            "google-ai-ultra/gemini-4-neon@high"
+        ));
+        assert!(!targets_match_identity(
+            "pi",
+            "google-ai-ultra/gemini-4-neon",
+            "agy",
+            "gemini-4-neon"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let guard = acquire_policy_write_lock(dir.path()).unwrap();
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.path().join(POLICY_LOCK_FILE_NAME))
+                .unwrap();
+            assert!(
+                rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                    .is_err()
+            );
+            drop(guard);
+            assert!(
+                rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                    .is_ok()
+            );
+            let _ = rustix::fs::flock(&probe, rustix::fs::FlockOperation::Unlock);
+        }
+
+        save_policy(dir.path(), RoutingPolicy::default()).unwrap();
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(policy_path(dir.path())).unwrap().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "saved routing-policy.json must have 0o600 mode"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_rejects_tmp_symlink_collision_and_recovers_from_poisoned_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("precious_victim.txt");
+        fs::write(&victim, "do-not-overwrite").unwrap();
+
+        #[cfg(unix)]
+        {
+            // Hold the in-process + flock write lock so `ATOMIC_TMP_SEQ` cannot advance concurrently.
+            let _guard = acquire_policy_write_lock(dir.path()).unwrap();
+            let predicted_seq = ATOMIC_TMP_SEQ.load(Ordering::Relaxed);
+            let colliding_tmp = dir.path().join(format!(
+                ".{POLICY_FILE_NAME}.tmp.{}.{predicted_seq}",
+                std::process::id()
+            ));
+            std::os::unix::fs::symlink(&victim, &colliding_tmp).unwrap();
+            let err =
+                write_policy_atomic_locked(dir.path(), &RoutingPolicy::default()).unwrap_err();
+            assert!(
+                err.starts_with("ROUTING_POLICY_TMP_CREATE:"),
+                "expected create_new(true) rejection, got {err}"
+            );
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-overwrite");
+        }
+
+        // Poison both `POLICY_WRITE_LOCK` and `POLICY_CACHE` and prove subsequent reads/writes recover.
+        let _ = std::thread::spawn(|| {
+            let _w = write_mutex_lock();
+            panic!("intentional write lock poison");
+        })
+        .join();
+        let _ = std::thread::spawn(|| {
+            let _c = cache_lock();
+            panic!("intentional cache lock poison");
+        })
+        .join();
+
+        let mut policy = RoutingPolicy::default();
+        policy.quota_thresholds.opencode_5h_l0_min_pct = 19.25;
+        let saved = save_policy(dir.path(), policy).unwrap();
+        assert_eq!(saved.quota_thresholds.opencode_5h_l0_min_pct, 19.25);
+        assert_eq!(
+            load_policy(dir.path())
+                .quota_thresholds
+                .opencode_5h_l0_min_pct,
+            19.25
+        );
     }
 }

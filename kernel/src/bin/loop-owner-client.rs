@@ -59,10 +59,21 @@ fn request(endpoint: &Path, database: &str, frame: &[u8]) -> Result<Value, &'sta
     {
         return Err("OWNER_ENDPOINT_UNTRUSTED");
     }
+    fn read_owner_peer_uid(socket: &UnixStream) -> Result<u32, &'static str> {
+        #[cfg(target_os = "linux")]
+        {
+            rustix::net::sockopt::socket_peercred(socket)
+                .map(|c| c.uid.as_raw())
+                .map_err(|_| "OWNER_PEER_UNTRUSTED")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = socket;
+            Err("LINUX_AUTHORITY_IPC_REQUIRED")
+        }
+    }
     let mut socket = UnixStream::connect(endpoint).map_err(|_| "OWNER_UNAVAILABLE")?;
-    let peer =
-        rustix::net::sockopt::socket_peercred(&socket).map_err(|_| "OWNER_PEER_UNTRUSTED")?;
-    if peer.uid.as_raw() != owner_uid {
+    if read_owner_peer_uid(&socket)? != owner_uid {
         return Err("OWNER_PEER_UNTRUSTED");
     }
     let timeout = Some(Duration::from_secs(90));

@@ -6,7 +6,7 @@ use crate::{ProtocolRequest, authority_state::State, execution_core as core};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -44,6 +44,31 @@ pub(crate) fn clock() -> i64 {
     let clock = rustix::time::ClockId::Boottime;
     let t = rustix::time::clock_gettime(clock);
     t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+}
+
+pub(crate) fn boot_id() -> Result<String> {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.bootsessionuuid"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err("BOOT_ID_UNAVAILABLE".into());
+        }
+        let value = String::from_utf8(out.stdout)
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_owned();
+        if value.is_empty() {
+            return Err("BOOT_ID_UNAVAILABLE".into());
+        }
+        Ok(value)
+    }
 }
 
 const SCHEMA: &str = "
@@ -179,8 +204,7 @@ impl Store {
         }
         // Complete fallible initialization before moving either resource into
         // the struct: partially initialized struct temporaries drop in reverse.
-        let boot =
-            fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?;
+        let boot = boot_id()?;
         let store = Self {
             conn,
             path,
@@ -755,7 +779,7 @@ mod writer_lock_regression {
         // Match the production state contract regardless of the runner's umask
         // or a platform temp-directory symlink. Keep the writer-lock assertions.
         let directory = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
         let path = directory.path().canonicalize().unwrap();

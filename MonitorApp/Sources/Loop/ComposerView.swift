@@ -86,22 +86,28 @@ struct ComposerDraftRestore: Equatable {
     let attachments: [ComposerAttachment]
     let capsuleID: String?
     let workspace: String?
+    let readOnly: Bool
 
     init(
         id: UUID = UUID(),
         text: String,
         attachments: [ComposerAttachment] = [],
         capsuleID: String? = nil,
-        workspace: String? = nil
+        workspace: String? = nil,
+        readOnly: Bool = false
     ) {
         self.id = id
         self.text = text
         self.attachments = attachments
         self.capsuleID = capsuleID
         self.workspace = workspace
+        self.readOnly = readOnly
     }
 
     var hasExplicitBinding: Bool {
+        if readOnly {
+            return true
+        }
         if let capsuleID = capsuleID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !capsuleID.isEmpty,
            capsuleID.caseInsensitiveCompare("auto") != .orderedSame {
@@ -444,7 +450,7 @@ struct TaskComposerCard: View {
                             appendPickedAttachments()
                         }
                         readOnlyTogglePill
-                        if !dispatch.readOnlyMode {
+                        if !dispatch.effectiveNewTaskReadOnly {
                             isolationModePill
                         }
 
@@ -497,30 +503,32 @@ struct TaskComposerCard: View {
     }
 
     private var readOnlyTogglePill: some View {
-        Button {
+        let isReadOnly = dispatch.effectiveNewTaskReadOnly
+        return Button {
+            guard !dispatch.boundAdoptedDraftReadOnly else { return }
             withAnimation(.easeOut(duration: 0.14)) {
                 dispatch.readOnlyMode.toggle()
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: dispatch.readOnlyMode ? "eye.fill" : "eye")
+                Image(systemName: isReadOnly ? "eye.fill" : "eye")
                     .font(.system(size: 10.5, weight: .medium))
                 Text("只读")
                     .font(DS.Font.micro)
             }
-            .foregroundStyle(dispatch.readOnlyMode ? DS.Palette.accent : DS.Palette.textSecondary)
+            .foregroundStyle(isReadOnly ? DS.Palette.accent : DS.Palette.textSecondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(
                 Capsule().fill(
-                    dispatch.readOnlyMode
+                    isReadOnly
                         ? DS.Palette.accent.opacity(0.12)
                         : DS.Palette.surfaceSecondary
                 )
             )
             .overlay(
                 Capsule().strokeBorder(
-                    dispatch.readOnlyMode
+                    isReadOnly
                         ? DS.Palette.accent.opacity(0.38)
                         : DS.Palette.border.opacity(0.8),
                     lineWidth: 1
@@ -958,13 +966,22 @@ struct TaskComposerCard: View {
         attachments = restored.attachments
         if restored.hasExplicitBinding {
             hasBoundAdoptedDraft = true
-            if let capsuleID = restored.capsuleID?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !capsuleID.isEmpty {
-                dispatch.selectedCapsuleID = capsuleID
-            }
-            if let workspace = restored.workspace {
-                dispatch.selectedProject = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            let resolvedCapsuleID: String = {
+                if let capsuleID = restored.capsuleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !capsuleID.isEmpty {
+                    return capsuleID
+                }
+                return dispatch.selectedCapsuleID
+            }()
+            let resolvedWorkspace = restored.workspace?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? dispatch.selectedProject
+            dispatch.restoreNewTaskSubmissionBinding(
+                NewTaskSubmissionBinding(
+                    capsuleID: resolvedCapsuleID,
+                    workspace: resolvedWorkspace,
+                    readOnly: restored.readOnly
+                )
+            )
         }
     }
 
@@ -1090,8 +1107,7 @@ struct TaskComposerCard: View {
             } else {
                 isSubmissionInFlight = false
                 if isNewTask, let submittedBinding {
-                    dispatch.selectedCapsuleID = submittedBinding.capsuleID
-                    dispatch.selectedProject = submittedBinding.workspace
+                    dispatch.restoreNewTaskSubmissionBinding(submittedBinding)
                     activeAdoptedDraft = previousAdoptedDraft
                     hasBoundAdoptedDraft = hadBoundAdoptedDraft
                 }

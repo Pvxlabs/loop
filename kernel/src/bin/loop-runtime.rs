@@ -164,10 +164,23 @@ fn main() -> Result<(), String> {
     }
     let listener = UnixListener::bind(&endpoint).map_err(|e| e.to_string())?;
     fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o660)).map_err(|e| e.to_string())?;
+    fn read_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<u32, String> {
+        #[cfg(target_os = "linux")]
+        {
+            rustix::net::sockopt::socket_peercred(stream)
+                .map(|c| c.uid.as_raw())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = stream;
+            Err("LINUX_AUTHORITY_IPC_REQUIRED".into())
+        }
+    }
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(|e| e.to_string())?;
-        if peer.uid.as_raw() != caller_uid && Some(peer.uid.as_raw()) != transport_uid {
+        let peer_uid = read_peer_uid(&stream)?;
+        if peer_uid != caller_uid && Some(peer_uid) != transport_uid {
             continue;
         }
         let timeout = Some(Duration::from_secs(5));
@@ -176,7 +189,7 @@ fn main() -> Result<(), String> {
             .and_then(|_| stream.set_write_timeout(timeout))
             .map_err(|e| e.to_string())?;
         let mut frame = Vec::new();
-        let transport_peer = Some(peer.uid.as_raw()) == transport_uid;
+        let transport_peer = Some(peer_uid) == transport_uid;
         let read_limit = if transport_peer {
             loop_decision_kernel::native_transport::MAX_PROVIDER_EVIDENCE_FRAME_BYTES
         } else {
@@ -200,9 +213,9 @@ fn main() -> Result<(), String> {
                 if let Some(op) = req.operation.strip_prefix("business.") {
                     let policy = policy.as_ref().ok_or("BUSINESS_POLICY_REQUIRED")?;
                     let transport = loop_decision_kernel::business::transport_operation(op);
-                    if (transport && Some(peer.uid.as_raw()) != transport_uid) || (!transport && peer.uid.as_raw() != caller_uid && Some(peer.uid.as_raw()) != transport_uid) { return Err("PEER_ROLE_DENIED".into()); }
+                    if (transport && Some(peer_uid) != transport_uid) || (!transport && peer_uid != caller_uid && Some(peer_uid) != transport_uid) { return Err("PEER_ROLE_DENIED".into()); }
                     // Transport receipt reads remain scoped to its authenticated UID.
-                    let role = if transport || (op == "read_receipt" && Some(peer.uid.as_raw()) == transport_uid && transport_uid != Some(caller_uid)) { Role::Transport } else { Role::Api };
+                    let role = if transport || (op == "read_receipt" && Some(peer_uid) == transport_uid && transport_uid != Some(caller_uid)) { Role::Transport } else { Role::Api };
                     return store.business(role, policy, op, &request_id, &req.payload);
                 }
                 match req.operation.as_str() {

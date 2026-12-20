@@ -405,7 +405,16 @@ pub fn append_entry(
     task_ref: Option<&str>,
     text: &str,
 ) -> Result<MemoryEntry> {
-    append_entry_with_meta(root, project, bucket, host, task_ref, text, None, Vec::new())
+    append_entry_with_meta(
+        root,
+        project,
+        bucket,
+        host,
+        task_ref,
+        text,
+        None,
+        Vec::new(),
+    )
 }
 
 /// Append a deduplicated entry with optional V2 `summary` and `paths` globs.
@@ -648,7 +657,11 @@ pub fn soft_invalidate_entry(
     };
     let now = model::now();
     mutate_entry_by_id(root, target_id, |entry| {
-        if entry.invalidated_at.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if entry
+            .invalidated_at
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
             entry.invalidated_at = Some(now.clone());
         }
         entry.superseded_by = Some(final_reason.clone());
@@ -691,7 +704,22 @@ pub fn infer_path_globs_from_text(text: &str) -> Vec<String> {
         c.is_whitespace()
             || matches!(
                 c,
-                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '，' | '；' | '。' | '：'
+                '`' | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '，'
+                    | '；'
+                    | '。'
+                    | '：'
             )
     }) {
         let mut tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | ':' | '/'));
@@ -712,9 +740,10 @@ pub fn infer_path_globs_from_text(text: &str) -> Vec<String> {
         {
             continue;
         }
-        if !tok.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '*' | '?')
-        }) {
+        if !tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '*' | '?'))
+        {
             continue;
         }
         let segs: Vec<&str> = tok.split('/').filter(|s| !s.is_empty()).collect();
@@ -735,7 +764,11 @@ pub fn infer_path_globs_from_text(text: &str) -> Vec<String> {
         }
         let candidate = if raw_tok.ends_with('/') && !has_known_ext && !has_glob {
             format!("{tok}/**")
-        } else if has_known_root && !has_known_ext && !has_glob && segs.last().is_some_and(|s| !s.contains('.')) {
+        } else if has_known_root
+            && !has_known_ext
+            && !has_glob
+            && segs.last().is_some_and(|s| !s.contains('.'))
+        {
             format!("{tok}/**")
         } else {
             tok.to_owned()
@@ -846,7 +879,10 @@ pub fn self_heal_v2_entries(root: &Path, projects: &[String]) -> Result<SelfHeal
             } else {
                 preamble
             };
-            write_atomic(&root.join(rel), &format_markdown_document(&header, &entries))?;
+            write_atomic(
+                &root.join(rel),
+                &format_markdown_document(&header, &entries),
+            )?;
         }
     }
     Ok(report)
@@ -1125,9 +1161,7 @@ fn collect_ranked_entries_from_files_v2(
 
     let mut all: Vec<MemoryEntry> = by_id
         .into_values()
-        .filter(|e| {
-            (include_deleted || !e.deleted) && (include_invalidated || !e.is_invalidated())
-        })
+        .filter(|e| (include_deleted || !e.deleted) && (include_invalidated || !e.is_invalidated()))
         .collect();
 
     let raw_query = query.unwrap_or("");
@@ -1649,7 +1683,15 @@ pub fn inject_memory_into_prompt_with_capsule(
     max_chars: usize,
 ) -> String {
     inject_memory_into_prompt_with_capsule_for_provider(
-        root, project, workspace, capsule, bare_mode, known_workspaces, prompt, max_chars, None,
+        root,
+        project,
+        workspace,
+        capsule,
+        bare_mode,
+        known_workspaces,
+        prompt,
+        max_chars,
+        None,
     )
 }
 
@@ -1666,7 +1708,16 @@ pub fn inject_memory_into_prompt_with_capsule_for_provider(
     provider: Option<&str>,
 ) -> String {
     compose_capsule_prompt_v2(
-        root, project, workspace, capsule, bare_mode, known_workspaces, prompt, max_chars, provider, false,
+        root,
+        project,
+        workspace,
+        capsule,
+        bare_mode,
+        known_workspaces,
+        prompt,
+        max_chars,
+        provider,
+        false,
     )
     .effective_prompt
 }
@@ -1816,7 +1867,10 @@ where
             } else {
                 preamble
             };
-            write_atomic(&root.join(rel), &format_markdown_document(&header, &entries))?;
+            write_atomic(
+                &root.join(rel),
+                &format_markdown_document(&header, &entries),
+            )?;
         }
     }
     Ok(total_touched)
@@ -1824,11 +1878,7 @@ where
 
 /// Bi-temporally invalidate outdated active entries by ID (`invalidated_at` + `superseded_by`),
 /// keeping them auditable on disk while removing them from active prompt indices.
-pub fn invalidate_entries_by_id(
-    root: &Path,
-    ids: &[String],
-    superseded_by: &str,
-) -> Result<usize> {
+pub fn invalidate_entries_by_id(root: &Path, ids: &[String], superseded_by: &str) -> Result<usize> {
     if ids.is_empty() || !root.exists() {
         return Ok(0);
     }
@@ -1846,7 +1896,11 @@ pub fn invalidate_entries_by_id(
         if !targets.contains(&entry.id) {
             return false;
         }
-        if entry.invalidated_at.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if entry
+            .invalidated_at
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
             entry.invalidated_at = Some(now.clone());
         }
         if !clean_sup.is_empty() {
@@ -2987,9 +3041,10 @@ where
         let bucket = resolve_bucket(&item.bucket).unwrap_or("decisions");
         if !opts.dry_run {
             let target = (scope_label != "global").then_some(scope_label.as_str());
-            let merged_id = append_entry(&opts.memory_root, target, bucket, &host_label, None, &text)
-                .map(|e| e.id)
-                .unwrap_or_default();
+            let merged_id =
+                append_entry(&opts.memory_root, target, bucket, &host_label, None, &text)
+                    .map(|e| e.id)
+                    .unwrap_or_default();
             for id in &valid_ids {
                 let _ = mutate_entry_by_id(&opts.memory_root, id, |entry| {
                     entry.deleted = true;
@@ -4342,8 +4397,7 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
         local_snapshot.insert(format!("__capsule_ledger__/{filename}"), content);
     }
     let policy_dir = crate::engine::routing_policy::policy_dir_for_memory_root(root);
-    if let Ok(raw_policy) =
-        fs::read_to_string(crate::engine::routing_policy::policy_path(&policy_dir))
+    if let Some(raw_policy) = crate::engine::routing_policy::read_valid_policy_snapshot(&policy_dir)
     {
         local_snapshot.insert(ROUTING_POLICY_SYNC_KEY.to_owned(), raw_policy);
     }
@@ -4411,7 +4465,10 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
             )?;
         }
         if !remote_ledgers.is_empty() {
-            let _ = crate::engine::capsules::merge_capsule_ledger_map_locked(&cap_root, &remote_ledgers);
+            let _ = crate::engine::capsules::merge_capsule_ledger_map_locked(
+                &cap_root,
+                &remote_ledgers,
+            );
         }
         if let Some(ref raw_policy) = remote_routing_policy {
             let _ = crate::engine::routing_policy::merge_policy_lww_in_dir(&policy_dir, raw_policy);
@@ -5037,7 +5094,10 @@ fn format_markdown_document(preamble: &str, entries: &[MemoryEntry]) -> String {
         if let Some(ref sum) = entry.summary
             && !sum.trim().is_empty()
         {
-            extras.push_str(&format!(" summary=\"{}\"", escape_marker_quoted(sum.trim())));
+            extras.push_str(&format!(
+                " summary=\"{}\"",
+                escape_marker_quoted(sum.trim())
+            ));
         }
         if !entry.paths.is_empty() {
             extras.push_str(&format!(
@@ -5069,13 +5129,7 @@ fn format_markdown_document(preamble: &str, entries: &[MemoryEntry]) -> String {
         }
         out.push_str(&format!(
             "<!-- loop-mem:id={} ts={} updated_at={} host={} task={} bucket={}{} -->\n",
-            entry.id,
-            entry.timestamp,
-            updated_part,
-            entry.host,
-            task_part,
-            entry.bucket,
-            extras
+            entry.id, entry.timestamp, updated_part, entry.host, task_part, entry.bucket, extras
         ));
         out.push_str(&format!(
             "- **[{day} · {}]** {}\n\n",
@@ -5117,7 +5171,10 @@ fn relevance_score_with_context(
         }
     }
     score += i64::from(entry.utility.clamp(-10, 50)) * 6;
-    if entry.exposures >= UNEXPANDED_EXPOSURE_DECAY_THRESHOLD && entry.expansions == 0 && !entry.is_falsified() {
+    if entry.exposures >= UNEXPANDED_EXPOSURE_DECAY_THRESHOLD
+        && entry.expansions == 0
+        && !entry.is_falsified()
+    {
         score -= 18;
     }
     score
@@ -6942,13 +6999,21 @@ mod tests {
             Some("agy"),
             false,
         );
-        assert!(composed.effective_prompt.contains(MEMORY_INDEX_HEADER_PREFIX));
+        assert!(
+            composed
+                .effective_prompt
+                .contains(MEMORY_INDEX_HEADER_PREFIX)
+        );
         assert!(
             composed
                 .effective_prompt
                 .contains("SQLite WAL IMMEDIATE 事务锁规范")
         );
-        assert!(!composed.effective_prompt.contains(&"补充背景细节".repeat(10)));
+        assert!(
+            !composed
+                .effective_prompt
+                .contains(&"补充背景细节".repeat(10))
+        );
         assert!(composed.effective_prompt.contains("[FALSIFIED"));
         assert!(!composed.effective_prompt.contains("旧路由方案"));
         // Provider=agy omits pi-only loop-pi-kit line!
@@ -7030,24 +7095,50 @@ mod tests {
 
         // 1. Long entry without explicit summary or paths, mentioning repo-relative paths.
         let long_text = "在 kernel/src/engine/store.rs 与 MonitorApp/Sources/Loop/MemoryView.swift 中落地双时态软失效与效用反馈闭环，确保读写锁严格串行化不丢数据";
-        let e_heal = append_entry(&mem_root, Some("loop"), "decisions", "imac", Some("tsk_h1"), long_text).unwrap();
+        let e_heal = append_entry(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_h1"),
+            long_text,
+        )
+        .unwrap();
         assert!(e_heal.summary.is_none());
         assert!(e_heal.paths.is_empty());
 
         // 2. Chronically ignored unexpanded entry (exposures >= 20, expansions == 0, utility == 0).
-        let e_ignored = append_entry(&mem_root, Some("loop"), "research", "p620", None, "长期未被展开过的低相关探索笔记").unwrap();
+        let e_ignored = append_entry(
+            &mem_root,
+            Some("loop"),
+            "research",
+            "p620",
+            None,
+            "长期未被展开过的低相关探索笔记",
+        )
+        .unwrap();
         mutate_entry_by_id(&mem_root, &e_ignored.id, |e| {
             e.exposures = 22;
             e.expansions = 0;
             e.utility = 0;
-        }).unwrap();
+        })
+        .unwrap();
 
         // 3. [FALSIFIED] entry with high exposures must NEVER be decayed by self-heal.
-        let e_falsified = append_entry(&mem_root, Some("loop"), "research", "p620", None, "[FALSIFIED] 在 store.rs 中跳过 WAL busy_timeout 会触发并发锁冲突").unwrap();
+        let e_falsified = append_entry(
+            &mem_root,
+            Some("loop"),
+            "research",
+            "p620",
+            None,
+            "[FALSIFIED] 在 store.rs 中跳过 WAL busy_timeout 会触发并发锁冲突",
+        )
+        .unwrap();
         mutate_entry_by_id(&mem_root, &e_falsified.id, |e| {
             e.exposures = 40;
             e.expansions = 0;
-        }).unwrap();
+        })
+        .unwrap();
 
         let report = self_heal_v2_entries(&mem_root, &["loop".to_owned()]).unwrap();
         assert_eq!(report.scanned_entries, 3);
@@ -7059,12 +7150,23 @@ mod tests {
         assert_eq!(active.len(), 2);
         let healed = active.iter().find(|e| e.id == e_heal.id).unwrap();
         assert!(healed.summary.as_deref().is_some_and(|s| !s.is_empty()));
-        assert!(healed.paths.iter().any(|p| p.contains("kernel/src/engine/store.rs")));
-        assert!(healed.paths.iter().any(|p| p.contains("MonitorApp/Sources/Loop/MemoryView.swift")));
+        assert!(
+            healed
+                .paths
+                .iter()
+                .any(|p| p.contains("kernel/src/engine/store.rs"))
+        );
+        assert!(
+            healed
+                .paths
+                .iter()
+                .any(|p| p.contains("MonitorApp/Sources/Loop/MemoryView.swift"))
+        );
         assert!(active.iter().any(|e| e.id == e_falsified.id));
 
         // Ignored entry is soft-invalidated (auditable with include_invalidated=true) and restorable!
-        let with_inv = read_entries_with_full_options(&mem_root, Some("loop"), None, None, 20, false, true);
+        let with_inv =
+            read_entries_with_full_options(&mem_root, Some("loop"), None, None, 20, false, true);
         let inv = with_inv.iter().find(|e| e.id == e_ignored.id).unwrap();
         assert!(inv.is_invalidated());
         assert_eq!(inv.superseded_by.as_deref(), Some("auto:unexpanded-decay"));
@@ -7074,7 +7176,8 @@ mod tests {
         assert_eq!(restored.exposures, 0);
 
         // Manual soft_invalidate_entry also round-trips cleanly.
-        let manual_inv = soft_invalidate_entry(&mem_root, &e_ignored.id, Some("manual:v2-ui")).unwrap();
+        let manual_inv =
+            soft_invalidate_entry(&mem_root, &e_ignored.id, Some("manual:v2-ui")).unwrap();
         assert!(manual_inv.is_invalidated());
         assert_eq!(manual_inv.superseded_by.as_deref(), Some("manual:v2-ui"));
     }

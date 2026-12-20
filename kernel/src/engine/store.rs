@@ -1093,8 +1093,13 @@ impl Store {
             return Err("PROVIDER_UNSUPPORTED".into());
         }
         let routing_policy = crate::engine::routing_policy::load_for_db(&self.path);
-        routing_policy.validate_submission(&request.provider, request.model.as_deref())?;
-        let prompt = request.prompt.trim().to_owned();
+        if model::split_model_effort(request.model.as_deref())
+            .0
+            .is_some()
+        {
+            routing_policy.validate_submission(&request.provider, request.model.as_deref())?;
+        }
+        let mut prompt = request.prompt.trim().to_owned();
         if prompt.is_empty() {
             return Err("PROMPT_REQUIRED".into());
         }
@@ -1147,6 +1152,18 @@ impl Store {
                     .filter(|value| !value.trim().is_empty())
             })
             .unwrap_or_else(|| model::default_title(&prompt));
+        let parent_is_read_only = request.continue_session
+            && parent
+                .as_ref()
+                .is_some_and(|p| crate::engine::tmux_runner::is_read_only_task(Some(self), p));
+        if parent_is_read_only
+            && !crate::engine::tmux_runner::prompt_or_title_has_readonly_marker(&prompt, &title)
+        {
+            prompt = format!("{}\n{prompt}", crate::engine::tmux_runner::READONLY_MARKER);
+        }
+        let is_readonly_submit = parent_is_read_only
+            || crate::engine::tmux_runner::prompt_or_title_has_readonly_marker(&prompt, &title);
+
         let model = if request.continue_session {
             let Some(parent) = parent.as_ref() else {
                 return Err("CONTINUE_SESSION_REQUIRES_PARENT".into());
@@ -1157,27 +1174,37 @@ impl Store {
             if parent.provider != request.provider {
                 return Err("PROVIDER_MISMATCH".into());
             }
-            if let Some(parent_model) = parent.model.as_deref() {
-                routing_policy.validate_submission(&request.provider, Some(parent_model))?;
-            }
-            let effective = model.or_else(|| parent.model.clone());
-            routing_policy.validate_submission(&request.provider, effective.as_deref())?;
-            if effective.is_none()
-                && routing_policy
-                    .providers
-                    .get(&request.provider.trim().to_ascii_lowercase())
-                    .is_some_and(|cfg| !cfg.allow_cli_default)
-            {
-                return Err("MODEL_ROUTING_POLICY_INVALID".into());
-            }
+            let (req_base, req_effort) = model::split_model_effort(model.as_deref());
+            let (parent_base, parent_effort) = model::split_model_effort(parent.model.as_deref());
+            let effective_base = req_base.or(parent_base);
+            let effective_effort = if req_base.is_some() {
+                req_effort
+            } else {
+                req_effort.or(parent_effort)
+            };
+            let effective = model::encode_model_effort(effective_base, effective_effort)?;
+            routing_policy.validate_submission_with_mode(
+                &request.provider,
+                effective.as_deref(),
+                is_readonly_submit,
+                true,
+            )?;
             effective
         } else {
-            let resolved = model.or_else(|| {
-                routing_policy
-                    .default_model_for(&request.provider)
-                    .map(str::to_owned)
-            });
-            routing_policy.validate_submission(&request.provider, resolved.as_deref())?;
+            let (req_base, req_effort) = model::split_model_effort(model.as_deref());
+            let resolved = if req_base.is_some() {
+                model
+            } else if let Some(def_base) = routing_policy.default_model_for(&request.provider) {
+                model::encode_model_effort(Some(def_base), req_effort)?
+            } else {
+                model
+            };
+            routing_policy.validate_submission_with_mode(
+                &request.provider,
+                resolved.as_deref(),
+                is_readonly_submit,
+                true,
+            )?;
             resolved
         };
         // A follow-up reuses the native session, so no `[Upstream Task
@@ -1205,8 +1232,6 @@ impl Store {
             };
             (prompt.clone(), cap_id, cap_name, Vec::new(), Vec::new())
         } else {
-            let is_readonly_submit =
-                crate::engine::tmux_runner::prompt_or_title_has_readonly_marker(&prompt, &title);
             let effective_capsule_req = match request
                 .capsule_id
                 .as_deref()
@@ -3285,7 +3310,12 @@ impl Store {
             finish.result_text.as_deref(),
         );
         self.record_isolation_completion_footer(task_ref, finish.state, converge.as_ref());
-        self.settle_memory_and_capsule_ledger(task_ref, execution_ref, finish.state, finish.result_text.as_deref());
+        self.settle_memory_and_capsule_ledger(
+            task_ref,
+            execution_ref,
+            finish.state,
+            finish.result_text.as_deref(),
+        );
         if finish.state == model::TASK_COMPLETED
             && let Some(result_text) = finish
                 .result_text
@@ -3408,18 +3438,23 @@ impl Store {
                      AND execution_ref = ?2 ORDER BY seq ASC"
                 };
                 if let Ok(mut stmt) = conn.prepare(expand_sql)
-                    && let Ok(rows) = stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
+                    && let Ok(rows) =
+                        stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
                 {
                     for raw in rows.flatten() {
                         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(arr) = val.get("expanded_memory_ids").and_then(Value::as_array) {
+                            if let Some(arr) =
+                                val.get("expanded_memory_ids").and_then(Value::as_array)
+                            {
                                 for v in arr.iter().filter_map(Value::as_str) {
                                     if !exp_mem.iter().any(|e| e == v) {
                                         exp_mem.push(v.to_owned());
                                     }
                                 }
                             }
-                            if let Some(arr) = val.get("expanded_skill_ids").and_then(Value::as_array) {
+                            if let Some(arr) =
+                                val.get("expanded_skill_ids").and_then(Value::as_array)
+                            {
                                 for v in arr.iter().filter_map(Value::as_str) {
                                     if !exp_skill.iter().any(|e| e == v) {
                                         exp_skill.push(v.to_owned());
@@ -3442,7 +3477,8 @@ impl Store {
                      WHERE e.task_ref = ?1 AND j.execution_ref = ?2"
                 };
                 if let Ok(mut stmt) = conn.prepare(exp_sql)
-                    && let Ok(rows) = stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
+                    && let Ok(rows) =
+                        stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
                 {
                     for verdict in rows.flatten() {
                         match verdict.as_str() {
@@ -7181,7 +7217,11 @@ value = 0.0
             })
             .unwrap();
         assert_eq!(explicit_cap_ro.capsule_id.as_deref(), Some("loop-dev"));
-        assert!(!explicit_cap_ro.effective_prompt.contains("inspect_artifact"));
+        assert!(
+            !explicit_cap_ro
+                .effective_prompt
+                .contains("inspect_artifact")
+        );
         assert!(!store.should_distill_completed_task(&explicit_cap_ro, Some("PASS")));
 
         let normal_task = store
@@ -7322,8 +7362,134 @@ value = 0.0
         let ledger = crate::engine::capsules::load_capsule_ledger(&cap_root, "loop-dev")
             .unwrap()
             .expect("capsule ledger created on finish");
-        assert_eq!(ledger.last_task_ref.as_deref(), Some(task.task_ref.as_str()));
+        assert_eq!(
+            ledger.last_task_ref.as_deref(),
+            Some(task.task_ref.as_str())
+        );
         assert_eq!(ledger.active_goal, "落地记忆终态效用结算");
         assert!(!ledger.verified_artifacts.is_empty());
+    }
+
+    #[test]
+    fn continue_session_omitting_model_revalidates_inherited_parent_and_preserves_readonly_policy()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("continue_firewall.sqlite3");
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&db_path).unwrap().with_host("imac");
+
+        let mut policy = crate::engine::routing_policy::RoutingPolicy::default();
+        policy.providers.get_mut("agy").unwrap().allow_cli_default = false;
+        crate::engine::routing_policy::save_for_db(&db_path, policy.clone()).unwrap();
+
+        // Audit model (`claude-opus-5-5-high`) without read-only marker must be rejected.
+        let writable_audit_err = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "尝试以可写模式运行审计模型".into(),
+                title: Some("违规可写审计".into()),
+                project: Some("loop".into()),
+                model: Some("claude-opus-5-5-high@medium".into()),
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap_err();
+        assert_eq!(writable_audit_err, "MODEL_ROUTING_POLICY_INVALID");
+
+        // Read-only audit parent succeeds.
+        let parent = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "[LOOP_READONLY]\n初审 store.rs L1150-L1210".into(),
+                title: Some("初审防火墙".into()),
+                project: Some("loop".into()),
+                model: Some("claude-opus-5-5-high@medium".into()),
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(store.claim(&parent.task_ref, "exe_p1").unwrap());
+        store
+            .finish(
+                &parent.task_ref,
+                "exe_p1",
+                Finish {
+                    state: model::TASK_COMPLETED,
+                    result_status: Some("PASS".into()),
+                    result_text: Some("ready for round 2".into()),
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+
+        // Direct `Store::submit` continue omitting base model (passing effort-only `@high` and no
+        // `[LOOP_READONLY]` in child prompt) must inherit BOTH `claude-opus-5-5-high` and read-only.
+        let child_effort_only = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "复核新增切片".into(),
+                title: None,
+                project: Some("loop".into()),
+                model: Some("@high".into()),
+                parent_task_id: Some(parent.task_ref.clone()),
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: true,
+                capsule_id: None,
+                callback_chat: None,
+            })
+            .unwrap();
+        assert_eq!(
+            child_effort_only.model.as_deref(),
+            Some("claude-opus-5-5-high@high")
+        );
+        assert!(crate::engine::tmux_runner::is_read_only_task(
+            Some(&store),
+            &child_effort_only
+        ));
+
+        // Hot-reload policy revoking `claude-opus-5-5`: omitting model (both `None` and `@high`)
+        // on `continue_session` must now be blocked by the firewall.
+        policy
+            .providers
+            .get_mut("agy")
+            .unwrap()
+            .allowed_models
+            .retain(|m| !m.contains("claude-opus-5-5"));
+        policy.audit_policy.model = "gemini-4-carbon-high".into();
+        crate::engine::routing_policy::save_for_db(&db_path, policy).unwrap();
+
+        for omitted_model in [None, Some("@high".to_owned())] {
+            let err = store
+                .submit(SubmitRequest {
+                    provider: "agy".into(),
+                    workspace: ws.to_string_lossy().into_owned(),
+                    prompt: "策略吊销后继续会话".into(),
+                    title: None,
+                    project: Some("loop".into()),
+                    model: omitted_model,
+                    parent_task_id: Some(parent.task_ref.clone()),
+                    execution_mode: Some("tmux".into()),
+                    tmux_tag: None,
+                    continue_session: true,
+                    capsule_id: None,
+                    callback_chat: None,
+                })
+                .unwrap_err();
+            assert_eq!(err, "MODEL_ROUTING_POLICY_INVALID");
+        }
     }
 }

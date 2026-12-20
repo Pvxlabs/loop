@@ -582,6 +582,7 @@ public final class RemoteHubStore {
                 demoHint: old.demoHint,
                 sourceUrl: old.sourceUrl,
                 sourceLabel: old.sourceLabel,
+                readOnly: old.readOnly,
                 status: decision == "adopt" ? "adopted" : "dismissed",
                 createdAt: old.createdAt,
                 decidedAt: iso,
@@ -608,7 +609,7 @@ public final class RemoteHubStore {
             prompt: prompt,
             node: selectedNode == "all" ? nil : selectedNode,
             capsuleId: capsuleId.isEmpty ? nil : capsuleId,
-            readOnly: nil
+            readOnly: proposal.readOnly ? true : nil
         )
         _ = dispatchTaskOptimistically(req)
         Task { [weak self] in

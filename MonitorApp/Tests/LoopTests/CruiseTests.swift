@@ -613,4 +613,140 @@ final class CruiseTests: XCTestCase {
         XCTAssertEqual(reqObj["capsule_id"], "loop-dev")
         XCTAssertEqual(reqObj["lane"], "hygiene")
     }
+
+    @MainActor
+    func testCruiseReadOnlyProposalDecodingBindingAndRollback() throws {
+        let legacyOpsJSON = """
+        {
+          "id": "crp_ro_legacy",
+          "capsule_id": "infra-ops",
+          "capsule_name": "数据与运维",
+          "title": "巡检 P620 /hot 分区",
+          "proposal_type": "运维巡检",
+          "why_now": "例行检查",
+          "action_prompt": "检查 /hot 容量与 manifest.json",
+          "status": "pending",
+          "created_at": "2026-12-20T01:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decodedLegacy = try decoder.decode(CruiseProposal.self, from: legacyOpsJSON)
+        XCTAssertTrue(decodedLegacy.readOnly)
+
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "架构演进",
+                actionPrompt: "审计 router.rs 升级梯分支，不要改代码，输出对照清单"
+            )
+        )
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "全程只读，不要执行 git commit"
+            )
+        )
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "不修改文件、不提交代码，仅输出诊断结论"
+            )
+        )
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "架构演进",
+                actionPrompt: "禁止修改任何文件，核对升级梯精确匹配"
+            )
+        )
+        XCTAssertTrue(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "\(CruiseProposal.readOnlyMarker)\n检查最近一次 git commit 并输出审计摘要"
+            )
+        )
+        XCTAssertFalse(
+            CruiseProposal.inferReadOnly(
+                proposalType: "缺陷修复",
+                actionPrompt: "修复配置解析分支，完成后执行 git commit"
+            )
+        )
+
+        let suite = "com.pvxlabs.loop.cruise.readonly.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MonitorStore(service: SyntheticObserverService(scenario: .healthy), defaults: defaults)
+        let dispatch = DispatchStore(defaults: defaults)
+        dispatch.localWorkspaceRoot = "/tmp/nonexistent-root-\(UUID().uuidString)"
+        dispatch.localProjects = ["/tmp/fake/loop"]
+        dispatch.selectedTarget = .local
+        XCTAssertFalse(dispatch.readOnlyMode)
+        XCTAssertFalse(dispatch.effectiveNewTaskReadOnly)
+
+        let roProposal = CruiseProposal(
+            id: "crp_ro_audit",
+            capsuleId: "loop-dev",
+            capsuleName: "Loop 开发",
+            title: "只读排查升级梯路由",
+            proposalType: "架构演进",
+            whyNow: "消除子串歧义",
+            actionPrompt: "全程只读排查 router.rs 升级梯逻辑，不要修改任何文件"
+        )
+        XCTAssertTrue(roProposal.readOnly)
+
+        let draft = store.makeAdoptedCruiseDraft(for: roProposal)
+        XCTAssertTrue(draft.readOnly)
+
+        let applied = dispatch.applyAdoptedCruiseDraft(draft, capsules: store.capsules)
+        XCTAssertEqual(applied.capsuleID, "loop-dev")
+        XCTAssertEqual(applied.workspace, "/tmp/fake/loop")
+        XCTAssertTrue(applied.readOnly)
+        XCTAssertTrue(dispatch.boundAdoptedDraftReadOnly)
+        XCTAssertTrue(dispatch.effectiveNewTaskReadOnly)
+
+        // Capture binding at top of submission and verify wire arguments include `read_only: true`.
+        let topCaptured = dispatch.currentNewTaskSubmissionBinding()
+        let effectiveReadOnly = dispatch.readOnlyMode || topCaptured.readOnly
+        let submitArgs = DispatchClient.makeSubmitTaskArguments(
+            workspace: topCaptured.workspace,
+            provider: "agy",
+            prompt: draft.actionPrompt,
+            title: nil,
+            project: topCaptured.projectName,
+            parentTaskID: nil,
+            continueSession: false,
+            capsuleID: topCaptured.capsuleID,
+            readOnly: effectiveReadOnly,
+            isolation: effectiveReadOnly ? nil : dispatch.isolationMode.rawValue
+        )
+        XCTAssertEqual(submitArgs["read_only"] as? Bool, true)
+        XCTAssertNil(submitArgs["isolation"])
+
+        // Simulate submission failure rollback after reset: full binding + readOnly lock are restored.
+        dispatch.resetNewTaskSubmissionBinding()
+        XCTAssertFalse(dispatch.boundAdoptedDraftReadOnly)
+        XCTAssertFalse(dispatch.effectiveNewTaskReadOnly)
+
+        dispatch.restoreNewTaskSubmissionBinding(topCaptured)
+        XCTAssertEqual(dispatch.selectedCapsuleID, "loop-dev")
+        XCTAssertEqual(dispatch.selectedProject, "/tmp/fake/loop")
+        XCTAssertTrue(dispatch.boundAdoptedDraftReadOnly)
+        XCTAssertTrue(dispatch.effectiveNewTaskReadOnly)
+
+        let restorePayload = ComposerDraftRestore(
+            text: draft.actionPrompt,
+            capsuleID: topCaptured.capsuleID,
+            workspace: topCaptured.workspace,
+            readOnly: topCaptured.readOnly
+        )
+        XCTAssertTrue(restorePayload.hasExplicitBinding)
+        XCTAssertFalse(
+            TaskComposerCard.shouldResetBindingOnNewTaskAppear(
+                hasStagedDraft: false,
+                hasBoundAdoptedDraft: false,
+                restoredDraft: restorePayload
+            )
+        )
+    }
 }

@@ -514,6 +514,57 @@ fn materialize_tier_with_policy(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscalationBand {
+    Lower,
+    L2High,
+    L3Ceiling,
+    Unknown,
+}
+
+fn canonical_base_model(provider: &str, raw_model: &str) -> String {
+    let prov = provider.trim().to_ascii_lowercase();
+    let (base_opt, _) = crate::engine::model::split_model_effort(Some(raw_model));
+    let Some(base_raw) = base_opt else {
+        return String::new();
+    };
+    let lower = base_raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    if prov == "pi" {
+        routing_policy::strip_pi_provider_prefix(&lower).to_owned()
+    } else if prov == "agy" {
+        routing_policy::strip_agy_effort_suffix(&lower).to_owned()
+    } else {
+        lower
+    }
+}
+
+fn classify_known_escalation_band(provider: &str, canonical_base: &str) -> EscalationBand {
+    match (provider, canonical_base) {
+        (
+            "pi",
+            "deepseek-v4.1-flash" | "deepseek-v4-pro" | "gemini-4-helium" | "gemini-4-hydrogen",
+        )
+        | ("agy", "gemini-4-helium" | "gemini-4-hydrogen" | "claude-sonnet-5-5")
+        | ("claude", "claude-sonnet-5-5") => EscalationBand::Lower,
+        ("pi", "gemini-4-neon") | ("agy", "gemini-4-neon" | "gemini-pro-orchestrator-neon") => {
+            EscalationBand::L2High
+        }
+        ("pi", "gemini-4-carbon")
+        | (
+            "agy",
+            "gemini-4-carbon"
+            | "gemini-pro-orchestrator"
+            | "gemini-pro-orchestrator-argon"
+            | "claude-opus-5-5",
+        )
+        | ("claude", "claude-opus-5-5") => EscalationBand::L3Ceiling,
+        _ => EscalationBand::Unknown,
+    }
+}
+
 /// Deterministic escalation ladder driven by hot-reloadable `RoutingPolicy`.
 pub fn compute_escalation(req: &EscalationRequest) -> EscalationDecision {
     let policy = routing_policy::load_default();
@@ -525,24 +576,74 @@ pub fn compute_escalation_with_policy(
     policy: &RoutingPolicy,
 ) -> EscalationDecision {
     let provider = req.current_provider.trim().to_ascii_lowercase();
-    let model = req
-        .current_model
+    let (explicit_base, explicit_embedded_effort) =
+        crate::engine::model::split_model_effort(req.current_model.as_deref());
+    let fallback_default = policy
+        .default_model_for(&provider)
+        .or_else(|| (provider == "pi").then_some(crate::engine::model::PI_DEFAULT_MODEL));
+    let (fallback_base, fallback_embedded_effort) =
+        crate::engine::model::split_model_effort(fallback_default);
+
+    let effective_model_opt = explicit_base
+        .or(fallback_base)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_effort = req
+        .current_effort
         .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| {
+            explicit_embedded_effort
+                .or(fallback_embedded_effort)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        });
+
+    let ceiling = &policy.tiers.l3_primary;
+    let stay_decision = |needs_human: bool, reason: String| -> EscalationDecision {
+        if !provider.is_empty()
+            && let Some(eff_model) = effective_model_opt
+        {
+            let wire = RouteTarget {
+                provider: provider.clone(),
+                model: eff_model.to_owned(),
+                effort: effective_effort.clone(),
+                wire_model: None,
+            }
+            .resolved_wire_model();
+            EscalationDecision {
+                escalate: false,
+                needs_human,
+                next_provider: provider.clone(),
+                next_model: Some(eff_model.to_owned()),
+                next_effort: effective_effort.clone(),
+                next_wire_model: Some(wire),
+                reason,
+            }
+        } else {
+            EscalationDecision {
+                escalate: false,
+                needs_human,
+                next_provider: ceiling.provider.clone(),
+                next_model: Some(ceiling.model.clone()),
+                next_effort: ceiling.effort.clone(),
+                next_wire_model: Some(ceiling.resolved_wire_model()),
+                reason,
+            }
+        }
+    };
 
     if req.failure_count < 1 {
-        return EscalationDecision {
-            escalate: false,
-            needs_human: false,
-            next_provider: provider,
-            next_model: req.current_model.clone(),
-            next_effort: req.current_effort.clone(),
-            next_wire_model: req.current_model.clone(),
-            reason: "no failures recorded; stay on current tier".to_owned(),
-        };
+        return stay_decision(
+            false,
+            "no failures recorded; stay on current tier".to_owned(),
+        );
     }
+
+    let model = effective_model_opt.unwrap_or("").to_ascii_lowercase();
+    let canonical_base = canonical_base_model(&provider, &model);
 
     let l2_mid = &policy.tiers.l2_eng_fallback;
     let top = if req.broad_implementation {
@@ -550,7 +651,18 @@ pub fn compute_escalation_with_policy(
     } else {
         &policy.tiers.l3_primary
     };
-    let ceiling = &policy.tiers.l3_primary;
+
+    let is_same_hop = |target: &RouteTarget| -> bool {
+        let target_prov = target.provider.trim().to_ascii_lowercase();
+        if target_prov != provider {
+            return false;
+        }
+        if !model.is_empty() && policy.target_matches(target, &provider, &model) {
+            return true;
+        }
+        let target_base = canonical_base_model(&target_prov, &target.model);
+        !canonical_base.is_empty() && target_base == canonical_base
+    };
 
     // Top-down exact tier identity resolution prevents substring collisions (e.g. L2 fallback
     // containing "deepseek"/"helium" or L3 containing "neon") from self-looping.
@@ -558,58 +670,61 @@ pub fn compute_escalation_with_policy(
         && (policy.target_matches(&policy.tiers.l3_primary, &provider, &model)
             || policy.target_matches(&policy.tiers.l3_orchestrator, &provider, &model));
     if at_l3 {
-        return EscalationDecision {
-            escalate: false,
-            needs_human: true,
-            next_provider: ceiling.provider.clone(),
-            next_model: Some(ceiling.model.clone()),
-            next_effort: ceiling.effort.clone(),
-            next_wire_model: Some(ceiling.resolved_wire_model()),
-            reason: "already at top-tier L3 model; needs human inspection".to_owned(),
-        };
+        return stay_decision(
+            true,
+            "already at top-tier L3 model; needs human inspection".to_owned(),
+        );
     }
 
     let at_l2_high = !model.is_empty()
         && (policy.target_matches(l2_mid, &provider, &model)
             || policy.target_matches(&policy.tiers.l2_research, &provider, &model));
-    let at_lower = (!model.is_empty()
+    let at_lower = !model.is_empty()
         && (policy.target_matches(&policy.tiers.l0_primary, &provider, &model)
             || policy.target_matches(&policy.tiers.l0_fallback, &provider, &model)
             || policy.target_matches(&policy.tiers.l1_default, &provider, &model)
             || policy.target_matches(&policy.tiers.l1_bugfix, &provider, &model)
-            || policy.target_matches(&policy.tiers.l2_eng_primary, &provider, &model)))
-        || (model.is_empty() && (provider == "pi" || provider == "claude"));
+            || policy.target_matches(&policy.tiers.l2_eng_primary, &provider, &model));
 
+    let mut at_known_l3_ceiling = false;
     let mut candidate = if at_l2_high {
         Some((top, true))
     } else if at_lower {
         Some((l2_mid, false))
-    } else if provider == "claude"
-        || model.contains("helium")
-        || model.contains("hydrogen")
-        || model.contains("deepseek")
-    {
-        Some((l2_mid, false))
-    } else if model.contains("neon") {
-        Some((top, true))
     } else {
-        None
+        match classify_known_escalation_band(&provider, &canonical_base) {
+            EscalationBand::Lower => Some((l2_mid, false)),
+            EscalationBand::L2High => Some((top, true)),
+            EscalationBand::L3Ceiling => {
+                at_known_l3_ceiling = true;
+                None
+            }
+            EscalationBand::Unknown => None,
+        }
     };
 
-    // Hard anti-cycle guard: never escalate to an identical `(provider, base_model)`.
+    if at_known_l3_ceiling {
+        return stay_decision(
+            true,
+            "already at top-tier L3 model; needs human inspection".to_owned(),
+        );
+    }
+
+    // Unconditional anti-cycle guard: never escalate to an identical `(provider, base_model)`.
+    let mut blocked_same_hop = false;
     if let Some((target, false)) = candidate
-        && !model.is_empty()
-        && policy.target_matches(target, &provider, &model)
+        && is_same_hop(target)
     {
         candidate = Some((top, true));
     }
     if let Some((target, _)) = candidate
-        && !model.is_empty()
-        && policy.target_matches(target, &provider, &model)
+        && is_same_hop(target)
     {
         candidate = None;
+        blocked_same_hop = true;
     }
 
+    let display_model = if model.is_empty() { "default" } else { &model };
     if let Some((target, is_top)) = candidate {
         let next_wire = target.resolved_wire_model();
         let reason = if is_top {
@@ -619,10 +734,8 @@ pub fn compute_escalation_with_policy(
             )
         } else {
             format!(
-                "escalated from {provider}/{} after {} failure(s) to {} {next_wire}",
-                if model.is_empty() { "default" } else { &model },
-                req.failure_count,
-                target.provider
+                "escalated from {provider}/{display_model} after {} failure(s) to {} {next_wire}",
+                req.failure_count, target.provider
             )
         };
         return EscalationDecision {
@@ -636,15 +749,16 @@ pub fn compute_escalation_with_policy(
         };
     }
 
-    EscalationDecision {
-        escalate: false,
-        needs_human: true,
-        next_provider: ceiling.provider.clone(),
-        next_model: Some(ceiling.model.clone()),
-        next_effort: ceiling.effort.clone(),
-        next_wire_model: Some(ceiling.resolved_wire_model()),
-        reason: "already at top-tier L3 model; needs human inspection".to_owned(),
-    }
+    let reason = if blocked_same_hop {
+        format!(
+            "next escalation hop matches current model ({provider}/{display_model}); stopping to prevent self-loop"
+        )
+    } else {
+        format!(
+            "unrecognized provider/model ({provider}/{display_model}) for escalation; fail-closed for human inspection"
+        )
+    };
+    stay_decision(true, reason)
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -915,5 +1029,265 @@ mod tests {
         );
         assert!(!step2.escalate);
         assert!(step2.needs_human);
+    }
+
+    #[test]
+    fn exact_escalation_table_and_unconditional_anti_loop_guard() {
+        let default_policy = RoutingPolicy::default();
+
+        // 1. `pi + google-ai-ultra/gemini-4-neon` classifies as `L2High` -> escalates to L3 Carbon.
+        let pi_neon = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "pi".into(),
+                current_model: Some("google-ai-ultra/gemini-4-neon".into()),
+                failure_count: 1,
+                broad_implementation: false,
+                ..Default::default()
+            },
+            &default_policy,
+        );
+        assert!(pi_neon.escalate);
+        assert!(!pi_neon.needs_human);
+        assert_eq!(pi_neon.next_provider, "agy");
+        assert_eq!(
+            pi_neon.next_wire_model.as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+
+        // If a custom policy pins `l3_primary` to `pi + gemini-4-neon`, `is_same_hop` prevents self-loop.
+        let mut custom_same_top = default_policy.clone();
+        custom_same_top.tiers.l3_primary = RouteTarget {
+            provider: "pi".into(),
+            model: "gemini-4-neon".into(),
+            effort: None,
+            wire_model: Some("google-ai-ultra/gemini-4-neon".into()),
+        };
+        let pi_neon_loop_blocked = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "pi".into(),
+                current_model: Some("google-ai-ultra/gemini-4-neon".into()),
+                failure_count: 1,
+                ..Default::default()
+            },
+            &custom_same_top,
+        );
+        assert!(!pi_neon_loop_blocked.escalate);
+        assert!(pi_neon_loop_blocked.needs_human);
+
+        // 2. `pi + None` resolves via `policy.default_model_for("pi")` (with `PI_DEFAULT_MODEL` fallback)
+        // and never self-loops even when `l2_mid` and `top` point back to `pi / deepseek-v4.1-flash`.
+        let pi_none = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "pi".into(),
+                current_model: None,
+                failure_count: 1,
+                ..Default::default()
+            },
+            &default_policy,
+        );
+        assert!(pi_none.escalate);
+        assert_eq!(pi_none.next_provider, "agy");
+        assert_eq!(
+            pi_none.next_wire_model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
+        let mut empty_pi_default = default_policy.clone();
+        empty_pi_default
+            .providers
+            .get_mut("pi")
+            .unwrap()
+            .default_model
+            .clear();
+        empty_pi_default.tiers.l2_eng_fallback = RouteTarget {
+            provider: "pi".into(),
+            model: "opencode-go/deepseek-v4.1-flash".into(),
+            effort: None,
+            wire_model: Some("opencode-go/deepseek-v4.1-flash".into()),
+        };
+        empty_pi_default.tiers.l3_primary = RouteTarget {
+            provider: "pi".into(),
+            model: "deepseek-v4.1-flash".into(),
+            effort: None,
+            wire_model: Some("opencode-go/deepseek-v4.1-flash".into()),
+        };
+        let pi_none_cycle = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "pi".into(),
+                current_model: None,
+                failure_count: 2,
+                ..Default::default()
+            },
+            &empty_pi_default,
+        );
+        assert!(!pi_none_cycle.escalate);
+        assert!(pi_none_cycle.needs_human);
+
+        // Same-base cycle halting across `@effort` (non-AGY) and `-effort` (AGY):
+        // `strip_agy_effort_suffix` only applies when `provider == "agy"`.
+        assert_eq!(
+            canonical_base_model("agy", "claude-sonnet-5-5-high"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            canonical_base_model("claude", "claude-sonnet-5-5-high"),
+            "claude-sonnet-5-5-high"
+        );
+        assert_eq!(
+            canonical_base_model("pi", "opencode-go/custom-flash-max"),
+            "custom-flash-max"
+        );
+
+        let mut claude_cycle_policy = default_policy.clone();
+        claude_cycle_policy.tiers.l2_eng_fallback = RouteTarget {
+            provider: "claude".into(),
+            model: "claude-sonnet-5-5@medium".into(),
+            effort: Some("medium".into()),
+            wire_model: Some("claude-sonnet-5-5@medium".into()),
+        };
+        claude_cycle_policy.tiers.l3_primary = RouteTarget {
+            provider: "claude".into(),
+            model: "claude-sonnet-5-5@high".into(),
+            effort: Some("high".into()),
+            wire_model: Some("claude-sonnet-5-5@high".into()),
+        };
+        let claude_cycle = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "claude".into(),
+                current_model: Some("claude-sonnet-5-5".into()),
+                failure_count: 2,
+                ..Default::default()
+            },
+            &claude_cycle_policy,
+        );
+        assert!(!claude_cycle.escalate);
+        assert!(claude_cycle.needs_human);
+        assert_eq!(claude_cycle.next_provider, "claude");
+        assert_eq!(
+            claude_cycle.next_model.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+
+        // `l3_orchestrator` with `escalate == false` must echo `gemini-pro-orchestrator`
+        // rather than overwriting `next_model`/`next_wire_model` with `l3_primary`, while an
+        // empty current provider/model falls back to `ceiling` (`l3_primary`).
+        let orch_stay = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "agy".into(),
+                current_model: Some("gemini-pro-orchestrator".into()),
+                current_effort: None,
+                failure_count: 2,
+                broad_implementation: true,
+                ..Default::default()
+            },
+            &default_policy,
+        );
+        assert!(!orch_stay.escalate);
+        assert!(orch_stay.needs_human);
+        assert_eq!(orch_stay.next_provider, "agy");
+        assert_eq!(
+            orch_stay.next_model.as_deref(),
+            Some("gemini-pro-orchestrator")
+        );
+        assert_eq!(orch_stay.next_effort, None);
+        assert_eq!(
+            orch_stay.next_wire_model.as_deref(),
+            Some("gemini-pro-orchestrator")
+        );
+
+        let empty_fallback = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: String::new(),
+                current_model: None,
+                failure_count: 2,
+                ..Default::default()
+            },
+            &default_policy,
+        );
+        assert!(!empty_fallback.escalate);
+        assert!(empty_fallback.needs_human);
+        assert_eq!(empty_fallback.next_provider, "agy");
+        assert_eq!(
+            empty_fallback.next_wire_model.as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+
+        // 3. `claude + claude-opus-5-5` (and `agy + claude-opus-5-5-high` / `gemini-pro-orchestrator-argon`)
+        // must stop at L3Ceiling (`needs_human = true`) instead of downgrading via unconditional `provider == "claude"`.
+        for (prov, mdl) in [
+            ("claude", "claude-opus-5-5"),
+            ("agy", "claude-opus-5-5-high"),
+            ("agy", "gemini-pro-orchestrator-argon"),
+        ] {
+            let dec = compute_escalation_with_policy(
+                &EscalationRequest {
+                    current_provider: prov.into(),
+                    current_model: Some(mdl.into()),
+                    failure_count: 1,
+                    ..Default::default()
+                },
+                &default_policy,
+            );
+            assert!(
+                !dec.escalate && dec.needs_human,
+                "{prov}/{mdl} must not downgrade"
+            );
+            assert!(dec.reason.contains("top-tier L3"));
+        }
+
+        // `claude + claude-sonnet-5-5` and `agy + gemini-pro-orchestrator-neon` escalate cleanly.
+        let sonnet = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "claude".into(),
+                current_model: Some("claude-sonnet-5-5".into()),
+                failure_count: 1,
+                ..Default::default()
+            },
+            &default_policy,
+        );
+        assert!(sonnet.escalate);
+        assert_eq!(
+            sonnet.next_wire_model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
+        let orch_neon = compute_escalation_with_policy(
+            &EscalationRequest {
+                current_provider: "agy".into(),
+                current_model: Some("gemini-pro-orchestrator-neon".into()),
+                failure_count: 1,
+                ..Default::default()
+            },
+            &default_policy,
+        );
+        assert!(orch_neon.escalate);
+        assert_eq!(
+            orch_neon.next_wire_model.as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+
+        // 4. Unknown models (including substring-trap names containing "deepseek" or "neon")
+        // fail closed with `escalate = false, needs_human = true`.
+        for (prov, unknown_mdl) in [
+            ("agy", "custom-neon-experimental"),
+            ("pi", "opencode-go/deepseek-mystery-99"),
+            ("claude", "claude-unknown-model"),
+            ("unknown", "gemini-4-helium"),
+        ] {
+            let dec = compute_escalation_with_policy(
+                &EscalationRequest {
+                    current_provider: prov.into(),
+                    current_model: Some(unknown_mdl.into()),
+                    failure_count: 2,
+                    ..Default::default()
+                },
+                &default_policy,
+            );
+            assert!(
+                !dec.escalate && dec.needs_human,
+                "unknown {prov}/{unknown_mdl} must fail closed"
+            );
+            assert!(dec.reason.contains("fail-closed"));
+        }
     }
 }

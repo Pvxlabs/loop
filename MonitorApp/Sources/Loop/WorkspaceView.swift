@@ -1116,13 +1116,13 @@ private struct NewPaneChatView: View {
                 }
                 onCreated(created)
             } else {
-                dispatch.selectedCapsuleID = submittedBinding.capsuleID
-                dispatch.selectedProject = submittedBinding.workspace
+                dispatch.restoreNewTaskSubmissionBinding(submittedBinding)
                 restoredDraft = ComposerDraftRestore(
                     text: prompt,
                     attachments: attachments,
                     capsuleID: submittedBinding.capsuleID,
-                    workspace: submittedBinding.workspace
+                    workspace: submittedBinding.workspace,
+                    readOnly: submittedBinding.readOnly
                 )
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.90)) {
                     launching = nil

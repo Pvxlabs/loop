@@ -1773,7 +1773,9 @@ actor MultiNodeObserver: ObserverServing, ArchiveSyncServing, CapsuleServing, Cr
         for snap in snapshots {
             for prop in snap.proposals {
                 if let existing = byID[prop.id] {
-                    if (prop.decidedAt ?? prop.createdAt) > (existing.decidedAt ?? existing.createdAt) {
+                    let lhsTs = prop.decidedAt ?? prop.createdAt
+                    let rhsTs = existing.decidedAt ?? existing.createdAt
+                    if lhsTs > rhsTs || (lhsTs == rhsTs && prop.readOnly && !existing.readOnly) {
                         byID[prop.id] = prop
                     }
                 } else {

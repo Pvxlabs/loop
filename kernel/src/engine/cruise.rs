@@ -149,12 +149,46 @@ pub struct CruiseProposal {
     pub source_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_label: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
     pub status: CruiseProposalStatus,
     pub created_at: String,
     #[serde(default)]
     pub decided_at: Option<String>,
     #[serde(default)]
     pub dismiss_reason: Option<String>,
+}
+
+/// Deterministic fail-closed classifier inferring whether a Cruise proposal must enforce the
+/// dual-lock `read_only = true` (`LOOP_READONLY=1` + tool firewall) execution boundary.
+///
+/// Explicit read-only headers (`[LOOP_READONLY]`), read-only proposal categories (`运维巡检` /
+/// `外部预警`), and non-mutation phrases take highest priority so negative instructions such as
+/// `"全程只读，不要执行 git commit"` or `"不修改文件、不提交代码"` never fail open.
+pub fn infer_proposal_read_only(proposal_type: Option<&str>, action_prompt: &str) -> bool {
+    if action_prompt.contains(crate::engine::tmux_runner::READONLY_MARKER)
+        || action_prompt.contains("[Independent Read-Only Critic Audit")
+    {
+        return true;
+    }
+    if let Some(pt) = proposal_type.map(str::trim)
+        && matches!(pt, "运维巡检" | "外部预警")
+    {
+        return true;
+    }
+    const READ_ONLY_MARKERS: [&str; 8] = [
+        "不要修改任何文件",
+        "不修改文件",
+        "不要改代码",
+        "不改代码",
+        "全程只读",
+        "禁止创建或修改",
+        "不执行任何删除",
+        "禁止修改任何文件",
+    ];
+    READ_ONLY_MARKERS
+        .iter()
+        .any(|marker| action_prompt.contains(marker))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,7 +442,15 @@ pub fn load_proposals_file(root: &Path) -> Result<CruiseProposalsFile> {
         Err(e) => return Err(format!("CRUISE_PROPOSALS_READ:{e}")),
     };
     match serde_json::from_slice::<CruiseProposalsFile>(&raw) {
-        Ok(file) => Ok(file),
+        Ok(mut file) => {
+            for p in &mut file.proposals {
+                if !p.read_only {
+                    p.read_only =
+                        infer_proposal_read_only(p.proposal_type.as_deref(), &p.action_prompt);
+                }
+            }
+            Ok(file)
+        }
         Err(_) => {
             backup_corrupt_proposals_file(&path);
             Ok(CruiseProposalsFile::default())
@@ -634,6 +676,8 @@ struct RawProposalCandidate {
     source_url: Option<String>,
     #[serde(default)]
     source_label: Option<String>,
+    #[serde(default)]
+    read_only: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -860,7 +904,11 @@ pub fn run_cruise_for_capsule_with_lane(
             telemetry.hygiene_invalidated = heal.decayed_invalidated;
         }
         if allow_llm_hygiene && let Some(client) = llm {
-            let min_entries = if lane_mode == CruiseLaneMode::Hygiene { 4 } else { 12 };
+            let min_entries = if lane_mode == CruiseLaneMode::Hygiene {
+                4
+            } else {
+                12
+            };
             if let Ok(extra_inv) = run_llm_hygiene_sweep(
                 memory_root,
                 &capsule,
@@ -952,7 +1000,11 @@ pub fn run_cruise_for_capsule_with_lane(
 
     let (raw_summary, raw_candidates, run_mode) = if !run_proposal {
         let mode = if llm.is_some() { "ok" } else { "offline" };
-        (Some(format_non_proposal_lane_summary(&telemetry)), Vec::new(), mode)
+        (
+            Some(format_non_proposal_lane_summary(&telemetry)),
+            Vec::new(),
+            mode,
+        )
     } else {
         match llm {
             Some(client) => {
@@ -1077,18 +1129,23 @@ pub fn run_cruise_for_capsule_with_lane(
                 format!("{:016x}", seq)
             })[..16]
         );
+        let clipped_type = proposal_type.map(|t| clip_chars(&t, 24));
+        let clipped_action_prompt = clip_chars(&action_prompt, 4000);
+        let read_only = cand.read_only.unwrap_or(false)
+            || infer_proposal_read_only(clipped_type.as_deref(), &clipped_action_prompt);
         new_proposals.push(CruiseProposal {
             id,
             capsule_id: capsule.id.clone(),
             capsule_name: capsule.name.clone(),
             title: clip_chars(&title, 120),
-            proposal_type: proposal_type.map(|t| clip_chars(&t, 24)),
+            proposal_type: clipped_type,
             impact: impact.map(|i| clip_chars(&i, 320)),
             why_now: clip_chars(&resolved_why_now, 240),
-            action_prompt: clip_chars(&action_prompt, 4000),
+            action_prompt: clipped_action_prompt,
             demo_hint: demo_hint.map(|h| clip_chars(&h, 160)),
             source_url,
             source_label,
+            read_only,
             status: CruiseProposalStatus::Pending,
             created_at: created_at.clone(),
             decided_at: None,
@@ -1590,11 +1647,16 @@ fn build_cruise_prompts_v2(
             || !ledger.open_blockers.is_empty()
             || ledger.next_step.is_some())
     {
-        let mut led = String::from("[胶囊交接台账 CapsuleLedger]
-");
+        let mut led = String::from(
+            "[胶囊交接台账 CapsuleLedger]
+",
+        );
         if !ledger.active_goal.trim().is_empty() {
-            led.push_str(&format!("- 当前目标：{}
-", clip_chars(&ledger.active_goal, 160)));
+            led.push_str(&format!(
+                "- 当前目标：{}
+",
+                clip_chars(&ledger.active_goal, 160)
+            ));
         }
         if !ledger.open_blockers.is_empty() {
             led.push_str(&format!(
@@ -1606,8 +1668,11 @@ fn build_cruise_prompts_v2(
         if let Some(ref next) = ledger.next_step
             && !next.trim().is_empty()
         {
-            led.push_str(&format!("- 下一步：{}
-", clip_chars(next, 180)));
+            led.push_str(&format!(
+                "- 下一步：{}
+",
+                clip_chars(next, 180)
+            ));
         }
         user_sections.push(led.trim_end().to_owned());
     }
@@ -2574,7 +2639,11 @@ fn run_llm_hygiene_sweep(
         .collect();
     sections.push(format!("[活跃记忆条目]\n{}", entry_lines.join("\n")));
 
-    let reply = llm.complete(sys, &sections.join("\n\n"), &format!("loop-cruise-hygiene-{}", capsule.id))?;
+    let reply = llm.complete(
+        sys,
+        &sections.join("\n\n"),
+        &format!("loop-cruise-hygiene-{}", capsule.id),
+    )?;
     let plan: RawHygienePayload = parse_json_payload(&reply);
     if plan.invalidate_ids.is_empty() {
         return Ok(0);
@@ -2645,9 +2714,17 @@ fn run_llm_rumination_lane(
     if !existing_skills.is_empty() {
         let sk_lines: Vec<String> = existing_skills
             .iter()
-            .map(|s| format!("- [s:{} | paths:{:?}] {}：{}", s.id, s.paths, s.title, s.body))
+            .map(|s| {
+                format!(
+                    "- [s:{} | paths:{:?}] {}：{}",
+                    s.id, s.paths, s.title, s.body
+                )
+            })
             .collect();
-        sections.push(format!("[既有胶囊技能（严禁重复）]\n{}", sk_lines.join("\n")));
+        sections.push(format!(
+            "[既有胶囊技能（严禁重复）]\n{}",
+            sk_lines.join("\n")
+        ));
     }
     if let Some(ref led) = ledger {
         sections.push(format!(
@@ -2674,12 +2751,23 @@ fn run_llm_rumination_lane(
         let mem_lines: Vec<String> = entries
             .iter()
             .take(24)
-            .map(|e| format!("- [m:{} | util={}] {}", e.id, e.utility, clip_chars(&e.text, 220)))
+            .map(|e| {
+                format!(
+                    "- [m:{} | util={}] {}",
+                    e.id,
+                    e.utility,
+                    clip_chars(&e.text, 220)
+                )
+            })
             .collect();
         sections.push(format!("[活跃白名单记忆]\n{}", mem_lines.join("\n")));
     }
 
-    let reply = llm.complete(sys, &sections.join("\n\n"), &format!("loop-cruise-ruminate-{}", capsule.id))?;
+    let reply = llm.complete(
+        sys,
+        &sections.join("\n\n"),
+        &format!("loop-cruise-ruminate-{}", capsule.id),
+    )?;
     let payload: RawRuminationPayload = parse_json_payload(&reply);
 
     // 1. Merge ruminated skills (preserving hits & utility, pruning stale 0-hit skills).
@@ -3507,6 +3595,7 @@ mod tests {
                 demo_hint: None,
                 source_url: None,
                 source_label: None,
+                read_only: false,
                 status: CruiseProposalStatus::Pending,
                 created_at: format!("2026-12-11T04:00:{idx:02}Z"),
                 decided_at: None,
@@ -3772,6 +3861,7 @@ mod tests {
                 demo_hint: None,
                 source_url: None,
                 source_label: None,
+                read_only: false,
                 status: CruiseProposalStatus::Pending,
                 created_at: format!("2026-12-11T03:{idx:02}:00Z"),
                 decided_at: None,
@@ -3790,6 +3880,7 @@ mod tests {
             demo_hint: None,
             source_url: None,
             source_label: None,
+            read_only: false,
             status: CruiseProposalStatus::Pending,
             created_at: "2026-12-11T01:00:00Z".into(),
             decided_at: None,
@@ -3880,6 +3971,7 @@ mod tests {
             demo_hint: None,
             source_url: None,
             source_label: None,
+            read_only: false,
             status: CruiseProposalStatus::Pending,
             created_at: "2026-12-11T05:00:00Z".into(),
             decided_at: None,
@@ -3898,6 +3990,7 @@ mod tests {
                 demo_hint: None,
                 source_url: None,
                 source_label: None,
+                read_only: false,
                 status: CruiseProposalStatus::Dismissed,
                 created_at: format!("2026-12-10T00:00:00Z"),
                 decided_at: Some(format!("2026-12-10T{:02}:{:02}:00Z", idx / 60, idx % 60)),
@@ -4346,6 +4439,7 @@ mod tests {
                 demo_hint: None,
                 source_url: None,
                 source_label: None,
+                read_only: false,
                 status,
                 created_at: format!("2026-12-10T01:{idx:02}:00Z"),
                 decided_at: Some(format!("2026-12-11T02:{idx:02}:00Z")),
@@ -4365,6 +4459,7 @@ mod tests {
             demo_hint: None,
             source_url: None,
             source_label: None,
+            read_only: false,
             status: CruiseProposalStatus::Dismissed,
             created_at: "2026-12-09T01:00:00Z".into(),
             decided_at: Some("2026-12-09T02:00:00Z".into()),
@@ -4383,6 +4478,7 @@ mod tests {
             demo_hint: None,
             source_url: None,
             source_label: None,
+            read_only: false,
             status: CruiseProposalStatus::Pending,
             created_at: "2026-12-11T05:00:00Z".into(),
             decided_at: None,
@@ -4401,6 +4497,7 @@ mod tests {
             demo_hint: None,
             source_url: None,
             source_label: None,
+            read_only: false,
             status: CruiseProposalStatus::Adopted,
             created_at: "2026-12-11T04:00:00Z".into(),
             decided_at: Some("2026-12-11T06:00:00Z".into()),
@@ -4526,7 +4623,10 @@ mod tests {
     impl CruiseLlm for SessionAwareMockLlm {
         fn complete(&self, _sys: &str, user: &str, session_id: &str) -> Result<String> {
             if session_id.starts_with("loop-cruise-hygiene-") {
-                Ok(r#"{"invalidate_ids":[{"id":"__STALE_ID__","superseded_by":"reality"}]}"#.to_owned())
+                Ok(
+                    r#"{"invalidate_ids":[{"id":"__STALE_ID__","superseded_by":"reality"}]}"#
+                        .to_owned(),
+                )
             } else if session_id.starts_with("loop-cruise-ruminate-") {
                 Ok(r#"{
                     "skills": [{
@@ -4556,7 +4656,8 @@ mod tests {
                         "why_now": "内核 V2 与 Cruise 2.0 已就绪",
                         "action_prompt": "检查 MonitorApp/Sources/Loop/MemoryView.swift 行渲染层级"
                     }]
-                }"#.to_owned())
+                }"#
+                .to_owned())
             }
         }
     }
@@ -4565,11 +4666,26 @@ mod tests {
     fn cruise_v2_multilane_hygiene_rumination_and_quota_throttling() {
         // 1. Quota-aware continuous frequency & lane gating
         assert_eq!(frequency_cooldown_secs("continuous"), Some(900));
-        assert_eq!(effective_cooldown_secs_for_quota("continuous", Some(60.0)), Some(900));
-        assert_eq!(effective_cooldown_secs_for_quota("continuous", Some(20.0)), Some(3600));
-        assert_eq!(effective_cooldown_secs_for_quota("continuous", Some(12.0)), None);
-        assert_eq!(select_lanes_for_quota(CruiseLaneMode::Auto, Some(80.0)), (true, true, true));
-        assert_eq!(select_lanes_for_quota(CruiseLaneMode::Auto, Some(20.0)), (true, false, false));
+        assert_eq!(
+            effective_cooldown_secs_for_quota("continuous", Some(60.0)),
+            Some(900)
+        );
+        assert_eq!(
+            effective_cooldown_secs_for_quota("continuous", Some(20.0)),
+            Some(3600)
+        );
+        assert_eq!(
+            effective_cooldown_secs_for_quota("continuous", Some(12.0)),
+            None
+        );
+        assert_eq!(
+            select_lanes_for_quota(CruiseLaneMode::Auto, Some(80.0)),
+            (true, true, true)
+        );
+        assert_eq!(
+            select_lanes_for_quota(CruiseLaneMode::Auto, Some(20.0)),
+            (true, false, false)
+        );
 
         // 2. Full 3-lane execution (`Hygiene -> Rumination -> Proposal`)
         let dir = tempfile::tempdir().unwrap();
@@ -4594,7 +4710,8 @@ mod tests {
             std::slice::from_ref(&e_long.id),
             &[],
             memory::OutcomePolarity::Positive(3),
-        ).unwrap();
+        )
+        .unwrap();
 
         capsules::upsert_capsule_ledger(
             &cap_root,
@@ -4607,7 +4724,8 @@ mod tests {
                 last_task_ref: Some("tsk_1".into()),
                 updated_at: model::now(),
             },
-        ).unwrap();
+        )
+        .unwrap();
 
         let llm = SessionAwareMockLlm;
         let noop = NoopExternalFetcher;
@@ -4621,10 +4739,15 @@ mod tests {
             &noop,
             CruiseLaneMode::All,
             Some(82.4),
-        ).unwrap();
+        )
+        .unwrap();
 
         assert_eq!(outcome.new_proposals.len(), 1);
-        let lanes = outcome.run_status.lanes.as_ref().expect("lanes telemetry present");
+        let lanes = outcome
+            .run_status
+            .lanes
+            .as_ref()
+            .expect("lanes telemetry present");
         assert_eq!(lanes.lane_mode, "all");
         assert!(lanes.hygiene_healed >= 1);
         assert_eq!(lanes.rumination_skills_updated, 1);
@@ -4633,18 +4756,153 @@ mod tests {
         assert_eq!(lanes.quota_remaining_pct, Some(82.4));
 
         // Verify ruminated skill + path glob persisted on capsule
-        let reloaded_cap = capsules::load_capsule(&cap_root, "loop-dev").unwrap().unwrap();
+        let reloaded_cap = capsules::load_capsule(&cap_root, "loop-dev")
+            .unwrap()
+            .unwrap();
         assert!(reloaded_cap.learned_skills.iter().any(|s| {
-            s.title.contains("SQLite WAL") && s.paths == vec!["kernel/src/engine/store.rs".to_owned()]
+            s.title.contains("SQLite WAL")
+                && s.paths == vec!["kernel/src/engine/store.rs".to_owned()]
         }));
 
         // Verify [FALSIFIED] guardrail persisted in loop/research
         let active_mem = memory::read_entries(&mem_root, Some("loop"), Some("research"), None, 10);
-        assert!(active_mem.iter().any(|e| e.is_falsified() && e.text.contains("target 构建缓存")));
+        assert!(
+            active_mem
+                .iter()
+                .any(|e| e.is_falsified() && e.text.contains("target 构建缓存"))
+        );
 
         // Verify CapsuleLedger blocker cleared and next_step updated
-        let updated_ledger = capsules::load_capsule_ledger(&cap_root, "loop-dev").unwrap().unwrap();
+        let updated_ledger = capsules::load_capsule_ledger(&cap_root, "loop-dev")
+            .unwrap()
+            .unwrap();
         assert!(updated_ledger.open_blockers.is_empty());
-        assert_eq!(updated_ledger.next_step.as_deref(), Some("推进 MonitorApp V2 效用与软失效视图"));
+        assert_eq!(
+            updated_ledger.next_step.as_deref(),
+            Some("推进 MonitorApp V2 效用与软失效视图")
+        );
+    }
+
+    #[test]
+    fn infer_proposal_read_only_populates_new_and_legacy_proposals() {
+        assert!(infer_proposal_read_only(
+            Some("运维巡检"),
+            "检查 P620 /hot 磁盘占用"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("外部预警"),
+            "核查依赖安全公告"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("缺陷修复"),
+            "排查 store.rs 锁顺序，全程只读，不要修改任何文件"
+        ));
+        assert!(infer_proposal_read_only(None, "不改代码，输出诊断结论"));
+        assert!(infer_proposal_read_only(
+            None,
+            "禁止创建或修改目录，不执行任何删除"
+        ));
+        assert!(
+            infer_proposal_read_only(Some("缺陷修复"), "全程只读，不要执行 git commit"),
+            "negated git commit in read-only prompt must fail closed to read_only = true"
+        );
+        assert!(
+            infer_proposal_read_only(Some("缺陷修复"), "审计锁顺序，不修改文件、不提交代码"),
+            "negated 提交代码 in read-only prompt must fail closed to read_only = true"
+        );
+        assert!(infer_proposal_read_only(
+            Some("架构演进"),
+            "禁止修改任何文件，仅输出切片审计结论"
+        ));
+        assert!(
+            infer_proposal_read_only(
+                Some("缺陷修复"),
+                &format!(
+                    "{}\n核对最近一次 git commit 并提交代码审查报告",
+                    crate::engine::tmux_runner::READONLY_MARKER
+                )
+            ),
+            "READONLY_MARKER must take highest priority even when git commit / 提交代码 appear"
+        );
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复配置解析分支并执行 git commit"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("体验打磨"),
+            "完成 UI 补丁并提交代码"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("性能优化"),
+            "优化 SQLite 批量索引查询并补齐单测"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cruise_root = dir.path();
+        let capsules_root = dir.path().join("capsules");
+        let memory_root = dir.path().join("memory");
+        capsules::ensure_builtin_capsules(&capsules_root).unwrap();
+
+        // 1. Legacy JSON without `read_only` field is automatically hydrated on load.
+        let legacy_json = r#"{
+          "proposals": [
+            {
+              "id": "crp_legacy_ops",
+              "capsule_id": "infra-ops",
+              "capsule_name": "数据与运维",
+              "title": "巡检 P620 /hot 容量",
+              "proposal_type": "运维巡检",
+              "why_now": "例行检查",
+              "action_prompt": "检查 /hot 分区余量",
+              "status": "pending",
+              "created_at": "2026-12-19T01:00:00Z"
+            },
+            {
+              "id": "crp_legacy_fix",
+              "capsule_id": "loop-dev",
+              "capsule_name": "Loop 开发",
+              "title": "修复状态栏对齐",
+              "proposal_type": "体验打磨",
+              "why_now": "像素对齐",
+              "action_prompt": "修改 StatusBarView.swift 内边距",
+              "status": "pending",
+              "created_at": "2026-12-19T01:05:00Z"
+            }
+          ],
+          "last_runs": {}
+        }"#;
+        fs::write(proposals_path(cruise_root), legacy_json).unwrap();
+        let loaded = load_proposals_file(cruise_root).unwrap();
+        assert!(loaded.proposals[0].read_only);
+        assert!(!loaded.proposals[1].read_only);
+
+        // 2. Newly generated proposals automatically stamp `read_only`.
+        let llm = CapturingLlm {
+            captured: Mutex::new(Vec::new()),
+            response: r#"{
+              "summary": "生成只读诊断提案",
+              "proposals": [
+                {
+                  "title": "只读排查升级梯路由",
+                  "proposal_type": "架构演进",
+                  "impact": "确认路由精确匹配",
+                  "why_now": "消除子串歧义",
+                  "action_prompt": "审计 router.rs 升级梯分支，不要改代码，输出对照清单"
+                }
+              ]
+            }"#
+            .into(),
+        };
+        let out = run_cruise_for_capsule_with_llm(
+            cruise_root,
+            &capsules_root,
+            &memory_root,
+            "loop-dev",
+            &[],
+            Some(&llm),
+        )
+        .unwrap();
+        assert_eq!(out.new_proposals.len(), 1);
+        assert!(out.new_proposals[0].read_only);
     }
 }

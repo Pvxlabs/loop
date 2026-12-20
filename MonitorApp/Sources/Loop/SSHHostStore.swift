@@ -1941,6 +1941,13 @@ enum DispatchClient {
 struct NewTaskSubmissionBinding: Equatable, Sendable {
     let capsuleID: String
     let workspace: String
+    let readOnly: Bool
+
+    init(capsuleID: String, workspace: String, readOnly: Bool = false) {
+        self.capsuleID = capsuleID
+        self.workspace = workspace
+        self.readOnly = readOnly
+    }
 
     var projectName: String? {
         workspace.isEmpty ? nil : (workspace as NSString).lastPathComponent
@@ -2005,7 +2012,12 @@ final class DispatchStore: ObservableObject {
         didSet { saveSelection() }
     }
     @Published var readOnlyMode: Bool = false
+    @Published private(set) var boundAdoptedDraftReadOnly: Bool = false
     @Published var isolationMode: WorkspaceIsolationMode = .auto
+
+    var effectiveNewTaskReadOnly: Bool {
+        readOnlyMode || boundAdoptedDraftReadOnly
+    }
     /// Per-thread explicit overrides chosen in a conversation's follow-up composer.
     /// When absent for a thread, the composer reflects and inherits the task's actual model & effort.
     @Published var threadModelOverrides: [String: ThreadModelOverride] = [:]
@@ -2271,7 +2283,11 @@ final class DispatchStore: ObservableObject {
         let trimmedCapsule = selectedCapsuleID.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCapsuleID = trimmedCapsule.isEmpty ? "auto" : trimmedCapsule
         let workspace = selectedProject.trimmingCharacters(in: .whitespacesAndNewlines)
-        return NewTaskSubmissionBinding(capsuleID: resolvedCapsuleID, workspace: workspace)
+        return NewTaskSubmissionBinding(
+            capsuleID: resolvedCapsuleID,
+            workspace: workspace,
+            readOnly: boundAdoptedDraftReadOnly
+        )
     }
 
     func resetNewTaskSubmissionBinding() {
@@ -2281,6 +2297,15 @@ final class DispatchStore: ObservableObject {
         if !selectedProject.isEmpty {
             selectedProject = ""
         }
+        if boundAdoptedDraftReadOnly {
+            boundAdoptedDraftReadOnly = false
+        }
+    }
+
+    func restoreNewTaskSubmissionBinding(_ binding: NewTaskSubmissionBinding) {
+        selectedCapsuleID = binding.capsuleID
+        selectedProject = binding.workspace
+        boundAdoptedDraftReadOnly = binding.readOnly
     }
 
     func resolveProjectPath(forRepoHints repoHints: [String]) -> String {
@@ -2357,7 +2382,12 @@ final class DispatchStore: ObservableObject {
 
         let matchedProject = resolveProjectPath(forRepoHints: repoHints)
         selectedProject = matchedProject
-        return NewTaskSubmissionBinding(capsuleID: resolvedCapsuleID, workspace: matchedProject)
+        boundAdoptedDraftReadOnly = draft.readOnly
+        return NewTaskSubmissionBinding(
+            capsuleID: resolvedCapsuleID,
+            workspace: matchedProject,
+            readOnly: draft.readOnly
+        )
     }
 
     func selectLocalFolder() {
@@ -2507,6 +2537,7 @@ final class DispatchStore: ObservableObject {
         let binding = currentNewTaskSubmissionBinding()
         let workspace = binding.workspace
         let capsuleID = binding.capsuleID
+        let effectiveReadOnly = readOnlyMode || binding.readOnly
 
         isSubmitting = true
         submitError = nil
@@ -2555,8 +2586,8 @@ final class DispatchStore: ObservableObject {
                 parentTaskID: nil,
                 continueSession: false,
                 capsuleID: capsuleID,
-                readOnly: readOnlyMode,
-                isolation: readOnlyMode ? nil : isolationMode.rawValue
+                readOnly: effectiveReadOnly,
+                isolation: effectiveReadOnly ? nil : isolationMode.rawValue
             )
             Task { await monitor.refreshCapsules() }
             ConversationTurnStore.shared.record(

@@ -95,19 +95,22 @@ struct AdoptedCruiseDraft: Equatable, Sendable {
     let capsuleID: String
     let actionPrompt: String
     let repoHints: [String]
+    let readOnly: Bool
 
     init(
         id: UUID = UUID(),
         proposalID: String,
         capsuleID: String,
         actionPrompt: String,
-        repoHints: [String] = []
+        repoHints: [String] = [],
+        readOnly: Bool = false
     ) {
         self.id = id
         self.proposalID = proposalID
         self.capsuleID = capsuleID
         self.actionPrompt = actionPrompt
         self.repoHints = repoHints
+        self.readOnly = readOnly
     }
 }
 
@@ -817,7 +820,8 @@ final class MonitorStore: ObservableObject {
             proposalID: proposal.id,
             capsuleID: resolvedCapsuleID,
             actionPrompt: proposal.actionPrompt,
-            repoHints: repoHints
+            repoHints: repoHints,
+            readOnly: proposal.readOnly
         )
     }
 

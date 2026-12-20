@@ -705,11 +705,21 @@ fn home() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
+#[cfg(test)]
+std::thread_local! {
+    static TEST_EXTRA_BIN_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn executor_path() -> String {
-    format!(
+    let base = format!(
         "{}/.local/bin:/usr/local/bin:/usr/bin:/bin",
         home().display()
-    )
+    );
+    #[cfg(test)]
+    if let Some(extra) = TEST_EXTRA_BIN_DIR.with(|c| c.borrow().clone()) {
+        return format!("{}:{base}", extra.display());
+    }
+    base
 }
 fn which(binary: &str) -> Option<PathBuf> {
     let candidates: Vec<_> = if binary.contains('/') {
@@ -1556,7 +1566,8 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let dir = tempfile::tempdir_in(root).unwrap();
-        let cwd = dir.path();
+        let cwd_buf = dir.path().canonicalize().unwrap();
+        let cwd = cwd_buf.as_path();
         for args in [
             vec!["init", "-q", "-b", "feature/fixture"],
             vec![
@@ -1602,8 +1613,46 @@ mod tests {
         let (_dir, f, config, _, _) = fixture();
         assert_eq!(config.catalog(), f["catalog"]);
     }
+    struct TestExtraBinGuard {
+        _dir: Option<tempfile::TempDir>,
+    }
+    impl TestExtraBinGuard {
+        fn for_linux_vector_binaries() -> Self {
+            #[cfg(target_os = "linux")]
+            {
+                Self { _dir: None }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let stub_dir = tempfile::tempdir().unwrap();
+                for name in ["systemctl", "journalctl", "getent"] {
+                    if which(name).is_none() {
+                        let stub = stub_dir.path().join(name);
+                        fs::write(&stub, b"#!/bin/sh\nexit 0\n").unwrap();
+                        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                }
+                TEST_EXTRA_BIN_DIR.with(|c| {
+                    *c.borrow_mut() = Some(stub_dir.path().to_path_buf());
+                });
+                Self {
+                    _dir: Some(stub_dir),
+                }
+            }
+        }
+    }
+    impl Drop for TestExtraBinGuard {
+        fn drop(&mut self) {
+            TEST_EXTRA_BIN_DIR.with(|c| {
+                *c.borrow_mut() = None;
+            });
+        }
+    }
+
     #[test]
     fn all_34_command_vectors_match_retired_python() {
+        let _extra_bins = TestExtraBinGuard::for_linux_vector_binaries();
         let (_dir, f, config, task, mut p) = fixture();
         let mut authority = NoAuthority;
         for v in f["vectors"].as_array().unwrap() {
@@ -1623,7 +1672,8 @@ mod tests {
     #[test]
     fn workspace_symlink_production_command_and_argv_escapes_are_denied() {
         let (dir, _, mut config, task, mut p) = fixture();
-        let cwd = dir.path();
+        let cwd_buf = dir.path().canonicalize().unwrap();
+        let cwd = cwd_buf.as_path();
         std::os::unix::fs::symlink("/etc", cwd.join("escape")).unwrap();
         let scope = json!({"capability":"LOCAL_HOST_PROCESS","operation":"development_command","operation_class":"DEVELOPMENT_MUTATION","target":""});
         p["execution_policy"]["operation_scopes"] = json!([scope]);
