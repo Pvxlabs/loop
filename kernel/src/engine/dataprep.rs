@@ -1116,12 +1116,149 @@ fn merge_tree_hardlink(src: &Path, dst: &Path) -> Result<(u64, u64), String> {
     Ok((files, bytes))
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonicalLayer {
+    Raw,
+    Parquet,
+    Tape,
+}
+
+impl CanonicalLayer {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "raw" => Some(Self::Raw),
+            "parquet" => Some(Self::Parquet),
+            "tape" => Some(Self::Tape),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Parquet => "parquet",
+            Self::Tape => "tape",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CanonicalPinsFile {
+    #[serde(default)]
+    schema_version: Option<String>,
+    #[serde(default)]
+    updated_at_utc: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    expires_at_utc: Option<String>,
     #[serde(default)]
     pinned_dates: Vec<String>,
     #[serde(default)]
+    pin_rules: Option<Vec<CanonicalPinRuleInput>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalPinRuleInput {
+    dates: Vec<String>,
+    #[serde(default)]
+    layers: Option<Vec<String>>,
+    #[serde(default)]
+    streams: Option<Vec<String>>,
+    #[serde(default)]
+    hours: Option<Vec<String>>,
+    #[serde(default)]
     expires_at_utc: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveCanonicalPinRule {
+    dates: BTreeSet<String>,
+    layers: BTreeSet<CanonicalLayer>,
+    streams: Option<BTreeSet<String>>,
+    hours: Option<BTreeSet<String>>,
+    expires_at_utc: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct CanonicalManifestPinRule {
+    dates: Vec<String>,
+    layers: Vec<&'static str>,
+    streams: Option<Vec<String>>,
+    hours: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl ActiveCanonicalPinRule {
+    fn to_manifest_rule(&self) -> CanonicalManifestPinRule {
+        CanonicalManifestPinRule {
+            dates: self.dates.iter().cloned().collect(),
+            layers: self.layers.iter().map(|l| l.as_str()).collect(),
+            streams: self.streams.as_ref().map(|s| s.iter().cloned().collect()),
+            hours: self.hours.as_ref().map(|h| h.iter().cloned().collect()),
+            expires_at_utc: self.expires_at_utc.clone(),
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ActiveCanonicalPins {
+    pinned_dates: BTreeSet<String>,
+    pin_rules: Vec<ActiveCanonicalPinRule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PinDecision {
+    Unpinned,
+    FullDay,
+    Hours(BTreeSet<String>),
+}
+
+impl ActiveCanonicalPins {
+    fn decision_for(
+        &self,
+        layer: CanonicalLayer,
+        date_str: &str,
+        stream_key: Option<&str>,
+    ) -> PinDecision {
+        if self.pinned_dates.contains(date_str) {
+            return PinDecision::FullDay;
+        }
+        let mut hours_union = BTreeSet::new();
+        for rule in &self.pin_rules {
+            if !rule.layers.contains(&layer) || !rule.dates.contains(date_str) {
+                continue;
+            }
+            let stream_matches = match (&rule.streams, stream_key) {
+                (None, _) => true,
+                (Some(set), Some(sk)) => set.contains(sk),
+                (Some(_), None) => false,
+            };
+            if !stream_matches {
+                continue;
+            }
+            match &rule.hours {
+                None => return PinDecision::FullDay,
+                Some(hours) => hours_union.extend(hours.iter().cloned()),
+            }
+        }
+        if hours_union.len() == 24 {
+            PinDecision::FullDay
+        } else if !hours_union.is_empty() {
+            PinDecision::Hours(hours_union)
+        } else {
+            PinDecision::Unpinned
+        }
+    }
 }
 
 struct CanonicalLockGuard(fs::File);
@@ -1165,14 +1302,77 @@ fn parse_strict_yyyy_mm_dd(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 
-fn load_active_pinned_dates_at(
+fn is_strict_utc_hour_2digit(s: &str) -> bool {
+    if s.len() != 2 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return false;
+    }
+    (bytes[0] - b'0') * 10 + (bytes[1] - b'0') <= 23
+}
+
+fn parse_strict_stream_key(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let mut parts = s.split('/');
+    let venue = parts.next()?;
+    let market = parts.next()?;
+    let stream = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    if !valid_seg(venue) || !valid_seg(market) || !valid_seg(stream) {
+        return None;
+    }
+    Some(format!("{venue}/{market}/{stream}"))
+}
+
+fn parse_strict_expires_at_utc(
+    exp_raw: &str,
+    pins_path: &Path,
+) -> Result<(String, chrono::DateTime<Utc>), String> {
+    let exp_trimmed = exp_raw.trim();
+    if exp_trimmed.is_empty() {
+        return Err(format!(
+            "invalid expires_at_utc in {}: empty string",
+            pins_path.display()
+        ));
+    }
+    let exp_utc = chrono::DateTime::parse_from_rfc3339(exp_trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+        .or_else(|| {
+            parse_strict_yyyy_mm_dd(exp_trimmed)
+                .and_then(|d| d.and_hms_nano_opt(23, 59, 59, 999_999_999))
+                .map(|ndt| Utc.from_utc_datetime(&ndt))
+        })
+        .ok_or_else(|| {
+            format!(
+                "invalid expires_at_utc {:?} in {}",
+                exp_raw,
+                pins_path.display()
+            )
+        })?;
+    Ok((exp_trimmed.to_string(), exp_utc))
+}
+
+fn load_active_pins_at(
     canonical_root: &Path,
     now_utc: chrono::DateTime<Utc>,
-) -> Result<BTreeSet<String>, String> {
+) -> Result<ActiveCanonicalPins, String> {
     let pins_path = canonical_root.join(CANONICAL_PINS_FILE);
     let meta = match fs::symlink_metadata(&pins_path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ActiveCanonicalPins::default());
+        }
         Err(err) => return Err(format!("stat {}: {err}", pins_path.display())),
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1217,37 +1417,31 @@ fn load_active_pinned_dates_at(
     };
     let parsed = serde_json::from_str::<CanonicalPinsFile>(&raw)
         .map_err(|e| format!("parse {}: {e}", pins_path.display()))?;
+    let _ = (&parsed.updated_at_utc, &parsed.reason);
 
-    let mut expired = false;
-    if let Some(exp_raw) = parsed.expires_at_utc.as_deref() {
-        let exp_trimmed = exp_raw.trim();
-        if exp_trimmed.is_empty() {
+    match parsed.schema_version.as_deref() {
+        None | Some("1") | Some("2") => {}
+        Some(other) => {
             return Err(format!(
-                "invalid expires_at_utc in {}: empty string",
+                "invalid schema_version {:?} in {}: expected \"1\" or \"2\"",
+                other,
                 pins_path.display()
             ));
         }
-        let exp_utc = chrono::DateTime::parse_from_rfc3339(exp_trimmed)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|| {
-                parse_strict_yyyy_mm_dd(exp_trimmed)
-                    .and_then(|d| d.and_hms_nano_opt(23, 59, 59, 999_999_999))
-                    .map(|ndt| Utc.from_utc_datetime(&ndt))
-            })
-            .ok_or_else(|| {
-                format!(
-                    "invalid expires_at_utc {:?} in {}",
-                    exp_raw,
-                    pins_path.display()
-                )
-            })?;
-        if now_utc > exp_utc {
-            expired = true;
-        }
+    }
+    if parsed.schema_version.as_deref() == Some("1") && parsed.pin_rules.is_some() {
+        return Err(format!(
+            "invalid {}: schema_version \"1\" cannot include pin_rules",
+            pins_path.display()
+        ));
     }
 
-    let mut dates = BTreeSet::new();
+    let top_exp = match parsed.expires_at_utc.as_deref() {
+        Some(exp_raw) => Some(parse_strict_expires_at_utc(exp_raw, &pins_path)?.1),
+        None => None,
+    };
+
+    let mut pinned_dates = BTreeSet::new();
     for entry in &parsed.pinned_dates {
         let d = parse_strict_yyyy_mm_dd(entry).ok_or_else(|| {
             format!(
@@ -1256,13 +1450,170 @@ fn load_active_pinned_dates_at(
                 pins_path.display()
             )
         })?;
-        dates.insert(d.format("%Y-%m-%d").to_string());
+        pinned_dates.insert(d.format("%Y-%m-%d").to_string());
     }
 
-    if expired {
-        return Ok(BTreeSet::new());
+    let mut validated_rules: Vec<(ActiveCanonicalPinRule, Option<chrono::DateTime<Utc>>)> =
+        Vec::new();
+    if let Some(raw_rules) = &parsed.pin_rules {
+        for (idx, rule_in) in raw_rules.iter().enumerate() {
+            if rule_in.dates.is_empty() {
+                return Err(format!(
+                    "invalid pin_rules[{idx}].dates in {}: must not be empty",
+                    pins_path.display()
+                ));
+            }
+            let mut dates = BTreeSet::new();
+            for entry in &rule_in.dates {
+                let d = parse_strict_yyyy_mm_dd(entry).ok_or_else(|| {
+                    format!(
+                        "invalid pin_rules[{idx}].dates entry {:?} in {}: expected YYYY-MM-DD",
+                        entry,
+                        pins_path.display()
+                    )
+                })?;
+                dates.insert(d.format("%Y-%m-%d").to_string());
+            }
+
+            let hours = match &rule_in.hours {
+                Some(raw_hours) => {
+                    if raw_hours.is_empty() {
+                        return Err(format!(
+                            "invalid pin_rules[{idx}].hours in {}: must not be empty",
+                            pins_path.display()
+                        ));
+                    }
+                    let mut set = BTreeSet::new();
+                    for raw_h in raw_hours {
+                        let h = raw_h.trim();
+                        if !is_strict_utc_hour_2digit(h) {
+                            return Err(format!(
+                                "invalid pin_rules[{idx}].hours entry {:?} in {}: expected \"00\"..\"23\"",
+                                raw_h,
+                                pins_path.display()
+                            ));
+                        }
+                        set.insert(h.to_string());
+                    }
+                    Some(set)
+                }
+                None => None,
+            };
+
+            let layers = match &rule_in.layers {
+                Some(raw_layers) => {
+                    if raw_layers.is_empty() {
+                        return Err(format!(
+                            "invalid pin_rules[{idx}].layers in {}: must not be empty",
+                            pins_path.display()
+                        ));
+                    }
+                    let mut set = BTreeSet::new();
+                    for raw_l in raw_layers {
+                        let layer = CanonicalLayer::parse(raw_l).ok_or_else(|| {
+                            format!(
+                                "invalid pin_rules[{idx}].layers entry {:?} in {}: expected \"raw\", \"parquet\", or \"tape\"",
+                                raw_l,
+                                pins_path.display()
+                            )
+                        })?;
+                        set.insert(layer);
+                    }
+                    if hours.is_some() && set.contains(&CanonicalLayer::Parquet) {
+                        return Err(format!(
+                            "invalid pin_rules[{idx}] in {}: hours cannot be combined with \"parquet\" layer",
+                            pins_path.display()
+                        ));
+                    }
+                    set
+                }
+                None => {
+                    if hours.is_some() {
+                        return Err(format!(
+                            "invalid pin_rules[{idx}] in {}: layers must be explicitly specified when hours is set",
+                            pins_path.display()
+                        ));
+                    }
+                    BTreeSet::from([
+                        CanonicalLayer::Raw,
+                        CanonicalLayer::Parquet,
+                        CanonicalLayer::Tape,
+                    ])
+                }
+            };
+
+            let streams = match &rule_in.streams {
+                Some(raw_streams) => {
+                    if raw_streams.is_empty() {
+                        return Err(format!(
+                            "invalid pin_rules[{idx}].streams in {}: must not be empty",
+                            pins_path.display()
+                        ));
+                    }
+                    let mut set = BTreeSet::new();
+                    for raw_s in raw_streams {
+                        let sk = parse_strict_stream_key(raw_s).ok_or_else(|| {
+                            format!(
+                                "invalid pin_rules[{idx}].streams entry {:?} in {}: expected <venue>/<market>/<stream>",
+                                raw_s,
+                                pins_path.display()
+                            )
+                        })?;
+                        set.insert(sk);
+                    }
+                    Some(set)
+                }
+                None => None,
+            };
+
+            let (rule_exp_str, rule_exp_utc) = match rule_in.expires_at_utc.as_deref() {
+                Some(exp_raw) => {
+                    let (s, dt) = parse_strict_expires_at_utc(exp_raw, &pins_path)?;
+                    (Some(s), Some(dt))
+                }
+                None => (None, None),
+            };
+
+            let reason = rule_in
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            validated_rules.push((
+                ActiveCanonicalPinRule {
+                    dates,
+                    layers,
+                    streams,
+                    hours,
+                    expires_at_utc: rule_exp_str,
+                    reason,
+                },
+                rule_exp_utc,
+            ));
+        }
     }
-    Ok(dates)
+
+    if top_exp.is_some_and(|exp_utc| now_utc > exp_utc) {
+        return Ok(ActiveCanonicalPins::default());
+    }
+
+    let pin_rules = validated_rules
+        .into_iter()
+        .filter_map(|(rule, exp_utc)| {
+            if exp_utc.is_some_and(|dt| now_utc > dt) {
+                None
+            } else {
+                Some(rule)
+            }
+        })
+        .collect();
+
+    Ok(ActiveCanonicalPins {
+        pinned_dates,
+        pin_rules,
+    })
 }
 
 fn extract_date_from_name(name: &str) -> Option<NaiveDate> {
@@ -1286,7 +1637,41 @@ fn extract_date_from_name(name: &str) -> Option<NaiveDate> {
     None
 }
 
-fn prune_dated_tree(root: &Path, cutoff: NaiveDate, pinned_dates: &BTreeSet<String>) -> u64 {
+fn strip_nonempty_prefix<'a>(segment: &'a str, prefix: &str) -> &'a str {
+    match segment.strip_prefix(prefix) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => segment,
+    }
+}
+
+fn derive_stream_key(ancestors: &[String]) -> Option<String> {
+    if ancestors.len() < 4 {
+        return None;
+    }
+    let len = ancestors.len();
+    let venue = strip_nonempty_prefix(&ancestors[len - 4], "venue=");
+    let market = strip_nonempty_prefix(&ancestors[len - 3], "market=");
+    let stream = strip_nonempty_prefix(&ancestors[len - 2], "stream=");
+    Some(format!("{venue}/{market}/{stream}"))
+}
+
+fn prune_dated_tree(
+    root: &Path,
+    layer: CanonicalLayer,
+    cutoff: NaiveDate,
+    pins: &ActiveCanonicalPins,
+) -> u64 {
+    let mut ancestors = Vec::new();
+    prune_dated_tree_inner(root, layer, cutoff, pins, &mut ancestors)
+}
+
+fn prune_dated_tree_inner(
+    root: &Path,
+    layer: CanonicalLayer,
+    cutoff: NaiveDate,
+    pins: &ActiveCanonicalPins,
+    ancestors: &mut Vec<String>,
+) -> u64 {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return 0;
     };
@@ -1305,24 +1690,76 @@ fn prune_dated_tree(root: &Path, cutoff: NaiveDate, pinned_dates: &BTreeSet<Stri
         let ft = meta.file_type();
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(d) = extract_date_from_name(&name) {
-            let ds = d.format("%Y-%m-%d").to_string();
-            if pinned_dates.contains(&ds) {
-                continue;
-            }
             if d < cutoff {
-                let ok = if ft.is_dir() {
-                    fs::remove_dir_all(&path).is_ok()
-                } else {
-                    fs::remove_file(&path).is_ok()
-                };
-                if ok {
-                    removed += 1;
+                let ds = d.format("%Y-%m-%d").to_string();
+                let stream_key = derive_stream_key(ancestors);
+                match pins.decision_for(layer, &ds, stream_key.as_deref()) {
+                    PinDecision::FullDay => {}
+                    PinDecision::Unpinned => {
+                        let ok = if ft.is_dir() {
+                            fs::remove_dir_all(&path).is_ok()
+                        } else {
+                            fs::remove_file(&path).is_ok()
+                        };
+                        if ok {
+                            removed += 1;
+                        }
+                    }
+                    PinDecision::Hours(keep_hours) => {
+                        if ft.is_dir() {
+                            if let Ok(hour_entries) = fs::read_dir(&path) {
+                                let mut had_err = false;
+                                for child_res in hour_entries {
+                                    let Ok(child) = child_res else {
+                                        had_err = true;
+                                        continue;
+                                    };
+                                    let child_os = child.file_name();
+                                    let Some(child_name) = child_os.to_str() else {
+                                        continue;
+                                    };
+                                    if !is_strict_utc_hour_2digit(child_name) {
+                                        continue;
+                                    }
+                                    if keep_hours.contains(child_name) {
+                                        continue;
+                                    }
+                                    let child_path = child.path();
+                                    let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                                        had_err = true;
+                                        continue;
+                                    };
+                                    let ok = if child_meta.file_type().is_dir() {
+                                        fs::remove_dir_all(&child_path).is_ok()
+                                    } else {
+                                        fs::remove_file(&child_path).is_ok()
+                                    };
+                                    if ok {
+                                        removed += 1;
+                                    }
+                                }
+                                if !had_err
+                                    && fs::read_dir(&path)
+                                        .map(|mut it| it.next().is_none())
+                                        .unwrap_or(false)
+                                {
+                                    let _ = fs::remove_dir(&path);
+                                }
+                            }
+                        } else if ft.is_file() {
+                            // Fail-closed: retain single-file full-day archives (e.g. `2026-12-14.hfttape`).
+                        } else if fs::remove_file(&path).is_ok() {
+                            removed += 1;
+                        }
+                    }
                 }
-                continue;
             }
+            continue;
         }
         if ft.is_dir() {
-            removed += prune_dated_tree(&path, cutoff, pinned_dates);
+            ancestors.push(name);
+            removed += prune_dated_tree_inner(&path, layer, cutoff, pins, ancestors);
+            ancestors.pop();
             // Clean up empty intermediate directories after pruning.
             if fs::read_dir(&path)
                 .map(|mut it| it.next().is_none())
@@ -1498,7 +1935,7 @@ fn write_canonical_manifest(
     canonical_root: &Path,
     now_utc: chrono::DateTime<Utc>,
 ) -> Result<(), String> {
-    let pinned_dates = load_active_pinned_dates_at(canonical_root, now_utc)?;
+    let active_pins = load_active_pins_at(canonical_root, now_utc)?;
 
     let mut raw_dates = BTreeSet::new();
     let raw_bytes = scan_tree_dates_and_bytes(&canonical_root.join("raw"), &mut raw_dates);
@@ -1527,7 +1964,12 @@ fn write_canonical_manifest(
         }
     }
 
-    let sorted_pinned: Vec<String> = pinned_dates.into_iter().collect();
+    let sorted_pinned: Vec<String> = active_pins.pinned_dates.into_iter().collect();
+    let pin_rules: Vec<CanonicalManifestPinRule> = active_pins
+        .pin_rules
+        .iter()
+        .map(ActiveCanonicalPinRule::to_manifest_rule)
+        .collect();
 
     let manifest = serde_json::json!({
         "schema_version": "1",
@@ -1539,6 +1981,7 @@ fn write_canonical_manifest(
             "scratch": RETENTION_SCRATCH_DAYS,
         },
         "pinned_dates": sorted_pinned,
+        "pin_rules": pin_rules,
         "raw": {
             "dates": raw_dates.into_iter().collect::<Vec<_>>(),
             "bytes": raw_bytes,
@@ -1627,22 +2070,25 @@ fn merge_and_prune_canonical(
     ensure_canonical_compat_symlinks(hot_root);
 
     let now_utc = chrono::DateTime::<Utc>::from(SystemTime::now());
-    let pinned_dates = load_active_pinned_dates_at(&canonical_root, now_utc)?;
+    let active_pins = load_active_pins_at(&canonical_root, now_utc)?;
 
     let pruned_raw = prune_dated_tree(
         &canonical_root.join("raw"),
+        CanonicalLayer::Raw,
         today_utc - ChronoDuration::days(RETENTION_RAW_DAYS),
-        &pinned_dates,
+        &active_pins,
     );
     let pruned_parquet = prune_dated_tree(
         &canonical_root.join("parquet"),
+        CanonicalLayer::Parquet,
         today_utc - ChronoDuration::days(RETENTION_PARQUET_DAYS),
-        &pinned_dates,
+        &active_pins,
     );
     let pruned_tape = prune_dated_tree(
         &canonical_root.join("tape"),
+        CanonicalLayer::Tape,
         today_utc - ChronoDuration::days(RETENTION_TAPE_DAYS),
-        &pinned_dates,
+        &active_pins,
     );
     let pruned_scratch = prune_scratch_dir(&hot_root.join("scratch"), RETENTION_SCRATCH_DAYS);
     let total_pruned = pruned_raw + pruned_parquet + pruned_tape + pruned_scratch;
@@ -2556,7 +3002,12 @@ mod tests {
         );
 
         let cutoff = NaiveDate::from_ymd_opt(2026, 12, 05).unwrap();
-        let pruned = prune_dated_tree(&raw_tree, cutoff, &BTreeSet::new());
+        let pruned = prune_dated_tree(
+            &raw_tree,
+            CanonicalLayer::Raw,
+            cutoff,
+            &ActiveCanonicalPins::default(),
+        );
         assert_eq!(pruned, 1, "expired dated symlink itself should be unlinked");
         assert!(dated_escape.symlink_metadata().is_err());
         assert!(
@@ -2598,5 +3049,729 @@ mod tests {
         assert!(recovered.active_run.is_none());
         assert_eq!(recovered.recent_runs.len(), 1);
         assert_eq!(recovered.recent_runs[0].status, "failed");
+    }
+
+    #[test]
+    fn pins_v2_filters_by_layer_stream_and_hour_without_polluting_manifest_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot = dir.path();
+        let canonical = hot.join("canonical");
+        let stage = hot.join("tmp/_stage_pins_v2");
+
+        // 1. Stream + layer filtering on 2026-12-10 (`raw` only, `okx/perp/trade` only):
+        let keep_raw_stream =
+            canonical.join("raw/v2-multi-venue/okx/perp/trade/BTC/2026-12-10/00");
+        let drop_raw_other_stream =
+            canonical.join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-10/00");
+        let drop_tape_unpinned_layer = canonical.join("tape/okx/perp/trade/BTC/2026-12-10/00");
+        for d in [
+            &keep_raw_stream,
+            &drop_raw_other_stream,
+            &drop_tape_unpinned_layer,
+        ] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("part.bin"), b"stream-test").unwrap();
+        }
+
+        // 2. Parquet `venue=.../market=.../stream=.../symbol=.../date=...` stream matching on 2026-12-11:
+        let keep_pq_stream = canonical
+            .join("parquet/venue=okx/market=perp/stream=trade/symbol=BTC/date=2026-12-11");
+        let drop_pq_other_stream = canonical
+            .join("parquet/venue=binance/market=perp/stream=bbo/symbol=BTC/date=2026-12-11");
+        for d in [&keep_pq_stream, &drop_pq_other_stream] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("part-0.parquet"), b"pq-data").unwrap();
+        }
+
+        // 3. Cross-day hour-level filtering:
+        // - `2026-12-14`: pin `hours: ["23"]` on `raw` + `tape` for `okx/perp/trade`.
+        //   * `BTC` has all 24 hours `"00".."23"` -> `"00".."22"` deleted, `"23"` kept.
+        //   * `ETH` only has `"00".."20"` -> all hours deleted, empty `2026-12-14` and empty `ETH` cleaned.
+        // - `2026-12-13`: pin `hours: ["23"]` on `raw` for `okx/perp/trade`, where `SOL` only has `"00".."20"`.
+        //   * After deleting `"00".."20"`, empty `2026-12-13` and `SOL` are removed so `"2026-12-13"`
+        //     must NOT pollute `manifest["raw"]["dates"]`.
+        let btc_2026_12_14 = canonical.join("raw/v2-multi-venue/okx/perp/trade/BTC/2026-12-14");
+        for h in 0..=23u8 {
+            let hd = btc_2026_12_14.join(format!("{h:02}"));
+            fs::create_dir_all(&hd).unwrap();
+            fs::write(hd.join("chunk.bin"), b"btc").unwrap();
+        }
+        let eth_symbol_dir = canonical.join("raw/v2-multi-venue/okx/perp/trade/ETH");
+        let eth_2026_12_14 = eth_symbol_dir.join("2026-12-14");
+        for h in 0..=20u8 {
+            let hd = eth_2026_12_14.join(format!("{h:02}"));
+            fs::create_dir_all(&hd).unwrap();
+            fs::write(hd.join("chunk.bin"), b"eth").unwrap();
+        }
+        let sol_symbol_dir = canonical.join("raw/v2-multi-venue/okx/perp/trade/SOL");
+        let sol_2026_12_13 = sol_symbol_dir.join("2026-12-13");
+        for h in 0..=20u8 {
+            let hd = sol_2026_12_13.join(format!("{h:02}"));
+            fs::create_dir_all(&hd).unwrap();
+            fs::write(hd.join("chunk.bin"), b"sol").unwrap();
+        }
+
+        // 4. Fail-closed single-file full-day archive & unbucketed file under `PinDecision::Hours`:
+        let tape_btc_dir = canonical.join("tape/okx/perp/trade/BTC");
+        fs::create_dir_all(&tape_btc_dir).unwrap();
+        let keep_single_file_tape = tape_btc_dir.join("2026-12-14.hfttape");
+        fs::write(&keep_single_file_tape, b"full-day-tape").unwrap();
+
+        let tape_unpinned_dir = canonical.join("tape/binance/perp/bbo/BTC");
+        fs::create_dir_all(&tape_unpinned_dir).unwrap();
+        let drop_unpinned_single_file_tape = tape_unpinned_dir.join("2026-12-14.hfttape");
+        fs::write(&drop_unpinned_single_file_tape, b"unpinned-tape").unwrap();
+
+        let tape_xrp_2026_12_14 = canonical.join("tape/okx/perp/trade/XRP/2026-12-14");
+        fs::create_dir_all(tape_xrp_2026_12_14.join("00")).unwrap();
+        fs::write(tape_xrp_2026_12_14.join("00/chunk.tape"), b"drop-h00").unwrap();
+        fs::write(
+            tape_xrp_2026_12_14.join("unbucketed.tape"),
+            b"keep-unbucketed",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let external_precious = {
+            let ext = hot.join("external_hours_target");
+            fs::create_dir_all(&ext).unwrap();
+            fs::write(ext.join("keep.bin"), b"precious").unwrap();
+            let link_sym_dir = canonical.join("raw/v2-multi-venue/okx/perp/trade/LINK");
+            fs::create_dir_all(&link_sym_dir).unwrap();
+            std::os::unix::fs::symlink(&ext, link_sym_dir.join("2026-12-14")).unwrap();
+            ext
+        };
+
+        // Stage a fresh window (2026-12-29).
+        let staged_raw = stage.join("raw/v2-multi-venue/okx/perp/trade/BTC/2026-12-29/00");
+        fs::create_dir_all(&staged_raw).unwrap();
+        fs::write(staged_raw.join("fresh.bin"), b"fresh").unwrap();
+        fs::create_dir_all(stage.join("meta")).unwrap();
+        fs::write(stage.join("meta/_SEALED"), "ok").unwrap();
+
+        let future_exp = (chrono::DateTime::<Utc>::from(SystemTime::now())
+            + ChronoDuration::hours(48))
+        .to_rfc3339();
+        fs::write(
+            canonical.join("pins.json"),
+            serde_json::json!({
+                "schema_version": "2",
+                "updated_at_utc": "2026-12-29T00:00:00Z",
+                "reason": "targeted retention test",
+                "pin_rules": [
+                    {
+                        "dates": ["2026-12-10"],
+                        "layers": ["raw"],
+                        "streams": ["okx/perp/trade"],
+                        "reason": "raw trade full-day"
+                    },
+                    {
+                        "dates": ["2026-12-11"],
+                        "layers": ["parquet"],
+                        "streams": ["okx/perp/trade"]
+                    },
+                    {
+                        "dates": ["2026-12-14", "2026-12-13"],
+                        "layers": ["tape", "raw"],
+                        "streams": ["okx/perp/trade"],
+                        "hours": ["23"],
+                        "expires_at_utc": future_exp,
+                        "reason": "utc rollover hour"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Today = 2026-12-30 -> raw cutoff = 2026-12-23 (7d), parquet/tape cutoff = 2026-12-16 (14d).
+        let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        merge_and_prune_canonical(
+            hot,
+            &stage,
+            "2026-12-29T00:00:00+00:00",
+            false,
+            false,
+            today,
+        )
+        .unwrap();
+
+        assert!(
+            keep_raw_stream.join("part.bin").is_file(),
+            "pinned okx/perp/trade raw stream must be retained"
+        );
+        assert!(
+            !canonical
+                .join("raw/v2-multi-venue/binance")
+                .exists(),
+            "unpinned binance/perp/bbo stream and empty parent dirs must be pruned"
+        );
+        assert!(
+            !drop_tape_unpinned_layer.exists(),
+            "unpinned tape layer for 2026-12-10 must be pruned"
+        );
+
+        assert!(
+            keep_pq_stream.join("part-0.parquet").is_file(),
+            "pinned parquet venue=/market=/stream= path must match okx/perp/trade"
+        );
+        assert!(
+            !canonical.join("parquet/venue=binance").exists(),
+            "unpinned parquet stream and empty parent dirs must be pruned"
+        );
+
+        for h in 0..=22u8 {
+            assert!(
+                !btc_2026_12_14.join(format!("{h:02}")).exists(),
+                "unpinned hour {h:02} must be pruned on 2026-12-14"
+            );
+        }
+        assert!(
+            btc_2026_12_14.join("23/chunk.bin").is_file(),
+            "pinned hour 23 must be retained on 2026-12-14"
+        );
+
+        assert!(
+            !eth_2026_12_14.exists() && !eth_symbol_dir.exists(),
+            "ETH with only 00..20 must have empty date shell and empty symbol dir removed"
+        );
+        assert!(
+            !sol_2026_12_13.exists() && !sol_symbol_dir.exists(),
+            "SOL on 2026-12-13 with only 00..20 must have empty date shell and symbol dir removed"
+        );
+
+        assert!(
+            keep_single_file_tape.is_file(),
+            "single-file .hfttape archive must be fail-closed retained under hour-level pin"
+        );
+        assert!(
+            !drop_unpinned_single_file_tape.exists(),
+            "unpinned stream single-file .hfttape must be pruned"
+        );
+        assert!(
+            !tape_xrp_2026_12_14.join("00").exists()
+                && tape_xrp_2026_12_14.join("unbucketed.tape").is_file(),
+            "hour 00 must be pruned while non-2-digit-hour file is fail-closed retained"
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(
+                !canonical
+                    .join("raw/v2-multi-venue/okx/perp/trade/LINK")
+                    .exists(),
+                "expired dated symlink under Hours decision must be unlinked and empty symbol dir cleaned"
+            );
+            assert!(
+                external_precious.join("keep.bin").is_file(),
+                "symlink target must remain untouched"
+            );
+        }
+
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(canonical.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["schema_version"], "1");
+        assert_eq!(manifest["pinned_dates"], serde_json::json!([]));
+        assert_eq!(
+            manifest["raw"]["dates"],
+            serde_json::json!(["2026-12-10", "2026-12-14", "2026-12-29"]),
+            "2026-12-13 empty shell must not pollute manifest raw dates"
+        );
+        assert_eq!(
+            manifest["parquet"]["dates"],
+            serde_json::json!(["2026-12-11"])
+        );
+        assert_eq!(manifest["tape"]["dates"], serde_json::json!(["2026-12-14"]));
+        assert_eq!(
+            manifest["pin_rules"],
+            serde_json::json!([
+                {
+                    "dates": ["2026-12-10"],
+                    "layers": ["raw"],
+                    "streams": ["okx/perp/trade"],
+                    "hours": null,
+                    "reason": "raw trade full-day"
+                },
+                {
+                    "dates": ["2026-12-11"],
+                    "layers": ["parquet"],
+                    "streams": ["okx/perp/trade"],
+                    "hours": null
+                },
+                {
+                    "dates": ["2026-12-13", "2026-12-14"],
+                    "layers": ["raw", "tape"],
+                    "streams": ["okx/perp/trade"],
+                    "hours": ["23"],
+                    "expires_at_utc": future_exp,
+                    "reason": "utc rollover hour"
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn pins_v2_merges_multi_rule_unions_full_day_priority_and_independent_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot = dir.path();
+        let canonical = hot.join("canonical");
+        let stage = hot.join("tmp/_stage_pins_v2_union");
+
+        // Helper to populate hour directories on raw streams.
+        let mk_raw_hours = |stream_subpath: &str, date: &str, hours: &[&str]| {
+            for h in hours {
+                let p = canonical
+                    .join("raw/v2-multi-venue")
+                    .join(stream_subpath)
+                    .join("BTC")
+                    .join(date)
+                    .join(h);
+                fs::create_dir_all(&p).unwrap();
+                fs::write(p.join("f.bin"), b"x").unwrap();
+            }
+        };
+
+        // 2026-12-01: rule-level expired -> pruned.
+        mk_raw_hours("okx/perp/trade", "2026-12-01", &["00", "23"]);
+        // 2026-12-02: rule-level future date (`YYYY-MM-DD`) -> retained.
+        mk_raw_hours("okx/perp/trade", "2026-12-02", &["00"]);
+        // 2026-12-05: one rule pins `hours: ["23"]`, another pins full-day (`hours: None`) -> FullDay wins.
+        mk_raw_hours("okx/perp/trade", "2026-12-05", &["00", "23"]);
+        // 2026-12-06: rule pins `hours: ["23"]`, top-level `pinned_dates` pins `"2026-12-06"` -> FullDay wins.
+        mk_raw_hours("okx/perp/trade", "2026-12-06", &["00", "23"]);
+        // 2026-12-07: union of stream-specific `["01", "05"]` and wildcard-stream `["05", "22"]`.
+        mk_raw_hours("okx/perp/trade", "2026-12-07", &["00", "01", "05", "22"]);
+        mk_raw_hours("binance/perp/bbo", "2026-12-07", &["01", "05", "22"]);
+
+        fs::create_dir_all(stage.join("raw/v2-multi-venue")).unwrap();
+        fs::create_dir_all(stage.join("meta")).unwrap();
+        fs::write(stage.join("meta/_SEALED"), "ok").unwrap();
+
+        let now_dt = chrono::DateTime::<Utc>::from(SystemTime::now());
+        let past_exp = (now_dt - ChronoDuration::hours(2)).to_rfc3339();
+        let future_date_exp = (now_dt + ChronoDuration::days(10))
+            .format("%Y-%m-%d")
+            .to_string();
+        let future_top_exp = (now_dt + ChronoDuration::hours(24)).to_rfc3339();
+
+        fs::write(
+            canonical.join("pins.json"),
+            serde_json::json!({
+                "schema_version": "2",
+                "expires_at_utc": future_top_exp,
+                "pinned_dates": ["2026-12-06"],
+                "pin_rules": [
+                    {
+                        "dates": ["2026-12-01"],
+                        "layers": ["raw"],
+                        "expires_at_utc": past_exp,
+                        "reason": "already expired rule"
+                    },
+                    {
+                        "dates": ["2026-12-02"],
+                        "expires_at_utc": future_date_exp,
+                        "reason": "active rule with YYYY-MM-DD expiry"
+                    },
+                    {
+                        "dates": ["2026-12-05", "2026-12-06"],
+                        "layers": ["raw"],
+                        "streams": ["okx/perp/trade"],
+                        "hours": ["23"]
+                    },
+                    {
+                        "dates": ["2026-12-05"],
+                        "layers": ["raw"],
+                        "streams": ["okx/perp/trade"]
+                    },
+                    {
+                        "dates": ["2026-12-07"],
+                        "layers": ["raw"],
+                        "streams": ["okx/perp/trade"],
+                        "hours": ["05", "01"]
+                    },
+                    {
+                        "dates": ["2026-12-07"],
+                        "layers": ["raw"],
+                        "hours": ["22", "05"]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Verify 24-hour union upgrades `PinDecision` directly to `FullDay`.
+        let h_first_half: BTreeSet<String> = (0..12).map(|h| format!("{h:02}")).collect();
+        let h_second_half: BTreeSet<String> = (12..24).map(|h| format!("{h:02}")).collect();
+        let full_24_pins = ActiveCanonicalPins {
+            pinned_dates: BTreeSet::new(),
+            pin_rules: vec![
+                ActiveCanonicalPinRule {
+                    dates: BTreeSet::from(["2026-12-08".to_string()]),
+                    layers: BTreeSet::from([CanonicalLayer::Raw]),
+                    streams: None,
+                    hours: Some(h_first_half),
+                    expires_at_utc: None,
+                    reason: None,
+                },
+                ActiveCanonicalPinRule {
+                    dates: BTreeSet::from(["2026-12-08".to_string()]),
+                    layers: BTreeSet::from([CanonicalLayer::Raw]),
+                    streams: None,
+                    hours: Some(h_second_half),
+                    expires_at_utc: None,
+                    reason: None,
+                },
+            ],
+        };
+        assert_eq!(
+            full_24_pins.decision_for(CanonicalLayer::Raw, "2026-12-08", Some("okx/perp/trade")),
+            PinDecision::FullDay
+        );
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        merge_and_prune_canonical(
+            hot,
+            &stage,
+            "2026-12-24T00:00:00+00:00",
+            false,
+            false,
+            today,
+        )
+        .unwrap();
+
+        let okx_btc = canonical.join("raw/v2-multi-venue/okx/perp/trade/BTC");
+        let bnb_btc = canonical.join("raw/v2-multi-venue/binance/perp/bbo/BTC");
+        assert!(
+            !okx_btc.join("2026-12-01").exists(),
+            "expired rule must allow pruning 2026-12-01"
+        );
+        assert!(
+            okx_btc.join("2026-12-02/00/f.bin").is_file(),
+            "unexpired rule must retain 2026-12-02"
+        );
+        assert!(
+            okx_btc.join("2026-12-05/00/f.bin").is_file()
+                && okx_btc.join("2026-12-05/23/f.bin").is_file(),
+            "full-day rule must override hour-only rule on 2026-12-05"
+        );
+        assert!(
+            okx_btc.join("2026-12-06/00/f.bin").is_file()
+                && okx_btc.join("2026-12-06/23/f.bin").is_file(),
+            "top-level pinned_dates must override hour-only rule on 2026-12-06"
+        );
+        assert!(
+            !okx_btc.join("2026-12-07/00").exists()
+                && okx_btc.join("2026-12-07/01/f.bin").is_file()
+                && okx_btc.join("2026-12-07/05/f.bin").is_file()
+                && okx_btc.join("2026-12-07/22/f.bin").is_file(),
+            "okx/perp/trade on 2026-12-07 must retain union [01, 05, 22] and prune 00"
+        );
+        assert!(
+            !bnb_btc.join("2026-12-07/01").exists()
+                && bnb_btc.join("2026-12-07/05/f.bin").is_file()
+                && bnb_btc.join("2026-12-07/22/f.bin").is_file(),
+            "binance/perp/bbo on 2026-12-07 must only match wildcard-stream rule [05, 22]"
+        );
+
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(canonical.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["pinned_dates"], serde_json::json!(["2026-12-06"]));
+        let active_rules = manifest["pin_rules"].as_array().unwrap();
+        assert_eq!(
+            active_rules.len(),
+            5,
+            "expired rule for 2026-12-01 must be excluded from active pin_rules"
+        );
+        assert_eq!(
+            active_rules[0]["layers"],
+            serde_json::json!(["raw", "parquet", "tape"]),
+            "rule without explicit layers must default to all three layers"
+        );
+
+        // Once top-level `expires_at_utc` expires, all `pinned_dates` and `pin_rules` clear.
+        fs::write(
+            canonical.join("pins.json"),
+            serde_json::json!({
+                "schema_version": "2",
+                "expires_at_utc": past_exp,
+                "pinned_dates": ["2026-12-06"],
+                "pin_rules": [
+                    {
+                        "dates": ["2026-12-02", "2026-12-05", "2026-12-07"],
+                        "expires_at_utc": future_date_exp
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        merge_and_prune_canonical(
+            hot,
+            &stage,
+            "2026-12-24T00:00:00+00:00",
+            false,
+            false,
+            today,
+        )
+        .unwrap();
+
+        assert!(!okx_btc.exists() && !bnb_btc.exists());
+        let manifest_after: Value =
+            serde_json::from_str(&fs::read_to_string(canonical.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest_after["pinned_dates"], serde_json::json!([]));
+        assert_eq!(manifest_after["pin_rules"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn pins_v2_fail_closed_rejects_invalid_schemas_fields_and_combinations_before_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot = dir.path();
+        let canonical = hot.join("canonical");
+        let stage = hot.join("tmp/_stage_pins_v2_failclosed");
+
+        let expired_raw = canonical.join("raw/v2-multi-venue/okx/perp/trade/BTC/2026-11-01/00");
+        let expired_pq = canonical
+            .join("parquet/venue=okx/market=perp/stream=trade/symbol=BTC/date=2026-11-01");
+        let expired_tape = canonical.join("tape/okx/perp/trade/BTC/2026-11-01/00");
+        for d in [&expired_raw, &expired_pq, &expired_tape] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("data.bin"), b"precious").unwrap();
+        }
+
+        fs::create_dir_all(stage.join("raw/v2-multi-venue")).unwrap();
+        fs::create_dir_all(stage.join("meta")).unwrap();
+        fs::write(stage.join("meta/_SEALED"), "ok").unwrap();
+
+        let pins_path = canonical.join("pins.json");
+        let future_exp = (chrono::DateTime::<Utc>::from(SystemTime::now())
+            + ChronoDuration::hours(24))
+        .to_rfc3339();
+        fs::write(
+            &pins_path,
+            serde_json::json!({
+                "schema_version": "2",
+                "pinned_dates": ["2026-11-01"],
+                "pin_rules": [
+                    {
+                        "dates": ["2026-11-01"],
+                        "layers": ["raw"],
+                        "streams": ["okx/perp/trade"],
+                        "hours": ["00"],
+                        "expires_at_utc": future_exp
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let now_utc = chrono::DateTime::<Utc>::from(SystemTime::now());
+        write_canonical_manifest(&canonical, now_utc).unwrap();
+        let baseline_manifest_raw = fs::read_to_string(canonical.join("manifest.json")).unwrap();
+
+        let invalid_cases: Vec<(&str, Value)> = vec![
+            (
+                "unknown top-level field",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "unknown_field": true
+                }),
+            ),
+            (
+                "unknown rule field `stream` typo",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "stream": ["okx/perp/trade"]}]
+                }),
+            ),
+            (
+                "unknown rule field `hour` typo",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "layers": ["raw"], "hour": ["23"]}]
+                }),
+            ),
+            (
+                "unsupported schema_version 3",
+                serde_json::json!({
+                    "schema_version": "3",
+                    "pinned_dates": ["2026-11-01"]
+                }),
+            ),
+            (
+                "schema_version 1 mixed with pin_rules",
+                serde_json::json!({
+                    "schema_version": "1",
+                    "pin_rules": [{"dates": ["2026-11-01"]}]
+                }),
+            ),
+            (
+                "schema_version 1 mixed with empty pin_rules",
+                serde_json::json!({
+                    "schema_version": "1",
+                    "pin_rules": []
+                }),
+            ),
+            (
+                "hours without explicit layers",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "hours": ["23"]}]
+                }),
+            ),
+            (
+                "hours combined with parquet layer",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "layers": ["raw", "parquet"], "hours": ["23"]}]
+                }),
+            ),
+            (
+                "invalid layer name",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "layers": ["meta"]}]
+                }),
+            ),
+            (
+                "stream with only 2 segments",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "streams": ["okx/trade"]}]
+                }),
+            ),
+            (
+                "stream with path traversal ..",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "streams": ["../perp/bbo"]}]
+                }),
+            ),
+            (
+                "stream with venue= prefix",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "streams": ["venue=okx/market=perp/stream=trade"]}]
+                }),
+            ),
+            (
+                "stream with empty middle segment",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "streams": ["okx//trade"]}]
+                }),
+            ),
+            (
+                "single-digit hour 3",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "layers": ["raw"], "hours": ["3"]}]
+                }),
+            ),
+            (
+                "out-of-range hour 24",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "layers": ["raw"], "hours": ["24"]}]
+                }),
+            ),
+            (
+                "empty dates array",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": []}]
+                }),
+            ),
+            (
+                "empty layers array",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "layers": []}]
+                }),
+            ),
+            (
+                "empty streams array",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "streams": []}]
+                }),
+            ),
+            (
+                "empty hours array",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "layers": ["raw"], "hours": []}]
+                }),
+            ),
+            (
+                "invalid rule date",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-02-30"]}]
+                }),
+            ),
+            (
+                "invalid rule expires_at_utc",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{"dates": ["2026-11-01"], "expires_at_utc": "not-a-date"}]
+                }),
+            ),
+            (
+                "invalid rule format hidden under expired top-level expires_at_utc",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "expires_at_utc": "2020-01-01T00:00:00Z",
+                    "pin_rules": [{"dates": ["2026-11-01"], "hours": ["23"]}]
+                }),
+            ),
+            (
+                "invalid stream format hidden under expired rule-level expires_at_utc",
+                serde_json::json!({
+                    "schema_version": "2",
+                    "pin_rules": [{
+                        "dates": ["2026-11-01"],
+                        "streams": ["okx/trade"],
+                        "expires_at_utc": "2020-01-01"
+                    }]
+                }),
+            ),
+        ];
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        for (label, payload) in invalid_cases {
+            fs::write(&pins_path, payload.to_string()).unwrap();
+            assert!(
+                merge_and_prune_canonical(
+                    hot,
+                    &stage,
+                    "2026-12-24T00:00:00+00:00",
+                    false,
+                    false,
+                    today,
+                )
+                .is_err(),
+                "case {label:?} must fail closed in merge_and_prune_canonical"
+            );
+            assert!(
+                write_canonical_manifest(&canonical, now_utc).is_err(),
+                "case {label:?} must fail closed in write_canonical_manifest"
+            );
+            assert!(
+                expired_raw.join("data.bin").is_file()
+                    && expired_pq.join("data.bin").is_file()
+                    && expired_tape.join("data.bin").is_file(),
+                "case {label:?} must never delete expired canonical data"
+            );
+            assert_eq!(
+                fs::read_to_string(canonical.join("manifest.json")).unwrap(),
+                baseline_manifest_raw,
+                "case {label:?} must never overwrite previous valid manifest.json"
+            );
+        }
     }
 }
