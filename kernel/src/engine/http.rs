@@ -859,15 +859,39 @@ fn activity(
             .map(|event| projection::activity_cursor(&task_ref, event.seq));
         (rows, next, older, has_more)
     } else {
-        let (rows, has_more) = store
+        let (mut rows, mut has_more) = store
             .activity_latest_opts(&task_ref, execution_ref, limit, compact)
             .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?;
+        let is_live_task = !model::terminal(&task.state)
+            && !(task.execution_mode == "external" && task.stage == "IDLE");
+        let mut pinned_plan_seq: Option<i64> = None;
+        if is_live_task
+            && !rows
+                .iter()
+                .any(|event| projection::is_plan_event(&event.kind, &event.payload))
+            && let Some(plan_event) = store
+                .latest_plan_event(&task_ref, execution_ref)
+                .map_err(|_| (503, "PROJECTION_UNAVAILABLE"))?
+            && !rows.iter().any(|event| event.seq == plan_event.seq)
+        {
+            if rows.len() >= limit && limit > 1 {
+                rows.remove(0);
+                has_more = true;
+            }
+            pinned_plan_seq = Some(plan_event.seq);
+            let idx = rows.partition_point(|event| event.seq < plan_event.seq);
+            rows.insert(idx, plan_event);
+        }
         let next = rows
             .last()
             .map(|event| projection::activity_cursor(&task_ref, event.seq))
             .unwrap_or_else(|| projection::activity_cursor(&task_ref, 0));
+        let older_anchor = rows
+            .iter()
+            .find(|event| Some(event.seq) != pinned_plan_seq)
+            .or_else(|| rows.first());
         let older = (has_more)
-            .then(|| rows.first())
+            .then_some(older_anchor)
             .flatten()
             .map(|event| projection::activity_cursor(&task_ref, event.seq));
         (rows, Some(next), older, has_more)
@@ -2040,5 +2064,150 @@ mod tests {
         runtime
             .invoke("observer_http.close", &bound, make())
             .unwrap();
+    }
+
+    #[test]
+    fn compact_activity_preserves_latest_plan_for_running_task_and_pins_past_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("plan.sqlite3")).unwrap();
+        let task = store
+            .submit(crate::engine::store::SubmitRequest {
+                provider: "agy".into(),
+                workspace: dir.path().to_string_lossy().into_owned(),
+                prompt: "plan persistence test".into(),
+                title: Some("验证计划持久化".into()),
+                project: None,
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        let exec_ref = "exe_plan_test";
+        assert!(store.claim(&task.task_ref, exec_ref).unwrap());
+
+        let plan_payload = json!({
+            "block": {
+                "id": "tu_plan_1",
+                "name": "update_steps",
+                "input": {
+                    "steps": [
+                        {"id": "1", "title": "Inspect codebase", "status": "in_progress"},
+                        {"id": "2", "title": "Run tests", "status": "pending"}
+                    ]
+                }
+            }
+        });
+        let plan_seq = store
+            .append_event(
+                &task.task_ref,
+                Some(exec_ref),
+                "provider.assistant.tool_use",
+                "exact",
+                None,
+                &plan_payload,
+            )
+            .unwrap();
+        let mut prose_seqs = Vec::new();
+        for idx in 1..=5 {
+            let seq = store
+                .append_event(
+                    &task.task_ref,
+                    Some(exec_ref),
+                    "provider.assistant.message",
+                    "exact",
+                    None,
+                    &json!({"text": format!("intermediate prose {idx}")}),
+                )
+                .unwrap();
+            prose_seqs.push(seq);
+        }
+
+        // 1. Cold load with compact=1 and limit=10: plan precedes prose cutoff, must still be returned.
+        let page_compact = activity(
+            &store,
+            &json!({
+                "task_ref": task.task_ref,
+                "execution_ref": exec_ref,
+                "limit": 10,
+                "compact": true
+            }),
+            "2026-12-22T00:00:00Z",
+        )
+        .unwrap();
+        let items = page_compact["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|item| item["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Inspect codebase")),
+            "compact cold load must keep update_steps behind prose cutoff: {page_compact}"
+        );
+
+        // 2. Cold load with limit=3: plan is older than the 3-item tail window, must be pinned
+        // without corrupting older_cursor (which should still point to the window's oldest non-plan row).
+        let page_window = activity(
+            &store,
+            &json!({
+                "task_ref": task.task_ref,
+                "execution_ref": exec_ref,
+                "limit": 3,
+                "compact": true
+            }),
+            "2026-12-22T00:00:00Z",
+        )
+        .unwrap();
+        let window_items = page_window["items"].as_array().unwrap();
+        assert_eq!(window_items.len(), 3);
+        assert!(
+            window_items[0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Inspect codebase"),
+            "pinned plan should appear first in seq order: {page_window}"
+        );
+        let expected_older = projection::activity_cursor(&task.task_ref, prose_seqs[3]);
+        assert_eq!(
+            page_window["older_cursor"].as_str(),
+            Some(expected_older.as_str()),
+            "older_cursor must anchor to window row rather than pinned plan seq {plan_seq}"
+        );
+
+        // 3. Once terminal, compact=1 drops plan events cleanly.
+        store
+            .finish(
+                &task.task_ref,
+                exec_ref,
+                crate::engine::store::Finish {
+                    state: model::TASK_COMPLETED,
+                    result_status: Some("ok".into()),
+                    result_text: Some("done".into()),
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+        let page_terminal = activity(
+            &store,
+            &json!({
+                "task_ref": task.task_ref,
+                "execution_ref": exec_ref,
+                "limit": 10,
+                "compact": true
+            }),
+            "2026-12-22T00:00:00Z",
+        )
+        .unwrap();
+        let terminal_items = page_terminal["items"].as_array().unwrap();
+        assert!(
+            !terminal_items.iter().any(|item| item["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Inspect codebase")),
+            "terminal compact activity should drop ephemeral plan events: {page_terminal}"
+        );
     }
 }

@@ -973,6 +973,14 @@ enum ChatTranscriptBuilder {
         case assistant(String, isFinal: Bool)
     }
 
+    static func isPlanMessage(_ msg: ActivityMessage) -> Bool {
+        if let itemType = msg.itemType, itemType != "tool_call" {
+            return false
+        }
+        let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TaskPlanParser.parse(trimmed) != nil
+    }
+
     static func isEphemeralExecutionMessage(_ msg: ActivityMessage, includePlan: Bool) -> Bool {
         // Structured contract fast path: errors, user prompts, assistant prose,
         // and final results are never evicted.
@@ -984,8 +992,7 @@ enum ChatTranscriptBuilder {
             case "reasoning", "tool_result":
                 return true
             case "tool_call":
-                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if TaskPlanParser.parse(trimmed) != nil {
+                if isPlanMessage(msg) {
                     return includePlan
                 }
                 return true

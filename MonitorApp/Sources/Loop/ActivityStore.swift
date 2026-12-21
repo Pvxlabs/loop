@@ -102,7 +102,7 @@ final class ActivityStore: ObservableObject {
             self.cacheKey = key
             if let cached = Self.liveCachedSnapshot(forKey: key, service: serviceObj) {
                 self.retained = cached.retained
-                self.messages = Array(cached.retained.suffix(visibleLimit))
+                self.messages = Self.visibleWindow(from: cached.retained, limit: visibleLimit, terminal: terminal)
                 self.cursor = cached.cursor
                 self.olderCursor = cached.olderCursor
                 self.hasCompletedInitialLoad = true
@@ -386,12 +386,31 @@ final class ActivityStore: ObservableObject {
         )
     }
 
+    private static func visibleWindow(
+        from ordered: [ActivityMessage],
+        limit: Int,
+        terminal: Bool
+    ) -> [ActivityMessage] {
+        var visible = Array(ordered.suffix(limit))
+        if !terminal,
+           !ordered.contains(where: { $0.kind.lowercased() == "result" }),
+           ordered.count > visible.count,
+           !visible.contains(where: ChatTranscriptBuilder.isPlanMessage),
+           let latestPlan = ordered.last(where: ChatTranscriptBuilder.isPlanMessage) {
+            if visible.count >= limit, limit > 1 {
+                visible.removeFirst()
+            }
+            visible.insert(latestPlan, at: 0)
+        }
+        return visible
+    }
+
     /// Publishes only the visible tail. Equality is checked against the last
     /// published slice, so an unchanged delta poll never invalidates SwiftUI.
     private func replaceRetained(_ values: [ActivityMessage]) {
         let ordered = values.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
         retained = ordered
-        let visible = Array(ordered.suffix(visibleLimit))
+        let visible = Self.visibleWindow(from: ordered, limit: visibleLimit, terminal: terminal)
         if visible != messages { messages = visible }
     }
 

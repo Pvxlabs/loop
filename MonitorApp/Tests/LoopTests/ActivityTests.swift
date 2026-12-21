@@ -827,4 +827,65 @@ final class ActivityStreamTests: XCTestCase {
         XCTAssertTrue(store.messages.contains(where: { $0.text == "Polled fallback result" }))
         XCTAssertNil(store.notice, "Silent SSE fallback should not show an error notice when polling succeeds")
     }
+
+    @MainActor
+    func testActivityStorePinsLatestPlanPastLiveWindowForRunningTask() throws {
+        let store = ActivityStore(taskRef: "task_plan", executionRef: "exec_plan", service: nil, terminal: false)
+        var items: [ActivityMessage] = [
+            ActivityMessage(
+                id: "plan_1",
+                ordinal: 1,
+                revision: 1,
+                timestampMs: 1_700_000_000_000,
+                kind: "tool_use",
+                text: "**Plan** · 0/2 steps\n- [/] Inspect codebase\n- [ ] Run tests",
+                truncated: false,
+                role: "assistant",
+                itemType: "tool_call",
+                eventKind: "provider.assistant.tool_use",
+                ephemeral: true
+            )
+        ]
+        for idx in 2...(ActivityStore.liveWindowLimit + 20) {
+            items.append(
+                ActivityMessage(
+                    id: "msg_\(idx)",
+                    ordinal: Int64(idx),
+                    revision: 1,
+                    timestampMs: 1_700_000_000_000 + Int64(idx),
+                    kind: "message",
+                    text: "Intermediate update \(idx)",
+                    truncated: false,
+                    role: "assistant",
+                    itemType: "message",
+                    eventKind: "provider.assistant.message",
+                    ephemeral: false
+                )
+            )
+        }
+        let page = ActivityPage(
+            schemaVersion: "1",
+            taskRef: "task_plan",
+            executionRef: "exec_plan",
+            observedAt: "2026-12-22T00:00:02Z",
+            source: "CODEX_NATIVE_HISTORY",
+            availability: "AVAILABLE",
+            reason: nil,
+            items: items,
+            nextCursor: "c_next",
+            olderCursor: nil,
+            hasMore: false
+        )
+        try store.accept(page, older: false, initial: true)
+
+        XCTAssertEqual(store.messages.count, ActivityStore.liveWindowLimit)
+        XCTAssertEqual(store.messages.first?.id, "plan_1")
+        let transcript = ChatTranscriptBuilder.build(from: store.messages)
+        XCTAssertEqual(transcript.latestPlan?.totalCount, 2)
+        XCTAssertEqual(transcript.latestPlan?.activeStep?.title, "Inspect codebase")
+
+        store.updateTerminal(true)
+        let terminalTranscript = ChatTranscriptBuilder.build(from: store.messages)
+        XCTAssertNil(terminalTranscript.latestPlan)
+    }
 }

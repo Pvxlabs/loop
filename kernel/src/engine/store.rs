@@ -1658,15 +1658,59 @@ impl Store {
             .unwrap_or(0)
     }
 
+    const PLAN_TOOL_PAYLOAD_SQL: &str = "(kind = 'provider.assistant.tool_use' AND \
+        (INSTR(LOWER(payload), 'update_steps') > 0 OR INSTR(LOWER(payload), 'todowrite') > 0 \
+         OR INSTR(LOWER(payload), 'todo_write') > 0 OR INSTR(LOWER(payload), 'update_plan') > 0))";
+
     fn activity_filter_clause(cutoff_seq: Option<i64>) -> String {
         match cutoff_seq {
-            Some(cutoff) => format!(
+            Some(cutoff) if cutoff == i64::MAX => format!(
                 "{base} AND (kind NOT IN ({ephemeral}) OR seq > {cutoff})",
                 base = Self::ACTIVITY_EVENT_KIND_FILTER,
                 ephemeral = Self::EPHEMERAL_EXECUTION_KINDS,
             ),
+            Some(cutoff) => format!(
+                "{base} AND (kind NOT IN ({ephemeral}) OR seq > {cutoff} OR {plan})",
+                base = Self::ACTIVITY_EVENT_KIND_FILTER,
+                ephemeral = Self::EPHEMERAL_EXECUTION_KINDS,
+                plan = Self::PLAN_TOOL_PAYLOAD_SQL,
+            ),
             None => Self::ACTIVITY_EVENT_KIND_FILTER.to_owned(),
         }
+    }
+
+    pub fn latest_plan_event(
+        &self,
+        task_ref: &str,
+        execution_ref: &str,
+    ) -> Result<Option<EventRow>> {
+        let connection = self.lock()?;
+        let is_managed: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)",
+                params![task_ref],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let table = if is_managed {
+            "events"
+        } else {
+            "external_events"
+        };
+        let mut statement = db(connection.prepare(&format!(
+            "SELECT {EVENT_COLUMNS} FROM {table} \
+             WHERE task_ref = ?1 AND execution_ref = ?2 AND {} \
+             ORDER BY seq DESC",
+            Self::PLAN_TOOL_PAYLOAD_SQL
+        )))?;
+        let mut rows = db(statement.query(params![task_ref, execution_ref]))?;
+        while let Some(row) = db(rows.next())? {
+            let event = db(model::event_from_row(row))?;
+            if crate::engine::projection::is_plan_event(&event.kind, &event.payload) {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
     }
 
     pub fn activity_after(

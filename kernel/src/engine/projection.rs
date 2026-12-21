@@ -1328,11 +1328,29 @@ fn tool_leaf(name: &str) -> String {
     leaf.rsplit("__").next().unwrap_or(leaf).to_owned()
 }
 
-fn is_plan_tool(name: &str) -> bool {
+pub(crate) fn is_plan_tool(name: &str) -> bool {
     matches!(
         tool_leaf(name).as_str(),
         "update_steps" | "todowrite" | "todo_write" | "update_plan"
     )
+}
+
+pub(crate) fn is_plan_event(kind: &str, payload: &str) -> bool {
+    if kind != "provider.assistant.tool_use" {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+        return false;
+    };
+    let block = parsed.get("block").unwrap_or(&parsed);
+    let Some(name) = block
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("name").and_then(Value::as_str))
+    else {
+        return false;
+    };
+    is_plan_tool(name)
 }
 
 fn tool_kind(name: &str) -> ToolKind {
