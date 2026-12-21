@@ -655,6 +655,7 @@ struct ConversationTurnMeta: Codable, Equatable, Sendable {
     let taskRef: String
     var prompt: String
     var parentTaskID: String?
+    var continueSession: Bool? = nil
     var host: String?
     var createdAt: String?
 }
@@ -807,6 +808,10 @@ final class ConversationTurnStore: ObservableObject {
         return parent
     }
 
+    func continueSession(for taskRef: String) -> Bool? {
+        entries[taskRef]?.continueSession
+    }
+
     func hasAttemptedBackfill(for taskRef: String) -> Bool {
         attemptedBackfillRefs.contains(taskRef)
     }
@@ -815,6 +820,7 @@ final class ConversationTurnStore: ObservableObject {
         taskRef: String,
         prompt: String,
         parentTaskID: String?,
+        continueSession: Bool? = nil,
         host: String?,
         createdAt: String? = nil
     ) {
@@ -826,11 +832,13 @@ final class ConversationTurnStore: ObservableObject {
             taskRef: cleanRef,
             prompt: cleanPrompt,
             parentTaskID: parentTaskID,
+            continueSession: continueSession,
             host: host,
             createdAt: createdAt
         )
         if !cleanPrompt.isEmpty { current.prompt = cleanPrompt }
         if let parentTaskID, !parentTaskID.isEmpty { current.parentTaskID = parentTaskID }
+        if let continueSession { current.continueSession = continueSession }
         if let host, !host.isEmpty { current.host = host }
         if let createdAt, !createdAt.isEmpty { current.createdAt = createdAt }
 
@@ -890,12 +898,16 @@ final class ConversationTurnStore: ObservableObject {
 
     func backfillTurnsIfNeeded(_ tasks: [ObservedTask], configuredHosts: [SSHHostProfile] = []) {
         let candidates = tasks.filter { task in
-            !task.isExternalSession &&
-            task.observationId == nil &&
-            Self.isValidManagedTaskRef(task.taskRef) &&
-            prompt(for: task.taskRef) == nil &&
-            !attemptedBackfillRefs.contains(task.taskRef) &&
-            !inFlightRefs.contains(task.taskRef)
+            let needsPrompt = prompt(for: task.taskRef) == nil
+            let needsContinueFlag = parentTaskID(for: task.taskRef) != nil &&
+                continueSession(for: task.taskRef) == nil &&
+                task.continueSession == nil
+            return !task.isExternalSession &&
+                task.observationId == nil &&
+                Self.isValidManagedTaskRef(task.taskRef) &&
+                (needsPrompt || needsContinueFlag) &&
+                !attemptedBackfillRefs.contains(task.taskRef) &&
+                !inFlightRefs.contains(task.taskRef)
         }
         guard !candidates.isEmpty else { return }
 
@@ -1222,9 +1234,19 @@ enum DispatchClient {
             try:
                 conn = sqlite3.connect("file:" + db + "?mode=ro", uri=True, timeout=3.0)
                 q = ",".join("?" for _ in refs)
-                sql = "SELECT task_ref, prompt, parent_task_id, created_at FROM tasks WHERE task_ref IN (" + q + ")"
-                for ref, prompt, parent, created in conn.execute(sql, refs):
-                    out[ref] = {"prompt": prompt or "", "parent": parent, "created_at": created}
+                try:
+                    sql = "SELECT task_ref, prompt, parent_task_id, continue_session, created_at FROM tasks WHERE task_ref IN (" + q + ")"
+                    for ref, prompt, parent, cont, created in conn.execute(sql, refs):
+                        out[ref] = {
+                            "prompt": prompt or "",
+                            "parent": parent,
+                            "continue_session": None if cont is None else bool(cont),
+                            "created_at": created,
+                        }
+                except sqlite3.OperationalError:
+                    sql = "SELECT task_ref, prompt, parent_task_id, created_at FROM tasks WHERE task_ref IN (" + q + ")"
+                    for ref, prompt, parent, created in conn.execute(sql, refs):
+                        out[ref] = {"prompt": prompt or "", "parent": parent, "created_at": created}
                 conn.close()
             except Exception:
                 pass
@@ -1238,6 +1260,7 @@ enum DispatchClient {
                             out[ref] = {
                                 "prompt": f.read().strip(),
                                 "parent": prev.get("parent"),
+                                "continue_session": prev.get("continue_session"),
                                 "created_at": prev.get("created_at"),
                             }
                     except Exception:
@@ -1273,12 +1296,14 @@ enum DispatchClient {
                 for (ref, dict) in raw {
                     let prompt = (dict["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let parent = (dict["parent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let continueSession = dict["continue_session"] as? Bool
                     let created = (dict["created_at"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !prompt.isEmpty || (parent?.isEmpty == false) {
                         parsed[ref] = ConversationTurnMeta(
                             taskRef: ref,
                             prompt: prompt,
                             parentTaskID: parent?.isEmpty == false ? parent : nil,
+                            continueSession: continueSession,
                             host: nil,
                             createdAt: created?.isEmpty == false ? created : nil
                         )
@@ -2594,6 +2619,7 @@ final class DispatchStore: ObservableObject {
                 taskRef: taskRef,
                 prompt: displayPrompt,
                 parentTaskID: nil,
+                continueSession: false,
                 host: selectedTarget.isSSH ? selectedTarget.displayName : localHost,
                 createdAt: nowISO
             )
@@ -2748,6 +2774,7 @@ final class DispatchStore: ObservableObject {
                 taskRef: taskRef,
                 prompt: displayPrompt,
                 parentTaskID: task.taskRef,
+                continueSession: true,
                 host: task.hostText,
                 createdAt: ISO8601DateFormatter().string(from: sentAt)
             )

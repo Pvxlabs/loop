@@ -170,6 +170,7 @@ struct ActivityView: View, Equatable {
             let same = l.taskRef == r.taskRef &&
                 l.executionRef == r.executionRef &&
                 l.parentTaskId == r.parentTaskId &&
+                l.continueSession == r.continueSession &&
                 l.hostOperations == r.hostOperations &&
                 l.hostOperationsHasMore == r.hostOperationsHasMore &&
                 l.exactResult == r.exactResult &&

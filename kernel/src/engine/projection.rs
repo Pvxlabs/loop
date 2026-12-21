@@ -304,7 +304,7 @@ pub fn task_json(
     let final_result = finished.then(|| final_result_json(task, execution_ref.as_deref()));
     let recent = event_page(&task.task_ref, events, false, observed_at, false);
     let (clean_model, clean_effort) = split_model_effort(task.model.as_deref());
-    json!({
+    let mut payload = json!({
         "schema_version": "1",
         "task_ref": task.task_ref,
         "execution_ref": execution_ref,
@@ -383,7 +383,12 @@ pub fn task_json(
         "artifacts": [],
         "artifacts_status": "UNAVAILABLE",
         "menu_state": "READ_ONLY",
-    })
+    });
+    if let Some(map) = payload.as_object_mut() {
+        map.insert("parent_task_id".into(), json!(task.parent_task_id));
+        map.insert("continue_session".into(), json!(task.continue_session));
+    }
+    payload
 }
 
 fn activity_label(task: &TaskRow, events: &[EventRow]) -> String {
@@ -2740,5 +2745,22 @@ mod tests {
             "compact": "maybe",
         }));
         assert_eq!(invalid_compact, Err((400, "INVALID_QUERY")));
+    }
+
+    #[test]
+    fn task_json_exposes_parent_task_id_and_continue_session() {
+        let mut detached = task_row();
+        detached.parent_task_id = Some("tsk_upstream_parent".into());
+        detached.continue_session = false;
+        let detached_json = task_json(&detached, None, &[], &crate::engine::model::now());
+        assert_eq!(detached_json["parent_task_id"], "tsk_upstream_parent");
+        assert_eq!(detached_json["continue_session"], false);
+
+        let mut continued = task_row();
+        continued.parent_task_id = Some("tsk_upstream_parent".into());
+        continued.continue_session = true;
+        let continued_json = task_json(&continued, None, &[], &crate::engine::model::now());
+        assert_eq!(continued_json["parent_task_id"], "tsk_upstream_parent");
+        assert_eq!(continued_json["continue_session"], true);
     }
 }

@@ -522,13 +522,17 @@ final class WorkspaceStore: ObservableObject {
         if let base = exact ?? tasks.first(where: { $0.taskRef == ref }) {
             return store.conversationTurns(for: base).last ?? base
         }
-        var cursor: String? = ConversationTurnStore.shared.parentTaskID(for: ref)
+        var cursor: String? = ConversationTurnStore.shared.continueSession(for: ref) == false
+            ? nil
+            : ConversationTurnStore.shared.parentTaskID(for: ref)
         var hops = 0
         while let parentRef = cursor, hops < 8 {
             if let parentBase = tasks.first(where: { $0.taskRef == parentRef }) {
                 return store.conversationTurns(for: parentBase).last ?? parentBase
             }
-            cursor = ConversationTurnStore.shared.parentTaskID(for: parentRef)
+            cursor = ConversationTurnStore.shared.continueSession(for: parentRef) == false
+                ? nil
+                : ConversationTurnStore.shared.parentTaskID(for: parentRef)
             hops += 1
         }
         return nil

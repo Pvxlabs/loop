@@ -1347,6 +1347,7 @@ final class FlywheelStore: ObservableObject {
                 taskRef: taskRef,
                 prompt: prompt,
                 parentTaskID: nil,
+                continueSession: false,
                 host: alias,
                 createdAt: ISO8601DateFormatter().string(from: Date())
             )

@@ -1100,7 +1100,9 @@ final class MonitorStore: ObservableObject {
             }
         }
 
-        // 2. Group managed turns linked via `parent_task_id` (wire or local ConversationTurnStore)
+        // 2. Group managed turns linked via `parent_task_id` ONLY when continuing the parent session.
+        // Independent downstream tasks that reference `parent_task_id` solely for `[Upstream Task Context]`
+        // (`continue_session == false` or a distinct tmux session) must remain separate threads.
         let turnStore = ConversationTurnStore.shared
         func resolvedParentRef(for task: ObservedTask) -> String? {
             if let wireParent = task.parentTaskId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1109,9 +1111,23 @@ final class MonitorStore: ObservableObject {
             }
             return turnStore.parentTaskID(for: task.taskRef)
         }
+        func shouldLinkToParent(_ task: ObservedTask, parent: ObservedTask) -> Bool {
+            if let effectiveContinue = task.continueSession ?? turnStore.continueSession(for: task.taskRef) {
+                return effectiveContinue
+            }
+            // Legacy fallback when neither wire JSON nor local cache carries `continue_session`:
+            // distinct non-empty tmux sessions indicate an independent downstream task.
+            let childTmux = task.tmuxSession?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parentTmux = parent.tmuxSession?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !childTmux.isEmpty && !parentTmux.isEmpty && childTmux != parentTmux {
+                return false
+            }
+            return true
+        }
         for (idx, task) in managed.enumerated() {
             if let parentRef = resolvedParentRef(for: task),
-               let parentIdx = managedIndexByRef[parentRef] {
+               let parentIdx = managedIndexByRef[parentRef],
+               shouldLinkToParent(task, parent: managed[parentIdx]) {
                 unite(parentIdx, idx)
             }
         }
@@ -2561,7 +2577,8 @@ extension ObservedTask {
                      observationLivenessValidUntil: observationLivenessValidUntil,
                      executionMode: executionMode, tmuxSession: tmuxSession,
                      attachCommand: attachCommand, attachNewCommand: attachNewCommand,
-                     parentTaskId: parentTaskId, pendingQuestion: pendingQuestion,
+                     parentTaskId: parentTaskId, continueSession: continueSession,
+                     pendingQuestion: pendingQuestion,
                      jobs: jobs, capsuleId: capsuleId, capsuleName: capsuleName,
                      callbackChat: callbackChat, readOnly: readOnly,
                      workspaceIsolation: workspaceIsolation)
@@ -2585,7 +2602,8 @@ extension ObservedTask {
                      observationLivenessValidUntil: observationLivenessValidUntil,
                      executionMode: executionMode, tmuxSession: tmuxSession,
                      attachCommand: attachCommand, attachNewCommand: attachNewCommand,
-                     parentTaskId: parentTaskId, pendingQuestion: pendingQuestion,
+                     parentTaskId: parentTaskId, continueSession: continueSession,
+                     pendingQuestion: pendingQuestion,
                      jobs: newJobs, capsuleId: capsuleId, capsuleName: capsuleName,
                      callbackChat: callbackChat, readOnly: readOnly,
                      workspaceIsolation: workspaceIsolation)
@@ -2634,6 +2652,7 @@ extension ObservedTask {
             executionMode == other.executionMode &&
             tmuxSession == other.tmuxSession &&
             parentTaskId == other.parentTaskId &&
+            continueSession == other.continueSession &&
             pendingQuestion == other.pendingQuestion &&
             jobs == other.jobs &&
             capsuleId == other.capsuleId &&

@@ -137,8 +137,10 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
     public var tmuxSession: String? = nil
     public var attachCommand: String? = nil
     public var attachNewCommand: String? = nil
-    /// Optional parent task link for continuous multi-turn conversations.
+    /// Optional parent task link for continuous multi-turn conversations or upstream context.
     public var parentTaskId: String? = nil
+    /// True only when this task continues the parent's conversation session (not merely referencing upstream context).
+    public var continueSession: Bool? = nil
     /// Structured interactive question emitted when `stage == "WAITING_INPUT"` (e.g. `AskUserQuestion`).
     public var pendingQuestion: PendingQuestion? = nil
     /// Managed long-running child jobs. Only `GET /v1/tasks/{ref}` projects
@@ -196,6 +198,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         attachCommand: String? = nil,
         attachNewCommand: String? = nil,
         parentTaskId: String? = nil,
+        continueSession: Bool? = nil,
         pendingQuestion: PendingQuestion? = nil,
         jobs: [ManagedJob] = [],
         capsuleId: String? = nil,
@@ -245,6 +248,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         self.attachCommand = attachCommand
         self.attachNewCommand = attachNewCommand
         self.parentTaskId = parentTaskId
+        self.continueSession = continueSession
         self.pendingQuestion = pendingQuestion
         self.jobs = jobs
         self.capsuleId = capsuleId
@@ -263,7 +267,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         case menuState, observationId, nativeConversation, codexUri, observationFreshness
         case observationLivenessReason, observationLivenessValidUntil
         case executionMode, tmuxSession, attachCommand, attachNewCommand
-        case parentTaskId, pendingQuestion, jobs, capsuleId, capsuleName, callbackChat, readOnly
+        case parentTaskId, continueSession, pendingQuestion, jobs, capsuleId, capsuleName, callbackChat, readOnly
         case workspaceIsolation
     }
 
@@ -316,6 +320,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         attachCommand = try c.decodeIfPresent(String.self, forKey: .attachCommand)
         attachNewCommand = try c.decodeIfPresent(String.self, forKey: .attachNewCommand)
         parentTaskId = try? c.decodeIfPresent(String.self, forKey: .parentTaskId)
+        continueSession = try? c.decodeIfPresent(Bool.self, forKey: .continueSession)
         pendingQuestion = try? c.decodeIfPresent(PendingQuestion.self, forKey: .pendingQuestion)
         jobs = try c.decodeIfPresent([ManagedJob].self, forKey: .jobs) ?? []
         capsuleId = try? c.decodeIfPresent(String.self, forKey: .capsuleId)
