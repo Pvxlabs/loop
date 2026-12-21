@@ -1211,17 +1211,29 @@ fn user_text_for_task(payload: &Value, task_prompt: Option<&str>) -> String {
         || trimmed.starts_with("[Loop Runtime Capabilities]")
         || trimmed.starts_with("[Upstream Task Context:");
     let cleaned = crate::engine::memory::strip_injected_memory_prefix(trimmed).to_owned();
-    if has_injected_header
-        && let Some(auth) = task_prompt
-            .map(|p| crate::engine::memory::strip_injected_memory_prefix(p).trim())
-            .filter(|p| !p.is_empty())
+    if let Some(auth) = task_prompt
+        .map(|p| crate::engine::memory::strip_injected_memory_prefix(p).trim())
+        .filter(|p| !p.is_empty())
     {
-        let leaked = cleaned.is_empty()
-            || cleaned.contains("[Loop Shared Memory")
-            || cleaned.contains(crate::engine::memory::ACTIVE_MEMORY_CAPSULE_PREFIX)
-            || cleaned.contains("[Loop Runtime Capabilities]")
-            || (auth.len() >= 8 && trimmed.contains(auth));
-        if leaked {
+        let cleaned_trimmed = cleaned.trim();
+        let prefix_probe = cleaned_trimmed
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .trim_end();
+        let is_truncated_prefix = !prefix_probe.is_empty()
+            && prefix_probe.len() < auth.len()
+            && auth.starts_with(prefix_probe)
+            && (has_injected_header || prefix_probe.len() >= 32);
+        if has_injected_header {
+            let leaked = cleaned_trimmed.is_empty()
+                || cleaned_trimmed.contains("[Loop Shared Memory")
+                || cleaned_trimmed.contains(crate::engine::memory::ACTIVE_MEMORY_CAPSULE_PREFIX)
+                || cleaned_trimmed.contains("[Loop Runtime Capabilities]")
+                || (auth.len() >= 8 && trimmed.contains(auth));
+            if leaked || is_truncated_prefix {
+                return auth.to_owned();
+            }
+        } else if is_truncated_prefix {
             return auth.to_owned();
         }
     }
@@ -2780,5 +2792,34 @@ mod tests {
         let continued_json = task_json(&continued, None, &[], &crate::engine::model::now());
         assert_eq!(continued_json["parent_task_id"], "tsk_upstream_parent");
         assert_eq!(continued_json["continue_session"], true);
+    }
+
+    #[test]
+    fn user_text_recovers_full_prompt_when_provider_event_is_truncated() {
+        let full_prompt = "在 P620 执行 S2 全局挂单深度与库存周转重标定\n\n### 0. 硬性工程红线\n1. P620 20 核满载铁律：本实验全部基于现网唯一底座模型 `stage2_v0.3_anchor`，禁止修改任何现网配置。\n2. 完成后输出完整报告并核验留出窗口。";
+        let truncated_prefix = "在 P620 执行 S2 全局挂单深度与库存周转重标定\n\n### 0. 硬性工程红线\n1. P620 20 核满载铁律：本实验全部基于现网唯一底座模型 `stage2_v0.3_anc";
+
+        // 1. Injected capsule header + truncated user prompt -> recover authoritative full prompt.
+        let injected_truncated = json!({
+            "text": format!("<USER_REQUEST>\n[Active Memory Capsule: 策略研发]\n- Capsule: strategy-dev\n\n[User Task]\n{truncated_prefix}")
+        });
+        assert_eq!(
+            user_text_for_task(&injected_truncated, Some(full_prompt)),
+            full_prompt
+        );
+
+        // 2. Bare long prompt truncated mid-text -> recover authoritative full prompt.
+        let bare_truncated = json!({ "text": truncated_prefix });
+        assert_eq!(
+            user_text_for_task(&bare_truncated, Some(full_prompt)),
+            full_prompt
+        );
+
+        // 3. Distinct follow-up user message in the same turn must stay untouched.
+        let followup = json!({ "text": "继续推进 Stage 2 并附对比表" });
+        assert_eq!(
+            user_text_for_task(&followup, Some(full_prompt)),
+            "继续推进 Stage 2 并附对比表"
+        );
     }
 }
