@@ -7754,7 +7754,8 @@ value = 0.0
             .submit(SubmitRequest {
                 provider: "agy".into(),
                 workspace: ws.to_string_lossy().into_owned(),
-                prompt: "更新 kernel/src/engine/store.rs 的终态结算逻辑".into(),
+                prompt: "更新 kernel/src/engine/store.rs 的终态结算逻辑并对齐 MonitorApp 胶囊展示"
+                    .into(),
                 title: Some("落地记忆终态效用结算".into()),
                 project: Some("loop".into()),
                 model: None,

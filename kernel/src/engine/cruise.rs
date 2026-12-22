@@ -18,18 +18,19 @@ use crate::engine::{
     memory, model, repo_steward,
     supervisor::{
         SupervisorConfig, http_client,
-        opencode_go::{ChatMessage, OpenCodeGoClient},
+        opencode_go::{ChatCompletion, ChatMessage, OpenCodeGoClient, ToolDef},
     },
     workspace_memory::WorkspaceMemoryRow,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::{
         Arc, Mutex, OnceLock,
@@ -52,6 +53,25 @@ const MAX_SEEN_EXTERNAL_URLS: usize = 400;
 const EXTERNAL_FETCH_TIMEOUT_SECS: u64 = 15;
 const EXTERNAL_FETCH_MAX_BYTES: usize = 512 * 1024;
 const MAX_EXTERNAL_SIGNALS_IN_PROMPT: usize = 8;
+const MAX_PROPOSAL_MEMORIES_IN_PROMPT: usize = 8;
+const PROPOSAL_STALE_EPISODIC_DAYS: i64 = 14;
+const AUTO_FULL_CRUISE_MIN_QUOTA_PCT: f64 = 18.0;
+const OPENCODE_CRUISE_TIMEOUT_SECS: u64 = 45;
+const OPENCODE_PROBE_MAX_TOKENS: u32 = 1800;
+const REPO_PROBE_MIN_STEPS: usize = 1;
+const REPO_PROBE_MAX_STEPS: usize = 8;
+const REPO_PROBE_MAX_TOOL_CALLS_PER_STEP: usize = 4;
+const REPO_WALK_MAX_DEPTH: usize = 16;
+const REPO_LIST_MAX_FILES: usize = 80;
+const REPO_READ_MAX_LINES: usize = 160;
+const REPO_READ_MAX_CHARS: usize = 8000;
+const REPO_READ_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const REPO_SEARCH_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const REPO_SEARCH_MAX_FILES: usize = 400;
+const REPO_SEARCH_MAX_MATCHES: usize = 30;
+const REPO_SEARCH_MAX_CHARS: usize = 6000;
+const MAX_HYGIENE_REFRESH_PER_RUN: usize = 4;
+const MAX_RUMINATED_MEMORIES_PER_RUN: usize = 2;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static CRUISE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -544,7 +564,7 @@ pub fn select_lanes_for_quota(
         CruiseLaneMode::Proposal => (true, false, true),
         CruiseLaneMode::All => (true, true, true),
         CruiseLaneMode::Auto => {
-            if rolling_remaining_pct.is_some_and(|pct| pct < 25.0) {
+            if rolling_remaining_pct.is_some_and(|pct| pct < AUTO_FULL_CRUISE_MIN_QUOTA_PCT) {
                 (true, false, false)
             } else {
                 (true, true, true)
@@ -733,6 +753,17 @@ fn build_snapshot(
 /// Abstract LLM completion interface so unit tests can inject deterministic mock responses.
 pub trait CruiseLlm {
     fn complete(&self, system_prompt: &str, user_prompt: &str, session_id: &str) -> Result<String>;
+
+    fn complete_with_repo_probe(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        session_id: &str,
+        _repo_roots: &[(String, PathBuf)],
+        _max_steps: usize,
+    ) -> Result<String> {
+        self.complete(system_prompt, user_prompt, session_id)
+    }
 }
 
 pub struct OpenCodeCruiseLlm {
@@ -748,7 +779,7 @@ impl OpenCodeCruiseLlm {
             .filter(|k| !k.is_empty())?;
         let client = OpenCodeGoClient::new(key.to_owned())
             .with_model(cfg.opencode_model.clone())
-            .with_timeout_secs(20)
+            .with_timeout_secs(OPENCODE_CRUISE_TIMEOUT_SECS)
             .with_max_retries(2);
         Some(Self { client })
     }
@@ -762,6 +793,875 @@ impl CruiseLlm for OpenCodeCruiseLlm {
         ];
         let completion = self.client.chat(session_id, &messages, &[], Some(1400))?;
         Ok(completion.content.unwrap_or_default())
+    }
+
+    fn complete_with_repo_probe(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        session_id: &str,
+        repo_roots: &[(String, PathBuf)],
+        max_steps: usize,
+    ) -> Result<String> {
+        run_repo_probe_chat_loop(
+            session_id,
+            system_prompt,
+            user_prompt,
+            repo_roots,
+            max_steps,
+            |sid, msgs, tools, max_tok| self.client.chat(sid, msgs, tools, max_tok),
+        )
+    }
+}
+
+fn run_repo_probe_chat_loop<F>(
+    session_id: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    repo_roots: &[(String, PathBuf)],
+    max_steps: usize,
+    mut chat_fn: F,
+) -> Result<String>
+where
+    F: FnMut(&str, &[ChatMessage], &[ToolDef], Option<u32>) -> Result<ChatCompletion>,
+{
+    let bounded_steps = max_steps.clamp(REPO_PROBE_MIN_STEPS, REPO_PROBE_MAX_STEPS);
+    let mut messages = vec![
+        ChatMessage::system(system_prompt),
+        ChatMessage::user(user_prompt),
+    ];
+    let tools = if repo_roots.is_empty() {
+        Vec::new()
+    } else {
+        build_repo_probe_tool_defs(repo_roots)
+    };
+
+    for _step in 0..bounded_steps {
+        let completion = chat_fn(
+            session_id,
+            &messages,
+            &tools,
+            Some(OPENCODE_PROBE_MAX_TOKENS),
+        )?;
+        if completion.tool_calls.is_empty() {
+            return Ok(completion.content.unwrap_or_default());
+        }
+        let capped_calls: Vec<_> = completion
+            .tool_calls
+            .into_iter()
+            .take(REPO_PROBE_MAX_TOOL_CALLS_PER_STEP)
+            .collect();
+        messages.push(ChatMessage::assistant(
+            completion.content,
+            Some(capped_calls.clone()),
+        ));
+        for tc in capped_calls {
+            let output =
+                execute_repo_probe_tool(&tc.function.name, &tc.function.arguments, repo_roots);
+            messages.push(ChatMessage::tool_result(tc.id, output));
+        }
+    }
+
+    // Converge to final JSON response without tools when `bounded_steps` ended with tool calls.
+    messages.push(ChatMessage::user(
+        "工具探针步数已达上限，请勿再请求工具调用，直接基于以上核实结果输出最终严格 JSON。",
+    ));
+    let final_completion = chat_fn(session_id, &messages, &[], Some(OPENCODE_PROBE_MAX_TOKENS))?;
+    Ok(final_completion.content.unwrap_or_default())
+}
+
+fn build_repo_probe_tool_defs(repo_roots: &[(String, PathBuf)]) -> Vec<ToolDef> {
+    let repo_names: Vec<String> = repo_roots.iter().map(|(n, _)| n.clone()).collect();
+    let repo_schema = json!({
+        "type": "string",
+        "enum": repo_names,
+        "description": "Whitelisted target repository name"
+    });
+    vec![
+        ToolDef::function(
+            "repo_list_files",
+            "List repository-relative source file paths (max 80, skipping build/cache/sensitive files).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": repo_schema,
+                    "dir": {
+                        "type": "string",
+                        "description": "Optional repo-relative subdirectory (e.g. 'kernel/src/engine'). Omit to list from repo root."
+                    },
+                    "pattern": {
+                        "type": "string",
+                        "description": "Optional filename/path glob (e.g. '*.rs') or substring filter."
+                    }
+                },
+                "required": ["repo"]
+            }),
+        ),
+        ToolDef::function(
+            "repo_read_slice",
+            "Read a UTF-8 source file line slice with 1-based line numbers (max 160 lines / 8000 chars per call).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": repo_schema,
+                    "path": {
+                        "type": "string",
+                        "description": "Repo-relative UTF-8 source file path."
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based inclusive start line (defaults to 1)."
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based inclusive end line (capped to start_line + 159)."
+                    }
+                },
+                "required": ["repo", "path"]
+            }),
+        ),
+        ToolDef::function(
+            "repo_search_code",
+            "Case-insensitive pure-Rust text search across UTF-8 source files (files <= 2 MiB, max 400 files scanned, max 30 matches).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": repo_schema,
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive literal search substring."
+                    },
+                    "path_prefix": {
+                        "type": "string",
+                        "description": "Optional repo-relative directory or file path to restrict search scope. Omit for full repo."
+                    }
+                },
+                "required": ["repo", "query"]
+            }),
+        ),
+    ]
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RepoListFilesArgs {
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    pattern: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RepoReadSliceArgs {
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    start_line: Option<usize>,
+    #[serde(default)]
+    end_line: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RepoSearchCodeArgs {
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    path_prefix: Option<String>,
+}
+
+fn repo_tool_error_json(code: &str, message: impl Into<String>) -> String {
+    json!({
+        "ok": false,
+        "error": code,
+        "message": message.into(),
+    })
+    .to_string()
+}
+
+fn is_skipped_repo_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".loop"
+            | ".claude"
+            | "target"
+            | ".cargo"
+            | "node_modules"
+            | ".venv"
+            | "__pycache__"
+    )
+}
+
+fn is_sensitive_filename(lower_name: &str) -> bool {
+    if lower_name == ".env"
+        || lower_name.starts_with(".env.")
+        || lower_name.ends_with(".env")
+        || matches!(
+            lower_name,
+            ".envrc"
+                | ".git-credentials"
+                | ".vault-token"
+                | ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | ".pgpass"
+                | ".my.cnf"
+                | ".htpasswd"
+                | "kubeconfig"
+                | "authorized_keys"
+                | "known_hosts"
+                | "master.key"
+                | "credentials"
+                | "credentials.json"
+                | "credentials.toml"
+                | "credentials.yaml"
+                | "credentials.yml"
+                | "client_secret.json"
+                | "client_secrets.json"
+                | "service-account.json"
+                | "service_account.json"
+                | "secrets.json"
+                | "secrets.toml"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | "secret.json"
+                | "secret.toml"
+                | "secret.yaml"
+                | "secret.yml"
+                | "auth.json"
+                | "token.json"
+                | "tokens.json"
+        )
+    {
+        return true;
+    }
+    if matches!(
+        lower_name,
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "id_xmss"
+    ) || lower_name.starts_with("id_rsa.")
+        || lower_name.starts_with("id_ed25519.")
+        || lower_name.starts_with("id_ecdsa.")
+        || lower_name.starts_with("id_dsa.")
+        || lower_name.starts_with("client_secret_")
+    {
+        return true;
+    }
+    const FORBIDDEN_SUFFIXES: &[&str] = &[
+        ".pem",
+        ".key",
+        ".p8",
+        ".ppk",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".der",
+        ".csr",
+        ".ovpn",
+        ".gpg",
+        ".age",
+        ".tfstate",
+        ".tfstate.backup",
+        ".tfvars",
+        ".tfvars.json",
+        ".db",
+        ".db3",
+        ".sdb",
+        ".s3db",
+        ".sqlite",
+        ".sqlite3",
+        ".duckdb",
+        ".mdb",
+        ".ldb",
+        ".db-wal",
+        ".db-shm",
+        ".db-journal",
+        ".sqlite-wal",
+        ".sqlite-shm",
+        ".sqlite-journal",
+        ".sqlite3-wal",
+        ".sqlite3-shm",
+        ".sqlite3-journal",
+    ];
+    FORBIDDEN_SUFFIXES
+        .iter()
+        .any(|ext| lower_name.ends_with(ext))
+}
+
+fn is_sensitive_repo_path(rel: &Path) -> bool {
+    for comp in rel.components() {
+        let Component::Normal(os) = comp else {
+            continue;
+        };
+        let seg = os.to_string_lossy().to_ascii_lowercase();
+        if matches!(
+            seg.as_str(),
+            ".git" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker"
+        ) || is_sensitive_filename(&seg)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_whitelisted_repo_root<'a>(
+    repo_arg: &str,
+    repo_roots: &'a [(String, PathBuf)],
+) -> std::result::Result<(&'a str, PathBuf), (&'static str, String)> {
+    let trimmed = repo_arg.trim();
+    if trimmed.is_empty() {
+        return Err(("REPO_REQUIRED", "repo name must not be empty".to_owned()));
+    }
+    let matched = repo_roots
+        .iter()
+        .find(|(name, _)| name == trimmed || name.eq_ignore_ascii_case(trimmed))
+        .or_else(|| {
+            repo_roots.iter().find(|(name, root)| {
+                Path::new(name)
+                    .file_name()
+                    .or_else(|| root.file_name())
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+            })
+        })
+        .ok_or_else(|| {
+            (
+                "REPO_NOT_WHITELISTED",
+                format!("repo '{trimmed}' is not in capsule repo_roots whitelist"),
+            )
+        })?;
+    let canon_root = fs::canonicalize(&matched.1).map_err(|e| {
+        (
+            "REPO_ROOT_CANONICALIZE_FAILED",
+            format!("failed to canonicalize repo root: {e}"),
+        )
+    })?;
+    if !canon_root.is_dir() {
+        return Err((
+            "REPO_ROOT_NOT_DIR",
+            "whitelisted repo root is not a directory".to_owned(),
+        ));
+    }
+    Ok((matched.0.as_str(), canon_root))
+}
+
+fn resolve_sandboxed_repo_path(
+    canon_root: &Path,
+    raw_rel_path: &str,
+) -> std::result::Result<(PathBuf, String), (&'static str, String)> {
+    let trimmed = raw_rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(("PATH_EMPTY", "relative path must not be empty".to_owned()));
+    }
+    if trimmed.contains('\0') {
+        return Err(("PATH_INVALID", "path contains NUL byte".to_owned()));
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err((
+            "PATH_ABSOLUTE_FORBIDDEN",
+            "absolute paths are forbidden".to_owned(),
+        ));
+    }
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err((
+                    "PATH_TRAVERSAL_FORBIDDEN",
+                    "parent directory '..' segments are forbidden".to_owned(),
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err((
+                    "PATH_ABSOLUTE_FORBIDDEN",
+                    "root or prefix path components are forbidden".to_owned(),
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err((
+            "PATH_EMPTY",
+            "path must reference a concrete repository-relative entry".to_owned(),
+        ));
+    }
+    if is_sensitive_repo_path(rel) {
+        return Err((
+            "SENSITIVE_PATH_FORBIDDEN",
+            format!("access to sensitive path '{trimmed}' is forbidden"),
+        ));
+    }
+    let joined = canon_root.join(rel);
+    let canon_target = fs::canonicalize(&joined).map_err(|e| {
+        (
+            "PATH_CANONICALIZE_FAILED",
+            format!("failed to resolve path '{trimmed}': {e}"),
+        )
+    })?;
+    if !canon_target.starts_with(canon_root) {
+        return Err((
+            "PATH_SYMLINK_ESCAPE_FORBIDDEN",
+            format!("path '{trimmed}' escapes repository sandbox"),
+        ));
+    }
+    let canon_rel = canon_target.strip_prefix(canon_root).map_err(|_| {
+        (
+            "PATH_SYMLINK_ESCAPE_FORBIDDEN",
+            format!("path '{trimmed}' escapes repository sandbox"),
+        )
+    })?;
+    if is_sensitive_repo_path(canon_rel) {
+        return Err((
+            "SENSITIVE_PATH_FORBIDDEN",
+            format!("resolved target of '{trimmed}' is a forbidden sensitive path"),
+        ));
+    }
+    let norm_rel = canon_rel.to_string_lossy().replace('\\', "/");
+    Ok((canon_target, norm_rel))
+}
+
+fn is_nested_git_checkout_dir(canon_root: &Path, dir: &Path) -> bool {
+    dir != canon_root && fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+fn check_walkable_canon_rel(canon_root: &Path, canon_rel: &Path, is_dir: bool) -> Option<usize> {
+    let comps: Vec<&std::ffi::OsStr> = canon_rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let dir_comps = if is_dir {
+        &comps[..]
+    } else {
+        &comps[..comps.len().saturating_sub(1)]
+    };
+    if dir_comps.len() > REPO_WALK_MAX_DEPTH {
+        return None;
+    }
+    let mut cur = canon_root.to_path_buf();
+    for seg in dir_comps {
+        if is_skipped_repo_dir(&seg.to_string_lossy()) {
+            return None;
+        }
+        cur.push(seg);
+        if is_nested_git_checkout_dir(canon_root, &cur) {
+            return None;
+        }
+    }
+    Some(dir_comps.len())
+}
+
+fn walk_sandboxed_repo_files<F>(
+    canon_root: &Path,
+    start_target: &Path,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    visit_file: &mut F,
+) -> bool
+where
+    F: FnMut(&Path, &str) -> bool,
+{
+    let Ok(start_rel) = start_target.strip_prefix(canon_root) else {
+        return true;
+    };
+    if start_target.is_file() {
+        if !is_sensitive_repo_path(start_rel)
+            && check_walkable_canon_rel(canon_root, start_rel, false).is_some()
+        {
+            let rel_str = start_rel.to_string_lossy().replace('\\', "/");
+            return visit_file(start_target, &rel_str);
+        }
+        return true;
+    }
+    let Some(start_depth) = check_walkable_canon_rel(canon_root, start_rel, true) else {
+        return true;
+    };
+    walk_sandboxed_repo_files_inner(
+        canon_root,
+        start_target,
+        start_depth,
+        visited_dirs,
+        visit_file,
+    )
+}
+
+fn walk_sandboxed_repo_files_inner<F>(
+    canon_root: &Path,
+    cur_dir: &Path,
+    depth: usize,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    visit_file: &mut F,
+) -> bool
+where
+    F: FnMut(&Path, &str) -> bool,
+{
+    if depth > REPO_WALK_MAX_DEPTH
+        || !cur_dir.is_dir()
+        || is_nested_git_checkout_dir(canon_root, cur_dir)
+        || !visited_dirs.insert(cur_dir.to_path_buf())
+    {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(cur_dir) else {
+        return true;
+    };
+    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store"
+            || is_skipped_repo_dir(&name_str)
+            || is_sensitive_filename(&name_str.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let Ok(canon_entry) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if !canon_entry.starts_with(canon_root) {
+            continue;
+        }
+        let Ok(canon_rel) = canon_entry.strip_prefix(canon_root) else {
+            continue;
+        };
+        if is_sensitive_repo_path(canon_rel) {
+            continue;
+        }
+        if canon_entry.is_dir() {
+            let next_depth = depth + 1;
+            if next_depth > REPO_WALK_MAX_DEPTH
+                || is_nested_git_checkout_dir(canon_root, &canon_entry)
+                || check_walkable_canon_rel(canon_root, canon_rel, true).is_none()
+            {
+                continue;
+            }
+            if !walk_sandboxed_repo_files_inner(
+                canon_root,
+                &canon_entry,
+                next_depth,
+                visited_dirs,
+                visit_file,
+            ) {
+                return false;
+            }
+        } else if canon_entry.is_file() {
+            if check_walkable_canon_rel(canon_root, canon_rel, false).is_none() {
+                continue;
+            }
+            let rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+            if !visit_file(&canon_entry, &rel_str) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn repo_file_matches_pattern(rel_path: &str, pattern: Option<&str>) -> bool {
+    let Some(raw_pat) = pattern.map(str::trim).filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    if raw_pat.contains('*') || raw_pat.contains('?') {
+        if capsules::path_glob_matches(raw_pat, rel_path) {
+            return true;
+        }
+        if !raw_pat.contains('/')
+            && let Some(file_name) = Path::new(rel_path).file_name().and_then(|n| n.to_str())
+        {
+            return capsules::path_glob_matches(raw_pat, file_name);
+        }
+        false
+    } else {
+        rel_path
+            .to_ascii_lowercase()
+            .contains(&raw_pat.to_ascii_lowercase())
+    }
+}
+
+/// Pure-Rust sandboxed read-only repository probe executor (`repo_list_files`, `repo_read_slice`,
+/// `repo_search_code`) with zero shell subprocesses, canonical symlink containment, and hard
+/// sensitive-file rejection.
+pub(crate) fn execute_repo_probe_tool(
+    tool_name: &str,
+    raw_args_json: &str,
+    repo_roots: &[(String, PathBuf)],
+) -> String {
+    match tool_name.trim() {
+        "repo_list_files" => {
+            let args: RepoListFilesArgs = match serde_json::from_str(raw_args_json) {
+                Ok(v) => v,
+                Err(e) => return repo_tool_error_json("ARGS_DECODE_FAILED", e.to_string()),
+            };
+            let (repo_label, canon_root) =
+                match resolve_whitelisted_repo_root(&args.repo, repo_roots) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return repo_tool_error_json(code, msg),
+                };
+            let target_dir = match args.dir.as_deref() {
+                None => canon_root.clone(),
+                Some(raw_dir) if raw_dir.trim() == "." => canon_root.clone(),
+                Some(raw_dir) => match resolve_sandboxed_repo_path(&canon_root, raw_dir) {
+                    Ok((target, _)) => {
+                        if !target.is_dir() {
+                            return repo_tool_error_json(
+                                "NOT_A_DIRECTORY",
+                                format!("'{}' is not a directory", raw_dir.trim()),
+                            );
+                        }
+                        target
+                    }
+                    Err((code, msg)) => return repo_tool_error_json(code, msg),
+                },
+            };
+            let mut files = Vec::new();
+            let mut truncated = false;
+            let mut visited = BTreeSet::new();
+            let pat = args.pattern.as_deref();
+            walk_sandboxed_repo_files(&canon_root, &target_dir, &mut visited, &mut |_, rel_str| {
+                if repo_file_matches_pattern(rel_str, pat) {
+                    if files.len() >= REPO_LIST_MAX_FILES {
+                        truncated = true;
+                        return false;
+                    }
+                    files.push(rel_str.to_owned());
+                }
+                true
+            });
+            json!({
+                "ok": true,
+                "repo": repo_label,
+                "files": files,
+                "truncated": truncated,
+            })
+            .to_string()
+        }
+        "repo_read_slice" => {
+            let args: RepoReadSliceArgs = match serde_json::from_str(raw_args_json) {
+                Ok(v) => v,
+                Err(e) => return repo_tool_error_json("ARGS_DECODE_FAILED", e.to_string()),
+            };
+            let (repo_label, canon_root) =
+                match resolve_whitelisted_repo_root(&args.repo, repo_roots) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return repo_tool_error_json(code, msg),
+                };
+            let (canon_file, rel_path) = match resolve_sandboxed_repo_path(&canon_root, &args.path)
+            {
+                Ok(v) => v,
+                Err((code, msg)) => return repo_tool_error_json(code, msg),
+            };
+            let meta = match fs::metadata(&canon_file) {
+                Ok(m) => m,
+                Err(e) => return repo_tool_error_json("FILE_STAT_FAILED", e.to_string()),
+            };
+            if !meta.is_file() {
+                return repo_tool_error_json(
+                    "NOT_A_FILE",
+                    format!("'{rel_path}' is not a regular file"),
+                );
+            }
+            if meta.len() > REPO_READ_MAX_FILE_BYTES {
+                return repo_tool_error_json(
+                    "FILE_TOO_LARGE",
+                    format!("'{rel_path}' exceeds 8 MiB read limit"),
+                );
+            }
+            let bytes = match fs::read(&canon_file) {
+                Ok(b) => b,
+                Err(e) => return repo_tool_error_json("FILE_READ_FAILED", e.to_string()),
+            };
+            if bytes.contains(&0) {
+                return repo_tool_error_json(
+                    "BINARY_FILE_FORBIDDEN",
+                    format!("'{rel_path}' appears to be a binary file"),
+                );
+            }
+            let content = match std::str::from_utf8(&bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    return repo_tool_error_json(
+                        "NON_UTF8_FILE",
+                        format!("'{rel_path}' is not valid UTF-8 source text"),
+                    );
+                }
+            };
+            let all_lines: Vec<&str> = content.lines().collect();
+            let total_lines = all_lines.len();
+            let start = args.start_line.unwrap_or(1).max(1);
+            let max_window_end = start.saturating_add(REPO_READ_MAX_LINES - 1);
+            let requested_end = match args.end_line {
+                Some(e) if e < start => {
+                    return repo_tool_error_json(
+                        "INVALID_LINE_RANGE",
+                        format!("end_line ({e}) must be >= start_line ({start})"),
+                    );
+                }
+                Some(e) => e,
+                None => max_window_end,
+            };
+            if total_lines == 0 || start > total_lines {
+                return json!({
+                    "ok": true,
+                    "repo": repo_label,
+                    "path": rel_path,
+                    "start_line": start,
+                    "end_line": start.saturating_sub(1),
+                    "total_lines": total_lines,
+                    "truncated": false,
+                    "content": "",
+                })
+                .to_string();
+            }
+            let effective_end = requested_end.min(max_window_end).min(total_lines);
+            let mut truncated = args
+                .end_line
+                .is_some_and(|req| req.min(total_lines) > effective_end)
+                || (args.end_line.is_none() && effective_end < total_lines);
+            let mut formatted_lines = Vec::new();
+            let mut used_chars = 0usize;
+            let mut actual_end = start.saturating_sub(1);
+
+            for (offset, &raw_line) in all_lines[(start - 1)..effective_end].iter().enumerate() {
+                let line_no = start + offset;
+                let numbered = format!("{line_no}: {raw_line}");
+                let sep = usize::from(!formatted_lines.is_empty());
+                let line_chars = numbered.chars().count();
+                if used_chars + sep + line_chars > REPO_READ_MAX_CHARS {
+                    truncated = true;
+                    if formatted_lines.is_empty() {
+                        formatted_lines.push(clip_chars(&numbered, REPO_READ_MAX_CHARS));
+                        actual_end = line_no;
+                    }
+                    break;
+                }
+                used_chars += sep + line_chars;
+                formatted_lines.push(numbered);
+                actual_end = line_no;
+            }
+            json!({
+                "ok": true,
+                "repo": repo_label,
+                "path": rel_path,
+                "start_line": start,
+                "end_line": actual_end,
+                "total_lines": total_lines,
+                "truncated": truncated,
+                "content": formatted_lines.join("\n"),
+            })
+            .to_string()
+        }
+        "repo_search_code" => {
+            let args: RepoSearchCodeArgs = match serde_json::from_str(raw_args_json) {
+                Ok(v) => v,
+                Err(e) => return repo_tool_error_json("ARGS_DECODE_FAILED", e.to_string()),
+            };
+            let query = args.query.trim();
+            if query.is_empty() {
+                return repo_tool_error_json("QUERY_EMPTY", "search query must not be empty");
+            }
+            let (repo_label, canon_root) =
+                match resolve_whitelisted_repo_root(&args.repo, repo_roots) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return repo_tool_error_json(code, msg),
+                };
+            let search_target = match args.path_prefix.as_deref() {
+                None => canon_root.clone(),
+                Some(raw_prefix) if raw_prefix.trim() == "." => canon_root.clone(),
+                Some(raw_prefix) => match resolve_sandboxed_repo_path(&canon_root, raw_prefix) {
+                    Ok((target, _)) => target,
+                    Err((code, msg)) => return repo_tool_error_json(code, msg),
+                },
+            };
+            let is_ascii_query = query.is_ascii();
+            let query_lower = if is_ascii_query {
+                query.to_ascii_lowercase()
+            } else {
+                query.to_lowercase()
+            };
+            let mut scanned_files = 0usize;
+            let mut matches = Vec::new();
+            let mut used_chars = 0usize;
+            let mut truncated = false;
+            let mut visited = BTreeSet::new();
+
+            walk_sandboxed_repo_files(
+                &canon_root,
+                &search_target,
+                &mut visited,
+                &mut |canon_file, rel_str| {
+                    let Ok(meta) = fs::metadata(canon_file) else {
+                        return true;
+                    };
+                    if !meta.is_file() || meta.len() > REPO_SEARCH_MAX_FILE_BYTES {
+                        return true;
+                    }
+                    if scanned_files >= REPO_SEARCH_MAX_FILES {
+                        truncated = true;
+                        return false;
+                    }
+                    scanned_files += 1;
+                    let Ok(bytes) = fs::read(canon_file) else {
+                        return true;
+                    };
+                    if bytes.contains(&0) {
+                        return true;
+                    }
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        return true;
+                    };
+                    for (idx, line) in text.lines().enumerate() {
+                        let hit = if is_ascii_query {
+                            line.to_ascii_lowercase().contains(&query_lower)
+                        } else {
+                            line.to_lowercase().contains(&query_lower)
+                        };
+                        if !hit {
+                            continue;
+                        }
+                        if matches.len() >= REPO_SEARCH_MAX_MATCHES {
+                            truncated = true;
+                            return false;
+                        }
+                        let snippet = clip_chars(&collapse_ws(line), 200);
+                        let formatted = format!("{rel_str}:{}: {snippet}", idx + 1);
+                        let sep = usize::from(!matches.is_empty());
+                        let item_chars = formatted.chars().count();
+                        if used_chars + sep + item_chars > REPO_SEARCH_MAX_CHARS {
+                            truncated = true;
+                            return false;
+                        }
+                        used_chars += sep + item_chars;
+                        matches.push(formatted);
+                    }
+                    true
+                },
+            );
+
+            json!({
+                "ok": true,
+                "repo": repo_label,
+                "scanned_files": scanned_files,
+                "truncated": truncated,
+                "matches": matches,
+            })
+            .to_string()
+        }
+        other => repo_tool_error_json(
+            "UNKNOWN_TOOL",
+            format!("unsupported repository probe tool '{other}'"),
+        ),
     }
 }
 
@@ -1094,14 +1994,15 @@ pub fn run_cruise_for_capsule_with_lane(
 
     let (run_hygiene, run_rumination, run_proposal) =
         select_lanes_for_quota(lane_mode, quota_remaining_pct);
-    let low_quota_auto =
-        lane_mode == CruiseLaneMode::Auto && quota_remaining_pct.is_some_and(|q| q < 25.0);
+    let low_quota_auto = lane_mode == CruiseLaneMode::Auto
+        && quota_remaining_pct.is_some_and(|q| q < AUTO_FULL_CRUISE_MIN_QUOTA_PCT);
     let allow_llm_hygiene = !low_quota_auto
         && matches!(
             lane_mode,
             CruiseLaneMode::Auto | CruiseLaneMode::All | CruiseLaneMode::Hygiene
         );
 
+    let repo_roots = collect_capsule_repo_roots(&capsule, known_workspaces);
     let facts_blocks = collect_capsule_facts(&capsule, known_workspaces);
     let git_log_blocks = collect_capsule_recent_git_logs(&capsule, known_workspaces);
 
@@ -1118,30 +2019,34 @@ pub fn run_cruise_for_capsule_with_lane(
             telemetry.hygiene_invalidated = heal.decayed_invalidated;
         }
         if allow_llm_hygiene && let Some(client) = llm {
-            let min_entries = if lane_mode == CruiseLaneMode::Hygiene {
+            let min_entries = if matches!(lane_mode, CruiseLaneMode::Hygiene | CruiseLaneMode::Auto)
+            {
                 4
             } else {
                 12
             };
-            if let Ok(extra_inv) = run_llm_hygiene_sweep(
+            if let Ok((extra_inv, extra_refreshed)) = run_llm_hygiene_sweep(
                 memory_root,
                 &capsule,
+                &repo_roots,
                 &facts_blocks,
                 &git_log_blocks,
                 min_entries,
                 client,
             ) {
                 telemetry.hygiene_invalidated += extra_inv;
+                telemetry.hygiene_healed += extra_refreshed;
             }
         }
     }
 
-    // Lane 2: Cross-Task Rumination (path-scoped skill distillation + [FALSIFIED] guardrails + CapsuleLedger refresh).
+    // Lane 2: Cross-Task Rumination (path-scoped skill distillation + [FALSIFIED] guardrails + live-code durable memories + CapsuleLedger refresh).
     if run_rumination && let Some(client) = llm {
         if let Ok((sk_upd, gr_add, led_ref)) = run_llm_rumination_lane(
             capsules_root,
             memory_root,
             &capsule,
+            &repo_roots,
             &facts_blocks,
             &git_log_blocks,
             client,
@@ -1162,25 +2067,27 @@ pub fn run_cruise_for_capsule_with_lane(
         .ok()
         .flatten();
     let primary_proj = capsule.memory_projects.first().map(String::as_str);
+    let proposal_query = build_proposal_memory_query(active_ledger.as_ref(), &facts_blocks);
     let memory_entries = memory::read_whitelist_entries(
         memory_root,
         &capsule.memory_projects,
         primary_proj,
-        None,
-        40,
+        proposal_query.as_deref(),
+        64,
     );
+    let now_dt = DateTime::<Utc>::from(std::time::SystemTime::now());
     let mut falsified_entries = Vec::new();
     let mut recent_entries = Vec::new();
     for entry in memory_entries {
-        if entry.text.to_ascii_uppercase().contains("[FALSIFIED]") {
+        if entry.is_falsified() {
             falsified_entries.push(entry.text);
-        } else if recent_entries.len() < 15 {
-            let formatted = if entry.utility > 0 {
-                format!("[★+{}] {}", entry.utility, entry.text)
-            } else {
-                entry.text
-            };
-            recent_entries.push(formatted);
+        } else {
+            if is_stale_low_utility_proposal_memory(&entry, now_dt) {
+                continue;
+            }
+            if recent_entries.len() < MAX_PROPOSAL_MEMORIES_IN_PROMPT {
+                recent_entries.push(format_proposal_memory_line(&entry));
+            }
         }
     }
     let existing_pending_titles: BTreeSet<String> = existing_file
@@ -1235,7 +2142,8 @@ pub fn run_cruise_for_capsule_with_lane(
                     config.max_proposals_per_run.clamp(1, MAX_PROPOSALS_CAP),
                 );
                 let session_id = format!("loop-cruise-{}", capsule.id);
-                let reply = client.complete(&sys, &usr, &session_id)?;
+                let reply =
+                    client.complete_with_repo_probe(&sys, &usr, &session_id, &repo_roots, 5)?;
                 let parsed = parse_llm_response(&reply)?;
                 (parsed.summary, parsed.proposals, "ok")
             }
@@ -1713,6 +2621,157 @@ fn trim_old_decided(proposals: &mut Vec<CruiseProposal>) {
     });
 }
 
+fn collect_capsule_repo_roots(
+    capsule: &MemoryCapsule,
+    known_workspaces: &[WorkspaceMemoryRow],
+) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for repo in &capsule.repos {
+        let label = repo.trim();
+        if label.is_empty() {
+            continue;
+        }
+        if let Some(path) = capsules::resolve_repo_path(label, None, known_workspaces)
+            && let Ok(canon) = fs::canonicalize(&path)
+            && canon.is_dir()
+            && seen.insert(label.to_ascii_lowercase())
+        {
+            out.push((label.to_owned(), canon));
+        }
+    }
+    out
+}
+
+fn build_proposal_memory_query(
+    active_ledger: Option<&capsules::CapsuleLedger>,
+    facts_blocks: &[(String, String)],
+) -> Option<String> {
+    const STOPWORDS: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "via",
+        "into",
+        "core",
+        "modules",
+        "entry",
+        "points",
+        "live",
+        "repository",
+        "facts",
+        "environment",
+        "data",
+        "paths",
+        "current",
+        "version",
+        "runtime",
+        "state",
+        "key",
+        "decisions",
+        "conclusions",
+    ];
+    let mut parts = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let mut add_source = |raw: &str, max_paths: usize, max_tokens: usize| {
+        for p in capsules::extract_prompt_path_candidates(raw)
+            .into_iter()
+            .take(max_paths)
+        {
+            let low = p.to_ascii_lowercase();
+            if seen.insert(low) {
+                parts.push(p);
+            }
+        }
+        let mut added_toks = 0usize;
+        for tok in tokenize_terms(raw) {
+            if tok.chars().count() < 3 || STOPWORDS.contains(&tok.as_str()) {
+                continue;
+            }
+            if seen.insert(tok.clone()) {
+                parts.push(tok);
+                added_toks += 1;
+                if added_toks >= max_tokens {
+                    break;
+                }
+            }
+        }
+    };
+
+    if let Some(led) = active_ledger {
+        if !led.active_goal.trim().is_empty() {
+            add_source(&led.active_goal, 6, 14);
+        }
+        for blocker in led.open_blockers.iter().take(4) {
+            add_source(blocker, 4, 10);
+        }
+        if let Some(ref next) = led.next_step {
+            add_source(next, 6, 14);
+        }
+        for art in led.verified_artifacts.iter().take(4) {
+            add_source(art, 4, 6);
+        }
+    }
+    for (_, facts) in facts_blocks.iter().take(2) {
+        add_source(&clip_chars(facts, 2400), 8, 20);
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        parts.truncate(48);
+        Some(parts.join(" "))
+    }
+}
+
+fn entry_age_days(entry: &memory::MemoryEntry, now_dt: DateTime<Utc>) -> Option<i64> {
+    let parsed = DateTime::parse_from_rfc3339(entry.effective_updated_at())
+        .or_else(|_| DateTime::parse_from_rfc3339(&entry.timestamp))
+        .ok()?;
+    Some(
+        now_dt
+            .signed_duration_since(parsed.with_timezone(&Utc))
+            .num_days()
+            .max(0),
+    )
+}
+
+fn is_stale_low_utility_proposal_memory(
+    entry: &memory::MemoryEntry,
+    now_dt: DateTime<Utc>,
+) -> bool {
+    if entry.is_falsified() || entry.utility > 0 {
+        return false;
+    }
+    if !(entry.is_episodic() || entry.bucket == "research") {
+        return false;
+    }
+    let Ok(parsed) = DateTime::parse_from_rfc3339(entry.effective_updated_at())
+        .or_else(|_| DateTime::parse_from_rfc3339(&entry.timestamp))
+    else {
+        return false;
+    };
+    now_dt.signed_duration_since(parsed.with_timezone(&Utc))
+        > ChronoDuration::days(PROPOSAL_STALE_EPISODIC_DAYS)
+}
+
+fn format_proposal_memory_line(entry: &memory::MemoryEntry) -> String {
+    let day = entry
+        .effective_updated_at()
+        .get(..10)
+        .or_else(|| entry.timestamp.get(..10))
+        .unwrap_or("unknown");
+    let tier = entry.effective_tier();
+    if entry.utility > 0 {
+        format!("[{day} | {tier}] [★+{}] {}", entry.utility, entry.text)
+    } else {
+        format!("[{day} | {tier}] {}", entry.text)
+    }
+}
+
 fn collect_capsule_facts(
     capsule: &MemoryCapsule,
     known_workspaces: &[WorkspaceMemoryRow],
@@ -1842,9 +2901,9 @@ fn build_cruise_prompts_v2(
     };
     let system_prompt = format!(
         "你是 LOOP 后台巡航（Proactive Cruise）的克制演进顾问。\n\
-        你严格只读仓库事实、近期 git 提交记录、白名单记忆与本轮拉取的外部信号，绝不提议泛泛的新闻资讯或无根据的大重构。\n\
+        你严格只读仓库事实、近期 git 提交记录、实时源码（通过只读探针工具 `repo_list_files` / `repo_read_slice` / `repo_search_code`）、白名单记忆与本轮拉取的外部信号，绝不提议泛泛的新闻资讯或无根据的大重构。\n\
         必须通过以下把关：\n\
-        1. 锚定当下卡点（先核对实时 git log）：只围绕该记忆体当前仍未解决的目标、实验瓶颈或工程缺口提出演进建议或轻量 Demo；若某项修复/功能/优化已出现在近期 git log 提交中，说明已经落地，严禁复读旧记忆再提。\n\
+        1. 锚定当下卡点并先核实实时源码现状（结合近期 git log）：提议前若可用只读仓库工具，必须先查阅对应源码文件核实目标功能、修复或单测是否已在当前代码中落地；若已出现在近期 git log 或源码中已实现，严禁复读旧记忆再提。\n\
         2. 品味对齐 + 死路与重复拦截：严格遵守领域品味红线与用户偏好，绝不触碰任何 [FALSIFIED] 证伪方向；严禁重复或换皮重提任何已存在的 pending 提案，以及近期已决策（Adopted / Dismissed）的议题。\n\
         3. 宁缺毋滥：最多返回 {max_proposals} 条提案；若当下没有真正高价值、可立即验证的建议，必须返回空数组 `\"proposals\": []`，绝不凑数。{external_clause}\n\
         输出严格 JSON：\n\
@@ -1914,8 +2973,8 @@ fn build_cruise_prompts_v2(
     if !recent_entries.is_empty() {
         let lines = recent_entries
             .iter()
-            .take(12)
-            .map(|t| format!("- {}", clip_chars(t, 220)))
+            .take(MAX_PROPOSAL_MEMORIES_IN_PROMPT)
+            .map(|t| format!("- {}", clip_chars(t, 240)))
             .collect::<Vec<_>>()
             .join("\n");
         user_sections.push(format!("[近期进展（白名单记忆）]\n{lines}"));
@@ -2731,9 +3790,25 @@ struct RawHygieneInvalidateItem {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+struct RawHygieneRefreshItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 struct RawHygienePayload {
     #[serde(default)]
     invalidate_ids: Vec<RawHygieneInvalidateItem>,
+    #[serde(default)]
+    refresh_entries: Vec<RawHygieneRefreshItem>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2759,11 +3834,27 @@ struct RawRuminatedGuardrail {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+struct RawRuminatedMemory {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    bucket: Option<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 struct RawRuminationPayload {
     #[serde(default)]
     skills: Vec<RawRuminatedSkill>,
     #[serde(default)]
     falsified_guardrails: Vec<RawRuminatedGuardrail>,
+    #[serde(default)]
+    distilled_memories: Vec<RawRuminatedMemory>,
     #[serde(default)]
     resolved_blockers: Vec<String>,
     #[serde(default)]
@@ -2786,14 +3877,80 @@ fn parse_json_payload<T: Default + for<'de> Deserialize<'de>>(raw: &str) -> T {
     T::default()
 }
 
+fn preserves_high_utility_core_guardrail(orig_text: &str, candidate_text: &str) -> bool {
+    let cand_chars = candidate_text.chars().count();
+    let orig_chars = orig_text.chars().count();
+    if cand_chars < 16 || cand_chars * 2 < orig_chars.min(80) {
+        return false;
+    }
+    let orig_tokens: Vec<String> = tokenize_terms(orig_text)
+        .into_iter()
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+    if orig_tokens.is_empty() {
+        return true;
+    }
+    let cand_lower = candidate_text.to_ascii_lowercase();
+    orig_tokens
+        .iter()
+        .any(|tok| cand_lower.contains(tok.as_str()))
+}
+
+fn is_duplicate_distilled_memory(
+    candidate_text: &str,
+    candidate_summary: Option<&str>,
+    existing_texts: &[String],
+    existing_text_keys: &BTreeSet<String>,
+    existing_summary_keys: &BTreeSet<String>,
+) -> bool {
+    let norm_text = normalize_title_key(candidate_text);
+    if norm_text.is_empty() || existing_text_keys.contains(&norm_text) {
+        return true;
+    }
+    if let Some(sum) = candidate_summary {
+        let norm_sum = normalize_title_key(sum);
+        if norm_sum.chars().count() >= 6 && existing_summary_keys.contains(&norm_sum) {
+            return true;
+        }
+    }
+    let cand_tokens: BTreeSet<String> = tokenize_terms(candidate_text)
+        .into_iter()
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+    for prev in existing_texts {
+        let norm_prev = normalize_title_key(prev);
+        if norm_text.chars().count() >= 16
+            && norm_prev.chars().count() >= 16
+            && (norm_prev.contains(&norm_text) || norm_text.contains(&norm_prev))
+        {
+            return true;
+        }
+        if cand_tokens.len() >= 4 {
+            let prev_tokens: BTreeSet<String> = tokenize_terms(prev)
+                .into_iter()
+                .filter(|t| t.chars().count() >= 3)
+                .collect();
+            if prev_tokens.len() >= 4 {
+                let inter = cand_tokens.intersection(&prev_tokens).count();
+                let union = cand_tokens.union(&prev_tokens).count();
+                if union > 0 && inter * 5 >= union * 4 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn run_llm_hygiene_sweep(
     memory_root: &Path,
     capsule: &MemoryCapsule,
+    repo_roots: &[(String, PathBuf)],
     facts_blocks: &[(String, String)],
     git_log_blocks: &[(String, Vec<String>)],
     min_entries: usize,
     llm: &dyn CruiseLlm,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     let entries = memory::read_whitelist_entries(
         memory_root,
         &capsule.memory_projects,
@@ -2806,18 +3963,22 @@ fn run_llm_hygiene_sweep(
         .filter(|e| !e.is_falsified() && e.project != "global")
         .collect();
     if active_non_falsified.len() < min_entries.max(2) {
-        return Ok(0);
+        return Ok((0, 0));
     }
 
-    let sys = r#"你是 LOOP Cruise 2.0 的记忆自愈（Hygiene）审计器。
-对比 [关联仓库 FACTS.md]、[近期提交 git log] 与 [活跃记忆条目]，找出已被更新记忆完全覆盖、重复冗余、或与最新代码现实明确矛盾的旧条目，执行双时态软失效。
+    let sys = r#"你是 LOOP Cruise 2.0 的记忆自愈（Hygiene）源码审计器。
+直接调用只读源码工具（`repo_list_files`、`repo_read_slice`、`repo_search_code`）核对关联仓库实时代码现状，对比 [关联仓库 FACTS.md]、[近期提交 git log] 与 [活跃记忆条目]，执行双时态软失效与原地刷新：
 严格规则：
-1. 绝不失效高价值核心规律（utility >= 4），除非存在明确的新条目 ID 直接取代它（将 superseded_by 填为新条目 ID）。
-2. 若旧条目被近期 git log / FACTS.md 证实已过期，superseded_by 填 "reality"。
-3. 宁缺毋滥：不确定时绝不失效，返回空数组。
-输出严格 JSON：{"invalidate_ids":[{"id":"原样12位ID","superseded_by":"新ID或reality"}]}"#;
+1. `invalidate_ids`：找出已被更新记忆完全覆盖、跨代版本已淘汰、或被实时源码/git log 证实已过期失效的旧条目；若被新记忆取代则 `superseded_by` 填新条目 ID，若跨代淘汰或与当前代码现实矛盾则填 `"reality"`。绝不失效高价值核心规律（`utility >= 4`），除非存在明确的新条目 ID 直接取代它。
+2. `refresh_entries`（每轮最多 4 条）：若某条记忆的核心工程约束仍然有效，但其中常量数值、函数/字段名、路径作用域 `paths`、索引 `summary` 或生命周期层级 `tier`（`"durable"`|`"episodic"`）相对实时源码已有局部漂移，优先依据实时源码原地刷新（保留原 `id` 与效用分），而非直接删除。对 `utility >= 4` 的条目必须完整保留其核心护栏约束与 `durable` 层级，严禁截断误删。
+3. 宁缺毋滥：不确定时绝不修改或失效，返回空数组。
+输出严格 JSON：{"invalidate_ids":[{"id":"原样12位ID","superseded_by":"新ID或reality"}],"refresh_entries":[{"id":"原样12位ID","text":"按实时源码刷新后的完整结论","summary":"<=42字极简标题","paths":["关联相对路径"],"tier":"durable|episodic"}]}"#;
 
     let mut sections = vec![format!("记忆体：{} ({})", capsule.name, capsule.id)];
+    if !repo_roots.is_empty() {
+        let names: Vec<&str> = repo_roots.iter().map(|(n, _)| n.as_str()).collect();
+        sections.push(format!("[可直查仓库白名单]\n{}", names.join(", ")));
+    }
     if !facts_blocks.is_empty() {
         let mut s = String::from("[关联仓库 FACTS.md]\n");
         for (repo, body) in facts_blocks {
@@ -2835,39 +3996,67 @@ fn run_llm_hygiene_sweep(
         }
         sections.push(s);
     }
+    let now_dt = DateTime::<Utc>::from(std::time::SystemTime::now());
     let entry_lines: Vec<String> = active_non_falsified
         .iter()
         .take(36)
         .map(|e| {
+            let date = e
+                .effective_updated_at()
+                .get(..10)
+                .or_else(|| e.timestamp.get(..10))
+                .unwrap_or("unknown");
+            let age_days = entry_age_days(e, now_dt).unwrap_or(0);
+            let paths = serde_json::to_string(&e.paths).unwrap_or_else(|_| "[]".to_owned());
             format!(
-                "- id={} proj={}/{} util={} exp={}/{} text={}",
+                "- id={} proj={}/{} date={} age_days={} tier={} paths={} util={} exp={}/{} summary={} text={}",
                 e.id,
                 e.project,
                 e.bucket,
+                date,
+                age_days,
+                e.effective_tier(),
+                paths,
                 e.utility,
                 e.expansions,
                 e.exposures,
+                clip_chars(&e.effective_summary(), 48),
                 clip_chars(&e.text, 200)
             )
         })
         .collect();
     sections.push(format!("[活跃记忆条目]\n{}", entry_lines.join("\n")));
 
-    let reply = llm.complete(
+    let reply = llm.complete_with_repo_probe(
         sys,
         &sections.join("\n\n"),
         &format!("loop-cruise-hygiene-{}", capsule.id),
+        repo_roots,
+        6,
     )?;
     let plan: RawHygienePayload = parse_json_payload(&reply);
-    if plan.invalidate_ids.is_empty() {
-        return Ok(0);
+    if plan.invalidate_ids.is_empty() && plan.refresh_entries.is_empty() {
+        return Ok((0, 0));
     }
     let by_id: BTreeMap<&str, &memory::MemoryEntry> = active_non_falsified
         .iter()
         .map(|e| (e.id.as_str(), *e))
         .collect();
+    let batch_invalidations: Vec<_> = plan.invalidate_ids.into_iter().take(8).collect();
+    let planned_invalidate_ids: BTreeSet<String> = batch_invalidations
+        .iter()
+        .map(|item| {
+            item.id
+                .trim()
+                .strip_prefix("m:")
+                .unwrap_or(item.id.trim())
+                .to_owned()
+        })
+        .filter(|id| !id.is_empty() && by_id.contains_key(id.as_str()))
+        .collect();
     let mut invalidated = 0usize;
-    for item in plan.invalidate_ids.into_iter().take(8) {
+    let mut invalidated_set = BTreeSet::new();
+    for item in batch_invalidations {
         let id = item.id.trim().strip_prefix("m:").unwrap_or(item.id.trim());
         let Some(orig) = by_id.get(id) else {
             continue;
@@ -2879,21 +4068,117 @@ fn run_llm_hygiene_sweep(
             .map(|s| s.strip_prefix("m:").unwrap_or(s))
             .filter(|s| !s.is_empty() && *s != id)
             .unwrap_or("cruise:hygiene");
-        // High-utility entries require a verified active successor ID.
-        if orig.utility >= 4 && !by_id.contains_key(sup) {
+        // High-utility entries require a verified active successor ID that is not itself slated for invalidation in this batch.
+        if orig.utility >= 4
+            && (!by_id.contains_key(sup)
+                || planned_invalidate_ids.contains(sup)
+                || invalidated_set.contains(sup))
+        {
             continue;
         }
         if memory::soft_invalidate_entry(memory_root, id, Some(sup)).is_ok() {
             invalidated += 1;
+            invalidated_set.insert(id.to_owned());
         }
     }
-    Ok(invalidated)
+
+    let mut refreshed = 0usize;
+    let mut seen_refresh_ids = BTreeSet::new();
+    for item in plan.refresh_entries {
+        if refreshed >= MAX_HYGIENE_REFRESH_PER_RUN {
+            break;
+        }
+        let id = item.id.trim().strip_prefix("m:").unwrap_or(item.id.trim());
+        if id.is_empty() || invalidated_set.contains(id) || !seen_refresh_ids.insert(id.to_owned())
+        {
+            continue;
+        }
+        let Some(orig) = by_id.get(id) else {
+            continue;
+        };
+
+        let next_text = match item
+            .text
+            .as_deref()
+            .map(collapse_ws)
+            .filter(|s| !s.is_empty())
+        {
+            Some(cleaned) => {
+                if cleaned.chars().count() < 12 {
+                    continue;
+                }
+                if orig.utility >= 4 && !preserves_high_utility_core_guardrail(&orig.text, &cleaned)
+                {
+                    continue;
+                }
+                Some(clip_chars(&cleaned, 320))
+            }
+            None => None,
+        };
+
+        let next_summary = item
+            .summary
+            .as_deref()
+            .map(collapse_ws)
+            .filter(|s| !s.is_empty())
+            .map(|s| clip_chars(&s, memory::MAX_ENTRY_SUMMARY_CHARS));
+
+        let next_paths = item
+            .paths
+            .map(capsules::normalize_path_globs)
+            .and_then(|p| {
+                // Do not wipe existing path scopes on high-utility guardrails to empty `[]`.
+                if orig.utility >= 4 && p.is_empty() && !orig.paths.is_empty() {
+                    None
+                } else {
+                    Some(p)
+                }
+            });
+
+        let next_tier: Option<&str> = if orig.utility >= 4 {
+            // High-utility core guardrails must remain durable.
+            orig.is_episodic().then_some("durable")
+        } else {
+            match item.tier.as_deref().map(str::trim) {
+                Some(t) if t.eq_ignore_ascii_case("episodic") => Some("episodic"),
+                Some(t) if t.eq_ignore_ascii_case("durable") => Some("durable"),
+                _ => None,
+            }
+        };
+
+        let text_changed = next_text.as_deref().is_some_and(|t| t != orig.text);
+        let summary_changed = next_summary
+            .as_deref()
+            .is_some_and(|s| orig.summary.as_deref() != Some(s));
+        let paths_changed = next_paths.as_ref().is_some_and(|p| p != &orig.paths);
+        let tier_changed = next_tier.is_some_and(|t| t != orig.effective_tier());
+        if !(text_changed || summary_changed || paths_changed || tier_changed) {
+            continue;
+        }
+
+        if memory::update_entry_with_meta(
+            memory_root,
+            id,
+            next_text.as_deref(),
+            next_summary.as_deref(),
+            next_paths,
+            next_tier,
+            None,
+        )
+        .is_ok()
+        {
+            refreshed += 1;
+        }
+    }
+
+    Ok((invalidated, refreshed))
 }
 
 fn run_llm_rumination_lane(
     capsules_root: &Path,
     memory_root: &Path,
     capsule: &MemoryCapsule,
+    repo_roots: &[(String, PathBuf)],
     facts_blocks: &[(String, String)],
     git_log_blocks: &[(String, Vec<String>)],
     llm: &dyn CruiseLlm,
@@ -2908,23 +4193,29 @@ fn run_llm_rumination_lane(
     let ledger = capsules::load_capsule_ledger(capsules_root, &capsule.id)
         .ok()
         .flatten();
-    if entries.is_empty() && ledger.is_none() {
+    if entries.is_empty() && ledger.is_none() && git_log_blocks.is_empty() && repo_roots.is_empty()
+    {
         return Ok((0, 0, false));
     }
 
     let existing_skills = capsule.effective_skills();
-    let sys = r#"你是 LOOP Cruise 2.0 的跨任务反刍（Rumination）引擎。
-审视高价值已验证记忆（★效用分）、既有胶囊技能、交接台账与近期 git 提交，执行三项收敛沉淀：
-1. `skills`（最多 2 条）：仅当多条高价值经验可提炼为可复用工程/研究操作规范时输出，必须附带精确相对路径作用域 `paths`（如 `["kernel/src/engine/**"]`，全局通用填 `[]`），`title` <= 24 字，`body` <= 180 字，严禁与既有技能重复。
-2. `falsified_guardrails`（最多 1 条）：仅当记忆中出现明确已证伪死路或负效用踩坑、且尚未被 `[FALSIFIED]` 收录时，提炼一条以 `[FALSIFIED] ` 开头的防踩坑护栏。
-3. `resolved_blockers` / `next_step`：若台账中的 `open_blockers` 已被近期 git 提交或 FACTS.md 解决，原样列出已解决项并可更新简洁 `next_step`（未变化填 `[]` 与 `null`）。
+    let sys = r#"你是 LOOP Cruise 2.0 的跨任务反刍（Rumination）与源码蒸馏引擎。
+先用只读源码工具（`repo_list_files`、`repo_read_slice`、`repo_search_code`）查阅近期 `git log` 关联的真实源码文件与核心模块契约，再结合高价值记忆（★效用分）、既有胶囊技能与交接台账，执行四项收敛沉淀：
+1. `skills`（最多 2 条）：仅当多条高价值经验或源码契约可提炼为可复用工程/研究操作规范时输出，必须附带精确相对路径作用域 `paths`（如 `["kernel/src/engine/**"]`，全局通用填 `[]`），`title` <= 24 字，`body` <= 180 字，严禁与既有技能重复。
+2. `falsified_guardrails`（最多 1 条）：仅当记忆或源码复盘中出现明确已证伪死路或负效用踩坑、且尚未被 `[FALSIFIED]` 收录时，提炼一条以 `[FALSIFIED] ` 开头的防踩坑护栏。
+3. `distilled_memories`（可选，最多 2 条）：仅当从实时源码中核实出尚未被 [活跃白名单记忆] 或 FACTS.md 覆盖的高确定性长效架构约束、模块不变量或关键边界契约时，提炼为 `durable` 记忆（`bucket`: `"decisions"`|`"research"`，`summary` <= 42 字，`text` <= 160 字，附精确 `paths`），严禁复述已有记忆或临时运行快照。
+4. `resolved_blockers` / `next_step`：若台账中的 `open_blockers` 已被近期 git 提交或实时源码解决，原样列出已解决项并可更新简洁 `next_step`（未变化填 `[]` 与 `null`）。
 宁缺毋滥，无高确定性沉淀时全部返回空数组与 null。
-输出严格 JSON：{"skills":[{"title":"","body":"","paths":[],"always_on":false}],"falsified_guardrails":[{"text":"[FALSIFIED] ...","summary":"","paths":[]}],"resolved_blockers":[],"next_step":null}"#;
+输出严格 JSON：{"skills":[{"title":"","body":"","paths":[],"always_on":false}],"falsified_guardrails":[{"text":"[FALSIFIED] ...","summary":"","paths":[]}],"distilled_memories":[{"project":"","bucket":"decisions","summary":"","text":"","paths":[]}],"resolved_blockers":[],"next_step":null}"#;
 
     let mut sections = vec![
         format!("记忆体：{} ({})", capsule.name, capsule.id),
         taste_redlines_for_capsule(capsule),
     ];
+    if !repo_roots.is_empty() {
+        let names: Vec<&str> = repo_roots.iter().map(|(n, _)| n.as_str()).collect();
+        sections.push(format!("[可直查仓库白名单]\n{}", names.join(", ")));
+    }
     if !existing_skills.is_empty() {
         let sk_lines: Vec<String> = existing_skills
             .iter()
@@ -2967,8 +4258,9 @@ fn run_llm_rumination_lane(
             .take(24)
             .map(|e| {
                 format!(
-                    "- [m:{} | util={}] {}",
+                    "- [m:{} | tier={} | util={}] {}",
                     e.id,
+                    e.effective_tier(),
                     e.utility,
                     clip_chars(&e.text, 220)
                 )
@@ -2977,10 +4269,12 @@ fn run_llm_rumination_lane(
         sections.push(format!("[活跃白名单记忆]\n{}", mem_lines.join("\n")));
     }
 
-    let reply = llm.complete(
+    let reply = llm.complete_with_repo_probe(
         sys,
         &sections.join("\n\n"),
         &format!("loop-cruise-ruminate-{}", capsule.id),
+        repo_roots,
+        6,
     )?;
     let payload: RawRuminationPayload = parse_json_payload(&reply);
 
@@ -3031,16 +4325,25 @@ fn run_llm_rumination_lane(
     }
 
     // 2. Append verified `[FALSIFIED]` dead-end guardrails (if novel).
-    let mut guardrails_added = 0usize;
-    if let Some(target_proj) = capsule
+    let allowed_projects: Vec<String> = capsule
         .memory_projects
         .iter()
-        .find(|p| !p.trim().eq_ignore_ascii_case("global"))
-    {
-        let existing_falsified: Vec<String> = entries
+        .map(|p| memory::sanitize_project(p))
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("global"))
+        .collect();
+    let default_target_proj = allowed_projects.first().cloned();
+    let host_label = memory::detect_host_label();
+
+    let mut guardrails_added = 0usize;
+    if let Some(ref target_proj) = default_target_proj {
+        let full_target_entries =
+            memory::read_project_active_and_archived_entries(memory_root, target_proj);
+        let existing_falsified: BTreeSet<String> = full_target_entries
             .iter()
+            .chain(entries.iter())
             .filter(|e| e.is_falsified())
             .map(|e| normalize_title_key(&e.text))
+            .filter(|k| !k.is_empty())
             .collect();
         for gr in payload.falsified_guardrails.into_iter().take(1) {
             let clean = collapse_ws(&gr.text);
@@ -3053,14 +4356,14 @@ fn run_llm_rumination_lane(
                 format!("[FALSIFIED] {clean}")
             };
             let key = normalize_title_key(&text);
-            if key.is_empty() || existing_falsified.iter().any(|k| k == &key) {
+            if key.is_empty() || existing_falsified.contains(&key) {
                 continue;
             }
             if memory::append_entry_with_meta(
                 memory_root,
                 Some(target_proj),
                 "research",
-                &memory::detect_host_label(),
+                &host_label,
                 None,
                 &text,
                 gr.summary.as_deref(),
@@ -3073,7 +4376,103 @@ fn run_llm_rumination_lane(
         }
     }
 
-    // 3. Refresh CapsuleLedger when blockers were resolved or next_step refined.
+    // 3. Persist up to 2 deduplicated high-certainty `durable` memories distilled from live source code.
+    if !payload.distilled_memories.is_empty()
+        && let Some(ref fallback_proj) = default_target_proj
+    {
+        struct ProjectDedupPool {
+            seen_texts: Vec<String>,
+            seen_text_keys: BTreeSet<String>,
+            seen_summary_keys: BTreeSet<String>,
+        }
+
+        let mut pools_by_project: BTreeMap<String, ProjectDedupPool> = BTreeMap::new();
+        let mut distilled_added = 0usize;
+        for cand in payload.distilled_memories {
+            if distilled_added >= MAX_RUMINATED_MEMORIES_PER_RUN {
+                break;
+            }
+            let clean_text = collapse_ws(&cand.text);
+            if clean_text.chars().count() < 16 {
+                continue;
+            }
+            let clean_summary = cand
+                .summary
+                .as_deref()
+                .map(collapse_ws)
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_chars(&s, memory::MAX_ENTRY_SUMMARY_CHARS));
+            let target_proj = cand
+                .project
+                .as_deref()
+                .map(memory::sanitize_project)
+                .and_then(|p| {
+                    allowed_projects
+                        .iter()
+                        .find(|ap| ap.eq_ignore_ascii_case(p.as_str()))
+                        .cloned()
+                })
+                .unwrap_or_else(|| fallback_proj.clone());
+            let pool = pools_by_project
+                .entry(target_proj.clone())
+                .or_insert_with(|| {
+                    let all_existing =
+                        memory::read_project_active_and_archived_entries(memory_root, &target_proj);
+                    let seen_texts = all_existing.iter().map(|e| e.text.clone()).collect();
+                    let seen_text_keys = all_existing
+                        .iter()
+                        .map(|e| normalize_title_key(&e.text))
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    let seen_summary_keys = all_existing
+                        .iter()
+                        .map(|e| normalize_title_key(&e.effective_summary()))
+                        .filter(|k| k.chars().count() >= 6)
+                        .collect();
+                    ProjectDedupPool {
+                        seen_texts,
+                        seen_text_keys,
+                        seen_summary_keys,
+                    }
+                });
+            if is_duplicate_distilled_memory(
+                &clean_text,
+                clean_summary.as_deref(),
+                &pool.seen_texts,
+                &pool.seen_text_keys,
+                &pool.seen_summary_keys,
+            ) {
+                continue;
+            }
+            let bucket = match cand.bucket.as_deref().map(str::trim) {
+                Some(b) if b.eq_ignore_ascii_case("research") => "research",
+                _ => "decisions",
+            };
+            let clipped_text = clip_chars(&clean_text, 280);
+            if let Ok(written) = memory::append_entry_with_tier(
+                memory_root,
+                Some(&target_proj),
+                bucket,
+                &host_label,
+                None,
+                &clipped_text,
+                clean_summary.as_deref(),
+                cand.paths,
+                Some("durable"),
+            ) {
+                pool.seen_text_keys
+                    .insert(normalize_title_key(&written.text));
+                let sum_key = normalize_title_key(&written.effective_summary());
+                if sum_key.chars().count() >= 6 {
+                    pool.seen_summary_keys.insert(sum_key);
+                }
+                pool.seen_texts.push(written.text);
+                distilled_added += 1;
+            }
+        }
+    }
+
+    // 4. Refresh CapsuleLedger when blockers were resolved or next_step refined.
     let mut ledger_refreshed = false;
     if let Some(mut led) = ledger {
         let resolved_set: BTreeSet<String> = payload
@@ -3241,6 +4640,7 @@ fn parse_rfc3339_unix(raw: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::engine::memory::append_entry;
+    use serde_json::Value;
 
     struct MockLlm {
         response: Result<String>,
@@ -4893,11 +6293,19 @@ mod tests {
             None
         );
         assert_eq!(
+            select_lanes_for_quota(CruiseLaneMode::Auto, None),
+            (true, true, true)
+        );
+        assert_eq!(
             select_lanes_for_quota(CruiseLaneMode::Auto, Some(80.0)),
             (true, true, true)
         );
         assert_eq!(
-            select_lanes_for_quota(CruiseLaneMode::Auto, Some(20.0)),
+            select_lanes_for_quota(CruiseLaneMode::Auto, Some(18.0)),
+            (true, true, true)
+        );
+        assert_eq!(
+            select_lanes_for_quota(CruiseLaneMode::Auto, Some(16.5)),
             (true, false, false)
         );
 
@@ -5203,5 +6611,1300 @@ mod tests {
         .unwrap();
         assert_eq!(out.new_proposals.len(), 1);
         assert!(out.new_proposals[0].read_only);
+    }
+
+    #[test]
+    fn repo_probe_tools_list_read_search_and_enforce_sandbox_boundaries() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("demo-repo");
+        let outside_dir = dir.path().join("outside-secret-dir");
+        fs::create_dir_all(repo_root.join("src/engine")).unwrap();
+        fs::create_dir_all(repo_root.join(".git")).unwrap();
+        fs::create_dir_all(repo_root.join("target/debug")).unwrap();
+        fs::create_dir_all(repo_root.join(".cargo")).unwrap();
+        fs::create_dir_all(repo_root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(repo_root.join(".venv/lib")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("leak.rs");
+        fs::write(
+            &outside_file,
+            "pub const OUTSIDE_SECRET_TOKEN: &str = \"top-secret\";\n",
+        )
+        .unwrap();
+
+        // Legitimate source files
+        let mut long_rs = String::new();
+        for line_no in 1..=200 {
+            long_rs.push_str(&format!(
+                "pub const LINE_ITEM_{line_no}: usize = {line_no};\n"
+            ));
+        }
+        fs::write(repo_root.join("src/engine/mod.rs"), &long_rs).unwrap();
+        fs::write(
+            repo_root.join("src/engine/pin_rules.rs"),
+            "// Dataprep Schema V2\npub fn verify_pin_rules_layer_stream_hour() -> bool {\n    true\n}\n",
+        )
+        .unwrap();
+        fs::write(repo_root.join("FACTS.md"), "# Demo Facts\n").unwrap();
+
+        // Skipped build/cache files & sensitive credential/config/db files inside repo
+        fs::write(repo_root.join(".git/config"), "[remote \"origin\"]\n").unwrap();
+        fs::write(repo_root.join("target/debug/build.rs"), "// skipped\n").unwrap();
+        fs::write(repo_root.join(".cargo/config.toml"), "[build]\n").unwrap();
+        fs::write(
+            repo_root.join("node_modules/pkg/index.js"),
+            "module.exports = {};\n",
+        )
+        .unwrap();
+        fs::write(repo_root.join(".venv/lib/site.py"), "# venv\n").unwrap();
+        fs::write(repo_root.join(".env"), "OPENCODE_GO_API_KEY=secret\n").unwrap();
+        fs::write(repo_root.join(".env.local"), "LOCAL_KEY=secret\n").unwrap();
+        fs::write(
+            repo_root.join("supervisor.env"),
+            "TYPESAFE_API_KEY=secret\n",
+        )
+        .unwrap();
+        fs::write(repo_root.join("id_rsa"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        fs::write(repo_root.join("tls.key"), "PRIVATE\n").unwrap();
+        fs::write(repo_root.join("cert.pem"), "CERT\n").unwrap();
+        fs::write(repo_root.join("credentials.json"), "{}\n").unwrap();
+        fs::write(repo_root.join("engine.sqlite3"), "SQLite format 3\n").unwrap();
+        fs::write(repo_root.join("local.db"), "db\n").unwrap();
+
+        // Symlinks attempting sandbox escape + internal symlink to `.env`
+        symlink(&outside_file, repo_root.join("src/escape_file.rs")).unwrap();
+        symlink(&outside_dir, repo_root.join("src/escape_dir")).unwrap();
+        symlink(
+            repo_root.join(".env"),
+            repo_root.join("src/innocent_link.txt"),
+        )
+        .unwrap();
+
+        let roots = vec![("demo".to_owned(), repo_root.clone())];
+
+        // 1. repo_list_files lists only clean source files (skipping .git/target/.cargo/node_modules/.venv/sensitive/outside symlinks).
+        let list_raw = execute_repo_probe_tool("repo_list_files", r#"{"repo":"demo"}"#, &roots);
+        let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list_val["ok"], json!(true));
+        let listed: Vec<&str> = list_val["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["FACTS.md", "src/engine/mod.rs", "src/engine/pin_rules.rs"]
+        );
+
+        let filtered_raw = execute_repo_probe_tool(
+            "repo_list_files",
+            r#"{"repo":"demo","dir":"src/engine","pattern":"*pin*"}"#,
+            &roots,
+        );
+        let filtered_val: Value = serde_json::from_str(&filtered_raw).unwrap();
+        assert_eq!(filtered_val["files"], json!(["src/engine/pin_rules.rs"]));
+
+        // 2. repo_read_slice returns 1-based numbered lines and enforces 160-line single-call cap.
+        let slice_raw = execute_repo_probe_tool(
+            "repo_read_slice",
+            r#"{"repo":"demo","path":"src/engine/pin_rules.rs","start_line":1,"end_line":3}"#,
+            &roots,
+        );
+        let slice_val: Value = serde_json::from_str(&slice_raw).unwrap();
+        assert_eq!(slice_val["ok"], json!(true));
+        assert_eq!(slice_val["total_lines"], json!(4));
+        let content = slice_val["content"].as_str().unwrap();
+        assert!(content.contains("1: // Dataprep Schema V2"));
+        assert!(content.contains("2: pub fn verify_pin_rules_layer_stream_hour() -> bool {"));
+
+        let capped_raw = execute_repo_probe_tool(
+            "repo_read_slice",
+            r#"{"repo":"demo","path":"src/engine/mod.rs","start_line":1,"end_line":195}"#,
+            &roots,
+        );
+        let capped_val: Value = serde_json::from_str(&capped_raw).unwrap();
+        assert_eq!(capped_val["ok"], json!(true));
+        assert_eq!(capped_val["truncated"], json!(true));
+        assert_eq!(capped_val["end_line"], json!(160));
+
+        // 3. repo_search_code performs case-insensitive pure-Rust search without leaking outside symlinks or sensitive files.
+        let search_raw = execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"demo","query":"PIN_RULES_LAYER","path_prefix":"src/engine"}"#,
+            &roots,
+        );
+        let search_val: Value = serde_json::from_str(&search_raw).unwrap();
+        assert_eq!(search_val["ok"], json!(true));
+        let matches = search_val["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(
+            matches[0]
+                .as_str()
+                .unwrap()
+                .starts_with("src/engine/pin_rules.rs:2:")
+        );
+
+        let leak_search_raw = execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"demo","query":"OUTSIDE_SECRET_TOKEN"}"#,
+            &roots,
+        );
+        let leak_search_val: Value = serde_json::from_str(&leak_search_raw).unwrap();
+        assert_eq!(leak_search_val["matches"], json!([]));
+
+        // 4. Security boundaries: unwhitelisted repo, empty/absolute/`..` traversal, symlink escape, and sensitive filenames all fail closed with structured JSON.
+        for (tool, bad_args, expected_err) in [
+            (
+                "repo_list_files",
+                r#"{"repo":"unlisted"}"#,
+                "REPO_NOT_WHITELISTED",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":""}"#,
+                "PATH_EMPTY",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"/etc/passwd"}"#,
+                "PATH_ABSOLUTE_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"../outside-secret-dir/leak.rs"}"#,
+                "PATH_TRAVERSAL_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"src/escape_file.rs"}"#,
+                "PATH_SYMLINK_ESCAPE_FORBIDDEN",
+            ),
+            (
+                "repo_list_files",
+                r#"{"repo":"demo","dir":"src/escape_dir"}"#,
+                "PATH_SYMLINK_ESCAPE_FORBIDDEN",
+            ),
+            (
+                "repo_search_code",
+                r#"{"repo":"demo","query":"secret","path_prefix":"src/escape_dir"}"#,
+                "PATH_SYMLINK_ESCAPE_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":".env"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":".env.local"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"supervisor.env"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"id_rsa"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"tls.key"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"cert.pem"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"credentials.json"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"engine.sqlite3"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"local.db"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+            (
+                "repo_read_slice",
+                r#"{"repo":"demo","path":"src/innocent_link.txt"}"#,
+                "SENSITIVE_PATH_FORBIDDEN",
+            ),
+        ] {
+            let err_raw = execute_repo_probe_tool(tool, bad_args, &roots);
+            let err_val: Value = serde_json::from_str(&err_raw).unwrap();
+            assert_eq!(
+                err_val["ok"],
+                json!(false),
+                "expected failure for {bad_args}"
+            );
+            assert_eq!(
+                err_val["error"].as_str(),
+                Some(expected_err),
+                "unexpected error code for {bad_args}: {err_val}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_probe_chat_loop_executes_bounded_tool_turns_and_converges_without_tools_at_cap() {
+        use crate::engine::supervisor::opencode_go::{ToolCall, ToolCallFunction};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("probe-repo");
+        fs::create_dir_all(repo_root.join("src")).unwrap();
+        fs::write(
+            repo_root.join("src/lib.rs"),
+            "pub const MAX_BATCH_LIMIT: usize = 64;\n",
+        )
+        .unwrap();
+        let roots = vec![("probe-repo".to_owned(), repo_root)];
+
+        // Scenario A: 1 tool turn (`repo_read_slice`) followed by final JSON answer within max_steps=3.
+        let mut turn_a = 0usize;
+        let reply_a = run_repo_probe_chat_loop(
+            "sess-a",
+            "sys",
+            "check MAX_BATCH_LIMIT",
+            &roots,
+            3,
+            |_sid, msgs, tools, max_tok| {
+                assert_eq!(max_tok, Some(OPENCODE_PROBE_MAX_TOKENS));
+                assert_eq!(tools.len(), 3);
+                turn_a += 1;
+                if turn_a == 1 {
+                    Ok(ChatCompletion {
+                        id: "c1".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "tool_calls".into(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "call_read_1".into(),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "repo_read_slice".into(),
+                                arguments: r#"{"repo":"probe-repo","path":"src/lib.rs"}"#.into(),
+                            },
+                        }],
+                        usage: Value::Null,
+                        elapsed_ms: 10,
+                    })
+                } else {
+                    let tool_msg = msgs.last().unwrap();
+                    assert_eq!(tool_msg.role, "tool");
+                    assert!(
+                        tool_msg
+                            .content
+                            .as_deref()
+                            .unwrap()
+                            .contains("1: pub const MAX_BATCH_LIMIT: usize = 64;")
+                    );
+                    Ok(ChatCompletion {
+                        id: "c2".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "stop".into(),
+                        content: Some(r#"{"summary":"verified 64","proposals":[]}"#.into()),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: Value::Null,
+                        elapsed_ms: 10,
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(turn_a, 2);
+        assert!(reply_a.contains("verified 64"));
+
+        // Scenario B: Model keeps emitting tool_calls through max_steps=2 -> triggers 3rd convergence call with tools=&[].
+        let mut observed_tool_counts = Vec::new();
+        let reply_b = run_repo_probe_chat_loop(
+            "sess-b",
+            "sys",
+            "bounded steps test",
+            &roots,
+            2,
+            |_sid, _msgs, tools, _max_tok| {
+                observed_tool_counts.push(tools.len());
+                if !tools.is_empty() {
+                    Ok(ChatCompletion {
+                        id: "step".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "tool_calls".into(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: vec![ToolCall {
+                            id: format!("call_{}", observed_tool_counts.len()),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "repo_list_files".into(),
+                                arguments: r#"{"repo":"probe-repo"}"#.into(),
+                            },
+                        }],
+                        usage: Value::Null,
+                        elapsed_ms: 5,
+                    })
+                } else {
+                    Ok(ChatCompletion {
+                        id: "final".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "stop".into(),
+                        content: Some(r#"{"invalidate_ids":[],"refresh_entries":[]}"#.into()),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: Value::Null,
+                        elapsed_ms: 5,
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(observed_tool_counts, vec![3, 3, 0]);
+        assert!(reply_b.contains("refresh_entries"));
+    }
+
+    #[test]
+    fn three_lanes_probe_live_repos_refresh_hygiene_dedup_rumination_and_filter_proposals() {
+        struct ProbeVerifyingLlm {
+            e_refresh_id: String,
+            e_stale_id: String,
+            e_core_guard_id: String,
+            calls: Mutex<Vec<(String, usize, usize, String)>>,
+        }
+
+        impl CruiseLlm for ProbeVerifyingLlm {
+            fn complete(&self, _sys: &str, _user: &str, _session_id: &str) -> Result<String> {
+                Err("expected complete_with_repo_probe on all 3 lanes".into())
+            }
+
+            fn complete_with_repo_probe(
+                &self,
+                _sys: &str,
+                user: &str,
+                session_id: &str,
+                repo_roots: &[(String, PathBuf)],
+                max_steps: usize,
+            ) -> Result<String> {
+                self.calls.lock().unwrap().push((
+                    session_id.to_owned(),
+                    repo_roots.len(),
+                    max_steps,
+                    user.to_owned(),
+                ));
+                // Execute a real read-only probe against `repo_roots` inside each lane.
+                let probe_out = execute_repo_probe_tool(
+                    "repo_search_code",
+                    r#"{"repo":"loop","query":"MAX_ACTIVE_ENTRIES_PER_FILE"}"#,
+                    repo_roots,
+                );
+                let probe_json: Value = serde_json::from_str(&probe_out).unwrap();
+                assert_eq!(probe_json["ok"], json!(true));
+                assert!(!probe_json["matches"].as_array().unwrap().is_empty());
+
+                if session_id.starts_with("loop-cruise-hygiene-") {
+                    // Verify Lane 1 metadata fields: date, age_days, tier, paths, util, exp.
+                    assert!(user.contains("date="));
+                    assert!(user.contains("age_days="));
+                    assert!(user.contains("tier="));
+                    assert!(user.contains("paths="));
+                    assert!(user.contains("util="));
+                    assert!(user.contains("exp="));
+                    Ok(format!(
+                        r#"{{
+                            "invalidate_ids": [
+                                {{"id": "{}", "superseded_by": "reality"}},
+                                {{"id": "{}", "superseded_by": "reality"}}
+                            ],
+                            "refresh_entries": [
+                                {{
+                                    "id": "{}",
+                                    "text": "memory.rs 单文件活跃记忆上限 MAX_ACTIVE_ENTRIES_PER_FILE 已由 160 收紧为 64",
+                                    "summary": "MAX_ACTIVE_ENTRIES_PER_FILE 收紧至 64",
+                                    "paths": ["kernel/src/engine/memory.rs"],
+                                    "tier": "durable"
+                                }},
+                                {{
+                                    "id": "{}",
+                                    "text": "已过期删掉",
+                                    "summary": "误删核心护栏",
+                                    "paths": [],
+                                    "tier": "episodic"
+                                }}
+                            ]
+                        }}"#,
+                        self.e_stale_id,
+                        self.e_core_guard_id,
+                        self.e_refresh_id,
+                        self.e_core_guard_id
+                    ))
+                } else if session_id.starts_with("loop-cruise-ruminate-") {
+                    Ok(r#"{
+                        "skills": [],
+                        "falsified_guardrails": [],
+                        "distilled_memories": [
+                            {
+                                "project": "loop",
+                                "bucket": "decisions",
+                                "summary": "Cruise 只读探针沙箱 canonicalize 边界",
+                                "text": "cruise.rs 只读源码工具对 repo_root 与目标路径均执行 fs::canonicalize 并校验 starts_with 阻断软链越界",
+                                "paths": ["kernel/src/engine/cruise.rs"]
+                            },
+                            {
+                                "project": "loop",
+                                "bucket": "decisions",
+                                "summary": "Cruise 只读探针沙箱 canonicalize 边界",
+                                "text": "cruise.rs 只读源码工具对 repo_root 与目标路径均执行 fs::canonicalize 并校验 starts_with 阻断软链越界",
+                                "paths": ["kernel/src/engine/cruise.rs"]
+                            },
+                            {
+                                "project": "loop",
+                                "bucket": "decisions",
+                                "summary": "MAX_ACTIVE_ENTRIES_PER_FILE 收紧至 64",
+                                "text": "memory.rs 单文件活跃记忆上限 MAX_ACTIVE_ENTRIES_PER_FILE 已由 160 收紧为 64",
+                                "paths": ["kernel/src/engine/memory.rs"]
+                            },
+                            {
+                                "project": "loop",
+                                "bucket": "research",
+                                "summary": "dataprep pin_rules 三维锁定契约",
+                                "text": "dataprep.rs schema v2 pin_rules 同时锁定 layer/stream/hour 三维切片后再执行 prune",
+                                "paths": ["kernel/src/engine/dataprep.rs"]
+                            },
+                            {
+                                "project": "loop",
+                                "bucket": "decisions",
+                                "summary": "超出每轮 2 条上限的第三条新蒸馏记忆",
+                                "text": "这条完全不同的第三条蒸馏记忆应当被 MAX_RUMINATED_MEMORIES_PER_RUN=2 截断",
+                                "paths": ["kernel/src/engine/store.rs"]
+                            }
+                        ],
+                        "resolved_blockers": [],
+                        "next_step": null
+                    }"#
+                    .to_owned())
+                } else {
+                    Ok(r#"{
+                        "summary": "已通过只读工具核实源码现状",
+                        "proposals": [{
+                            "title": "补齐 dataprep pin_rules 端到端回归单测",
+                            "proposal_type": "策略验证",
+                            "impact": "验证 schema v2 pin_rules 在 prune 下的锁定不变量。",
+                            "why_now": "源码探针确认 pin_rules 已落地但缺少跨小时 prune 边界单测",
+                            "action_prompt": "只读核对 kernel/src/engine/dataprep.rs 的 pin_rules 边界测试覆盖"
+                        }]
+                    }"#
+                    .to_owned())
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cruise_root = dir.path().join("cruise");
+        let cap_root = dir.path().join("capsules");
+        let mem_root = dir.path().join("memory");
+        let loop_repo = dir.path().join("loop");
+        fs::create_dir_all(loop_repo.join("kernel/src/engine")).unwrap();
+        fs::write(
+            loop_repo.join("FACTS.md"),
+            "# LOOP Live Facts\n- `kernel/src/engine/dataprep.rs`: schema v2 `pin_rules` & prune\n- `kernel/src/engine/memory.rs`: V2 dual-tier memory\n",
+        )
+        .unwrap();
+        fs::write(
+            loop_repo.join("kernel/src/engine/memory.rs"),
+            "pub const MAX_ACTIVE_ENTRIES_PER_FILE: usize = 64;\n",
+        )
+        .unwrap();
+
+        capsules::ensure_builtin_capsules(&cap_root).unwrap();
+        capsules::upsert_capsule_ledger(
+            &cap_root,
+            capsules::CapsuleLedger {
+                capsule_id: "loop-dev".into(),
+                active_goal: "验证 dataprep.rs pin_rules 门禁验收".into(),
+                verified_artifacts: vec!["kernel/src/engine/memory.rs".into()],
+                open_blockers: Vec::new(),
+                next_step: Some("检查 kernel/src/engine/dataprep.rs 的 pin_rules 单测".into()),
+                last_task_ref: None,
+                updated_at: model::now(),
+            },
+        )
+        .unwrap();
+
+        let ws_rows = vec![WorkspaceMemoryRow {
+            workspace: loop_repo.to_string_lossy().into_owned(),
+            name: "loop".into(),
+            git_remote: Some("Pvxlabs/loop".into()),
+            summary: Some("Loop Rust engine".into()),
+            keywords: "rust engine dataprep memory".into(),
+            use_count: 10,
+            last_used_at: Some(model::now()),
+            discovered_at: model::now(),
+            updated_at: model::now(),
+        }];
+
+        // Seed 4 active non-falsified entries (matching Auto mode `min_entries = 4`!) + stale >14d episodic/research + >8 extra entries + [FALSIFIED].
+        let e_refresh = memory::append_entry_with_tier(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            None,
+            "memory.rs 单文件活跃记忆上限 MAX_ACTIVE_ENTRIES_PER_FILE 默认设为 160",
+            Some("MAX_ACTIVE_ENTRIES_PER_FILE 为 160"),
+            Vec::new(),
+            Some("episodic"),
+        )
+        .unwrap();
+        let e_stale = memory::append_entry(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            None,
+            "早期临时过渡开关：旧版 Python fallback 兼容分支",
+        )
+        .unwrap();
+        let e_core_guard = memory::append_entry_with_meta(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            None,
+            "Store::submit 必须在 SQLite WAL IMMEDIATE 事务内原子写入 tasks 与 events",
+            Some("SQLite WAL IMMEDIATE 原子事务护栏"),
+            vec!["kernel/src/engine/store.rs".to_owned()],
+        )
+        .unwrap();
+        // Boost e_core_guard to utility = 5 (>= 4) so it is protected against reality invalidation & destructive refresh.
+        memory::settle_task_memory_feedback(
+            &mem_root,
+            &cap_root,
+            Some("loop-dev"),
+            std::slice::from_ref(&e_core_guard.id),
+            std::slice::from_ref(&e_core_guard.id),
+            &[],
+            memory::OutcomePolarity::Positive(5),
+        )
+        .unwrap();
+
+        // Seed a >14d episodic entry with utility=0 (note: >7d episodic is decayed by deterministic self-heal,
+        // so also seed an 8d-to-15d boundary case AND a >14d research entry with expansions=1 & utility=0
+        // which survives deterministic self-heal because expansions>0, yet MUST be filtered out by Lane 3's `> 14d && utility <= 0` filter!).
+        let e_old_research_low_util = memory::append_entry(
+            &mem_root,
+            Some("loop"),
+            "research",
+            "p620",
+            None,
+            "二十天前的旧调研记录 STALE_LOW_UTIL_RESEARCH_MARKER（utility=0 应在提案车道被过滤）",
+        )
+        .unwrap();
+        let twenty_days_ago = (DateTime::<Utc>::from(std::time::SystemTime::now())
+            - ChronoDuration::days(20))
+        .to_rfc3339();
+        // Give it expansions=1 so deterministic self-heal (expansions == 0) keeps it active for Hygiene & Lane 3 filter testing!
+        memory::expand_memory_and_skills(
+            &mem_root,
+            &cap_root,
+            &[format!("m:{}", e_old_research_low_util.id)],
+            Some("loop-dev"),
+        )
+        .unwrap();
+        // Restore timestamp back to 20 days ago using raw markdown rewrite so age_days == 20.
+        let res_md_path = memory::memory_file_path(&mem_root, Some("loop"), "research");
+        let res_md = fs::read_to_string(&res_md_path).unwrap();
+        let aged_md: String = res_md
+            .lines()
+            .map(|line| {
+                if line.starts_with("<!-- loop-mem:") && line.contains(&e_old_research_low_util.id)
+                {
+                    format!(
+                        "<!-- loop-mem:id={} ts={twenty_days_ago} updated_at={twenty_days_ago} host=p620 task=- bucket=research summary=\"二十天前旧调研记录\" expansions=1 -->",
+                        e_old_research_low_util.id
+                    )
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&res_md_path, aged_md).unwrap();
+
+        // Add 7 more active recent memories so total active non-falsified memories > 8 (verifying Lane 3 <= 8 cap!).
+        for idx in 1..=7 {
+            memory::append_entry_with_tier(
+                &mem_root,
+                Some("loop"),
+                "decisions",
+                "imac",
+                None,
+                &format!("近期活跃架构事实记录条目编号 {idx:02}（用于验证提案车道 8 条注入上限）"),
+                Some(&format!("近期活跃架构事实 {idx:02}")),
+                Vec::new(),
+                if idx % 2 == 0 {
+                    Some("episodic")
+                } else {
+                    Some("durable")
+                },
+            )
+            .unwrap();
+        }
+        memory::append_entry(
+            &mem_root,
+            Some("loop"),
+            "research",
+            "p620",
+            None,
+            "[FALSIFIED] 严禁引入第二套 Python 状态机作为运行时 fallback",
+        )
+        .unwrap();
+
+        let llm = ProbeVerifyingLlm {
+            e_refresh_id: e_refresh.id.clone(),
+            e_stale_id: e_stale.id.clone(),
+            e_core_guard_id: e_core_guard.id.clone(),
+            calls: Mutex::new(Vec::new()),
+        };
+
+        // Run in `Auto` mode at `quota_remaining_pct = Some(18.5)` (>= 18.0 -> all 3 lanes run!).
+        let out = run_cruise_for_capsule_with_lane(
+            &cruise_root,
+            &cap_root,
+            &mem_root,
+            "loop-dev",
+            &ws_rows,
+            Some(&llm),
+            &NoopExternalFetcher,
+            CruiseLaneMode::Auto,
+            Some(18.5),
+        )
+        .unwrap();
+
+        assert_eq!(out.new_proposals.len(), 1);
+        let lanes = out.run_status.lanes.as_ref().unwrap();
+        assert_eq!(lanes.lane_mode, "auto");
+        assert!(lanes.hygiene_invalidated >= 1);
+        assert!(lanes.hygiene_healed >= 1);
+
+        // Verify all 3 lanes invoked `complete_with_repo_probe` with expected max_steps (6, 6, 5) and 1 whitelisted repo.
+        let recorded = llm.calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].0.starts_with("loop-cruise-hygiene-"));
+        assert_eq!((recorded[0].1, recorded[0].2), (1, 6));
+        assert!(recorded[1].0.starts_with("loop-cruise-ruminate-"));
+        assert_eq!((recorded[1].1, recorded[1].2), (1, 6));
+        assert_eq!(recorded[2].0, "loop-cruise-loop-dev");
+        assert_eq!((recorded[2].1, recorded[2].2), (1, 5));
+
+        // Verify Lane 1 in-place refresh updated `e_refresh`, invalidated `e_stale`, and protected `e_core_guard` (`utility = 5`).
+        let active_after = memory::read_entries(&mem_root, Some("loop"), None, None, 30);
+        assert!(!active_after.iter().any(|e| e.id == e_stale.id));
+
+        let refreshed_entry = active_after
+            .iter()
+            .find(|e| e.id == e_refresh.id)
+            .expect("refreshed entry remains active with same id");
+        assert!(refreshed_entry.text.contains("收紧为 64"));
+        assert_eq!(
+            refreshed_entry.summary.as_deref(),
+            Some("MAX_ACTIVE_ENTRIES_PER_FILE 收紧至 64")
+        );
+        assert_eq!(
+            refreshed_entry.paths,
+            vec!["kernel/src/engine/memory.rs".to_owned()]
+        );
+        assert_eq!(refreshed_entry.effective_tier(), "durable");
+
+        let core_after = active_after
+            .iter()
+            .find(|e| e.id == e_core_guard.id)
+            .expect("utility >= 4 core guardrail must not be invalidated or overwritten");
+        assert!(core_after.text.contains("SQLite WAL IMMEDIATE"));
+        assert_eq!(core_after.effective_tier(), "durable");
+        assert_eq!(
+            core_after.paths,
+            vec!["kernel/src/engine/store.rs".to_owned()]
+        );
+
+        // Verify Lane 2 `distilled_memories` persisted exactly the 2 novel `durable` items (deduplicating in-batch dup + existing 64 entry, and capping at 2).
+        let canonicalize_matches: Vec<_> = active_after
+            .iter()
+            .filter(|e| e.text.contains("fs::canonicalize"))
+            .collect();
+        assert_eq!(canonicalize_matches.len(), 1);
+        assert_eq!(canonicalize_matches[0].effective_tier(), "durable");
+
+        let pin_rules_matches: Vec<_> = active_after
+            .iter()
+            .filter(|e| e.text.contains("pin_rules 同时锁定 layer/stream/hour"))
+            .collect();
+        assert_eq!(pin_rules_matches.len(), 1);
+        assert_eq!(pin_rules_matches[0].effective_tier(), "durable");
+        assert!(
+            !active_after
+                .iter()
+                .any(|e| e.text.contains("MAX_RUMINATED_MEMORIES_PER_RUN=2 截断"))
+        );
+
+        // Verify Lane 3 prompt filtered out >14d low-utility research entry, capped recent memories at <= 8, and formatted `[YYYY-MM-DD | tier]`.
+        let proposal_prompt = &recorded[2].3;
+        assert!(!proposal_prompt.contains("STALE_LOW_UTIL_RESEARCH_MARKER"));
+        assert!(proposal_prompt.contains("[FALSIFIED 死路清单（严禁提议）]"));
+        let mem_section = proposal_prompt
+            .split("[近期进展（白名单记忆）]\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap();
+        let mem_lines: Vec<&str> = mem_section.lines().collect();
+        assert_eq!(mem_lines.len(), MAX_PROPOSAL_MEMORIES_IN_PROMPT);
+        assert!(
+            mem_lines
+                .iter()
+                .all(|l| l.contains(" | durable]") || l.contains(" | episodic]")),
+            "every proposal memory line must carry [YYYY-MM-DD | tier]: {mem_section}"
+        );
+        drop(recorded);
+
+        // Re-running Rumination lane with identical 5-item payload:
+        // - Run 2 deduplicates the 2 items written in Run 1 (+ existing 64 entry) and writes only the 1 item previously truncated by the per-run cap of 2;
+        // - Run 3 finds all items already persisted and writes 0 duplicates.
+        let count_after_run1 = memory::read_entries(&mem_root, Some("loop"), None, None, 50).len();
+        let _ = run_cruise_for_capsule_with_lane(
+            &cruise_root,
+            &cap_root,
+            &mem_root,
+            "loop-dev",
+            &ws_rows,
+            Some(&llm),
+            &NoopExternalFetcher,
+            CruiseLaneMode::Rumination,
+            Some(60.0),
+        )
+        .unwrap();
+        let count_after_run2 = memory::read_entries(&mem_root, Some("loop"), None, None, 50).len();
+        assert_eq!(count_after_run2, count_after_run1 + 1);
+
+        let _ = run_cruise_for_capsule_with_lane(
+            &cruise_root,
+            &cap_root,
+            &mem_root,
+            "loop-dev",
+            &ws_rows,
+            Some(&llm),
+            &NoopExternalFetcher,
+            CruiseLaneMode::Rumination,
+            Some(60.0),
+        )
+        .unwrap();
+        let count_after_run3 = memory::read_entries(&mem_root, Some("loop"), None, None, 50).len();
+        assert_eq!(count_after_run3, count_after_run2);
+    }
+
+    #[test]
+    fn repo_probe_skips_nested_worktrees_caps_depth_tool_calls_binary_scans_and_blocks_sensitive_files()
+     {
+        use crate::engine::supervisor::opencode_go::{ToolCall, ToolCallFunction};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("main-repo");
+        fs::create_dir_all(repo_root.join(".git")).unwrap();
+        fs::create_dir_all(repo_root.join("kernel/src")).unwrap();
+        fs::write(
+            repo_root.join("kernel/src/live.rs"),
+            "pub const SHARED_MARKER: &str = \"LIVE_CANONICAL_TRUTH\";\n",
+        )
+        .unwrap();
+
+        // P1-1: Hidden worktree roots (`.loop`, `.claude`) and nested git checkouts (`.git` file & `.git` dir)
+        for hidden_stale in [
+            repo_root.join(".loop/worktrees/tsk_old/kernel/src/stale.rs"),
+            repo_root.join(".claude/worktrees/wt_old/kernel/src/stale.rs"),
+        ] {
+            fs::create_dir_all(hidden_stale.parent().unwrap()).unwrap();
+            fs::write(
+                &hidden_stale,
+                "pub const SHARED_MARKER: &str = \"STALE_HIDDEN_WORKTREE\";\n",
+            )
+            .unwrap();
+        }
+        let nested_wt = repo_root.join("sandboxes/nested_wt");
+        fs::create_dir_all(nested_wt.join("src")).unwrap();
+        fs::write(
+            nested_wt.join(".git"),
+            "gitdir: ../../.git/worktrees/nested_wt\n",
+        )
+        .unwrap();
+        fs::write(
+            nested_wt.join("src/stale.rs"),
+            "pub const SHARED_MARKER: &str = \"STALE_NESTED_WT\";\n",
+        )
+        .unwrap();
+
+        let nested_submod = repo_root.join("vendor/nested_clone");
+        fs::create_dir_all(nested_submod.join(".git")).unwrap();
+        fs::create_dir_all(nested_submod.join("src")).unwrap();
+        fs::write(
+            nested_submod.join("src/stale.rs"),
+            "pub const SHARED_MARKER: &str = \"STALE_SUBMODULE\";\n",
+        )
+        .unwrap();
+
+        // P1-1: Directory recursion depth cap at 16 levels below repo_root
+        let mut d16 = repo_root.clone();
+        for lvl in 1..=16 {
+            d16.push(format!("d{lvl}"));
+        }
+        let d17 = d16.join("d17");
+        fs::create_dir_all(&d17).unwrap();
+        fs::write(
+            d16.join("at_limit.rs"),
+            "pub const DEPTH_16_OK: bool = true;\n",
+        )
+        .unwrap();
+        fs::write(
+            d17.join("beyond_limit.rs"),
+            "pub const SHARED_MARKER: &str = \"BEYOND_DEPTH_16\";\n",
+        )
+        .unwrap();
+
+        // P2-3: Newly added sensitive files & `.docker/config.json`
+        fs::create_dir_all(repo_root.join(".docker")).unwrap();
+        for rel_sensitive in [
+            ".envrc",
+            ".git-credentials",
+            ".vault-token",
+            "infra.tfstate",
+            "prod.tfvars",
+            "AuthKey_9X.p8",
+            "bastion.ppk",
+            ".docker/config.json",
+        ] {
+            fs::write(
+                repo_root.join(rel_sensitive),
+                "SHARED_MARKER = \"TOP_SECRET_CREDENTIAL\"\n",
+            )
+            .unwrap();
+        }
+
+        let roots = vec![("main".to_owned(), repo_root)];
+
+        // 1. Verify `repo_list_files` and `repo_search_code` ignore `.loop`, `.claude`, nested `.git` checkouts,
+        //    depth > 16, and all newly added sensitive files while still reading depth == 16 and `kernel/src/live.rs`.
+        let list_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_list_files",
+            r#"{"repo":"main"}"#,
+            &roots,
+        ))
+        .unwrap();
+        assert_eq!(list_val["ok"], json!(true));
+        let listed: Vec<&str> = list_val["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(listed.contains(&"kernel/src/live.rs"));
+        assert!(listed.iter().any(|p| p.ends_with("/d16/at_limit.rs")));
+        assert!(!listed.iter().any(|p| p.contains(".loop/")
+            || p.contains(".claude/")
+            || p.contains("nested_wt")
+            || p.contains("nested_clone")
+            || p.contains("d17/")
+            || p.contains(".docker")
+            || p.ends_with(".tfstate")
+            || p.ends_with(".tfvars")
+            || p.ends_with(".p8")
+            || p.ends_with(".ppk")));
+
+        // Explicit `dir` targeting nested worktree returns 0 files instead of reading stale copy.
+        let nested_dir_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_list_files",
+            r#"{"repo":"main","dir":"sandboxes/nested_wt/src"}"#,
+            &roots,
+        ))
+        .unwrap();
+        assert_eq!(nested_dir_val["files"], json!([]));
+
+        let search_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"main","query":"SHARED_MARKER"}"#,
+            &roots,
+        ))
+        .unwrap();
+        let matches = search_val["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "unexpected matches: {matches:?}");
+        assert!(
+            matches[0]
+                .as_str()
+                .unwrap()
+                .starts_with("kernel/src/live.rs:1:")
+        );
+
+        // 2. Verify P2-3 sensitive paths fail closed on `repo_read_slice`.
+        for rel_sensitive in [
+            ".envrc",
+            ".git-credentials",
+            ".vault-token",
+            "infra.tfstate",
+            "prod.tfvars",
+            "AuthKey_9X.p8",
+            "bastion.ppk",
+            ".docker/config.json",
+        ] {
+            let res: Value = serde_json::from_str(&execute_repo_probe_tool(
+                "repo_read_slice",
+                &json!({"repo": "main", "path": rel_sensitive}).to_string(),
+                &roots,
+            ))
+            .unwrap();
+            assert_eq!(res["ok"], json!(false), "must block {rel_sensitive}");
+            assert_eq!(
+                res["error"].as_str(),
+                Some("SENSITIVE_PATH_FORBIDDEN"),
+                "wrong error for {rel_sensitive}"
+            );
+        }
+
+        // 3. Verify P2-2: binary/non-UTF-8 files count toward the 400-file `scanned_files` cap.
+        let bin_repo = dir.path().join("bin-heavy-repo");
+        fs::create_dir_all(&bin_repo).unwrap();
+        for idx in 0..405 {
+            fs::write(
+                bin_repo.join(format!("blob_{idx:03}.bin")),
+                b"ELF\x00BINARY",
+            )
+            .unwrap();
+        }
+        fs::write(
+            bin_repo.join("zzz_after_cap.rs"),
+            "pub const AFTER_400_CAP: usize = 1;\n",
+        )
+        .unwrap();
+        let bin_roots = vec![("binrepo".to_owned(), bin_repo)];
+        let bin_search: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"binrepo","query":"AFTER_400_CAP"}"#,
+            &bin_roots,
+        ))
+        .unwrap();
+        assert_eq!(bin_search["ok"], json!(true));
+        assert_eq!(bin_search["scanned_files"], json!(REPO_SEARCH_MAX_FILES));
+        assert_eq!(bin_search["truncated"], json!(true));
+        assert_eq!(bin_search["matches"], json!([]));
+
+        // 4. Verify P2-1 & P2-2 in `run_repo_probe_chat_loop`:
+        //    - Single step caps processed `tool_calls` at 4 (even if model emits 6)
+        //    - Final convergence call (`tools.is_empty()`) appends a `role == "user"` convergence prompt.
+        let mut call_idx = 0usize;
+        let final_out = run_repo_probe_chat_loop(
+            "sess-cap",
+            "sys",
+            "inspect",
+            &roots,
+            1,
+            |_sid, msgs, tools, _max_tok| {
+                call_idx += 1;
+                if call_idx == 1 {
+                    assert_eq!(tools.len(), 3);
+                    let six_calls: Vec<ToolCall> = (1..=6)
+                        .map(|n| ToolCall {
+                            id: format!("tc_{n}"),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "repo_list_files".into(),
+                                arguments: r#"{"repo":"main"}"#.into(),
+                            },
+                        })
+                        .collect();
+                    Ok(ChatCompletion {
+                        id: "turn1".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "tool_calls".into(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: six_calls,
+                        usage: Value::Null,
+                        elapsed_ms: 5,
+                    })
+                } else {
+                    assert!(tools.is_empty());
+                    let tool_results_count = msgs.iter().filter(|m| m.role == "tool").count();
+                    assert_eq!(
+                        tool_results_count, REPO_PROBE_MAX_TOOL_CALLS_PER_STEP,
+                        "must cap per-step tool_calls at 4"
+                    );
+                    let assistant_msg = msgs
+                        .iter()
+                        .find(|m| m.role == "assistant")
+                        .expect("assistant turn present");
+                    assert_eq!(
+                        assistant_msg.tool_calls.as_ref().unwrap().len(),
+                        REPO_PROBE_MAX_TOOL_CALLS_PER_STEP
+                    );
+                    let last_msg = msgs.last().unwrap();
+                    assert_eq!(
+                        last_msg.role, "user",
+                        "convergence turn must end with user prompt"
+                    );
+                    Ok(ChatCompletion {
+                        id: "turn2".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "stop".into(),
+                        content: Some(r#"{"ok":true}"#.into()),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: Value::Null,
+                        elapsed_ms: 5,
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(call_idx, 2);
+        assert_eq!(final_out, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn hygiene_blocks_mutual_high_utility_invalidation_and_rumination_dedups_across_full_active_and_archive()
+     {
+        struct CannedProbeLlm {
+            reply: String,
+        }
+        impl CruiseLlm for CannedProbeLlm {
+            fn complete(&self, _sys: &str, _user: &str, _sid: &str) -> Result<String> {
+                Ok(self.reply.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("capsules");
+        let mem_root = dir.path().join("memory");
+
+        // --- Part A (P2-6): Same-batch mutual / doomed-successor protection for `utility >= 4` ---
+        let mut cap_hyg = capsules::builtin_capsules().into_iter().next().unwrap();
+        cap_hyg.id = "hyg-test".into();
+        cap_hyg.name = "Hygiene Test".into();
+        cap_hyg.origin = CapsuleOrigin::Custom;
+        cap_hyg.repos.clear();
+        cap_hyg.memory_projects = vec!["hyg-proj".into()];
+        cap_hyg.skills_and_runbooks.clear();
+        capsules::upsert_capsule(&cap_root, cap_hyg.clone()).unwrap();
+
+        let guard_a = memory::append_entry(
+            &mem_root,
+            Some("hyg-proj"),
+            "decisions",
+            "imac",
+            None,
+            "高价值核心护栏 A：所有 SQLite 写入必须在 IMMEDIATE 事务内完成",
+        )
+        .unwrap();
+        let guard_b = memory::append_entry(
+            &mem_root,
+            Some("hyg-proj"),
+            "decisions",
+            "imac",
+            None,
+            "高价值核心护栏 B：禁止引入任何 Python 运行时或第二状态机",
+        )
+        .unwrap();
+        let guard_d = memory::append_entry(
+            &mem_root,
+            Some("hyg-proj"),
+            "decisions",
+            "imac",
+            None,
+            "高价值核心护栏 D：真实存活的升级版事务锁契约",
+        )
+        .unwrap();
+        let low_c = memory::append_entry(
+            &mem_root,
+            Some("hyg-proj"),
+            "decisions",
+            "imac",
+            None,
+            "低效用待淘汰旧记录 C（同批也会被失效）",
+        )
+        .unwrap();
+        for high_id in [&guard_a.id, &guard_b.id, &guard_d.id] {
+            memory::settle_task_memory_feedback(
+                &mem_root,
+                &cap_root,
+                None,
+                std::slice::from_ref(high_id),
+                std::slice::from_ref(high_id),
+                &[],
+                memory::OutcomePolarity::Positive(5),
+            )
+            .unwrap();
+        }
+
+        // Batch 1: A <-> B mutual cycle AND D -> C where C is also invalidated in the same batch.
+        let cycle_llm = CannedProbeLlm {
+            reply: json!({
+                "invalidate_ids": [
+                    {"id": guard_a.id, "superseded_by": guard_b.id},
+                    {"id": guard_b.id, "superseded_by": guard_a.id},
+                    {"id": guard_d.id, "superseded_by": low_c.id},
+                    {"id": low_c.id, "superseded_by": "reality"}
+                ],
+                "refresh_entries": []
+            })
+            .to_string(),
+        };
+        let (inv_count_1, _) =
+            run_llm_hygiene_sweep(&mem_root, &cap_hyg, &[], &[], &[], 1, &cycle_llm).unwrap();
+        assert_eq!(inv_count_1, 1, "only low_c may be invalidated");
+        let active_hyg = memory::read_entries(&mem_root, Some("hyg-proj"), None, None, 20);
+        let active_ids: BTreeSet<&str> = active_hyg.iter().map(|e| e.id.as_str()).collect();
+        assert!(active_ids.contains(guard_a.id.as_str()));
+        assert!(active_ids.contains(guard_b.id.as_str()));
+        assert!(active_ids.contains(guard_d.id.as_str()));
+        assert!(!active_ids.contains(low_c.id.as_str()));
+
+        // Batch 2: Legitimate replacement where `guard_d` is active and NOT in `invalidate_ids`.
+        let valid_sup_llm = CannedProbeLlm {
+            reply: json!({
+                "invalidate_ids": [
+                    {"id": guard_a.id, "superseded_by": guard_d.id}
+                ],
+                "refresh_entries": []
+            })
+            .to_string(),
+        };
+        let (inv_count_2, _) =
+            run_llm_hygiene_sweep(&mem_root, &cap_hyg, &[], &[], &[], 1, &valid_sup_llm).unwrap();
+        assert_eq!(inv_count_2, 1);
+        let active_hyg_2 = memory::read_entries(&mem_root, Some("hyg-proj"), None, None, 20);
+        assert!(active_hyg_2.iter().all(|e| e.id != guard_a.id));
+        assert!(active_hyg_2.iter().any(|e| e.id == guard_d.id));
+
+        // --- Part B (P2-7): Rumination deduplication across >256 multi-project entries + `archive/` ---
+        cap_hyg.id = "multi-proj-cap".into();
+        cap_hyg.memory_projects =
+            vec!["proj-alpha".into(), "proj-beta".into(), "proj-gamma".into()];
+        capsules::upsert_capsule(&cap_root, cap_hyg.clone()).unwrap();
+
+        for proj in ["proj-alpha", "proj-beta"] {
+            for bucket in ["decisions", "research"] {
+                for idx in 0..64 {
+                    memory::append_entry(
+                        &mem_root,
+                        Some(proj),
+                        bucket,
+                        "p620",
+                        None,
+                        &format!("{proj}/{bucket} 既有长效记忆占满活跃窗口编号 {idx:03}"),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        // In `proj-gamma`, write 1 entry first (which will overflow into `projects/proj-gamma/archive/decisions.md`
+        // once 64 newer entries are appended), plus 64 newer active entries (total across 3 projects > 320 > 256!).
+        let archived_text =
+            "proj-gamma 已溢出转入 archive 的早期核心架构约束：严禁绕过双锁防火墙直接写盘";
+        let archived_seed = memory::append_entry_with_tier(
+            &mem_root,
+            Some("proj-gamma"),
+            "decisions",
+            "imac",
+            None,
+            archived_text,
+            Some("proj-gamma 归档双锁防火墙约束"),
+            vec!["kernel/src/engine/exec_socket.rs".into()],
+            Some("episodic"),
+        )
+        .unwrap();
+        let mut last_gamma_active_text = String::new();
+        for idx in 0..64 {
+            let t = format!("proj-gamma 当前活跃长效约束条目编号 {idx:03}（跨项目总条目超过 256）");
+            if idx == 63 {
+                last_gamma_active_text = t.clone();
+            }
+            memory::append_entry(&mem_root, Some("proj-gamma"), "decisions", "imac", None, &t)
+                .unwrap();
+        }
+        // Confirm `archived_seed` was genuinely evicted from active `decisions.md` into `archive/decisions.md`.
+        let gamma_active_before =
+            memory::read_entries(&mem_root, Some("proj-gamma"), Some("decisions"), None, 100);
+        assert_eq!(
+            gamma_active_before.len(),
+            memory::MAX_ACTIVE_ENTRIES_PER_FILE
+        );
+        assert!(gamma_active_before.iter().all(|e| e.id != archived_seed.id));
+        let gamma_archive_raw =
+            fs::read_to_string(mem_root.join("projects/proj-gamma/archive/decisions.md")).unwrap();
+        assert!(gamma_archive_raw.contains(&archived_seed.id));
+
+        let novel_gamma_text =
+            "proj-gamma 全新蒸馏架构事实：read_git_remote 通过 commondir 支持 bare worktree";
+        let rum_llm = CannedProbeLlm {
+            reply: json!({
+                "skills": [],
+                "falsified_guardrails": [],
+                "distilled_memories": [
+                    {
+                        "project": "proj-gamma",
+                        "bucket": "decisions",
+                        "summary": "proj-gamma 归档双锁防火墙约束",
+                        "text": archived_text,
+                        "paths": ["kernel/src/engine/exec_socket.rs"]
+                    },
+                    {
+                        "project": "proj-gamma",
+                        "bucket": "decisions",
+                        "summary": "重复第 63 号活跃约束",
+                        "text": last_gamma_active_text,
+                        "paths": []
+                    },
+                    {
+                        "project": "proj-gamma",
+                        "bucket": "research",
+                        "summary": "bare worktree commondir remote 解析",
+                        "text": novel_gamma_text,
+                        "paths": ["kernel/src/engine/workspace_memory.rs"]
+                    }
+                ],
+                "resolved_blockers": [],
+                "next_step": null
+            })
+            .to_string(),
+        };
+
+        let _ = run_llm_rumination_lane(&cap_root, &mem_root, &cap_hyg, &[], &[], &[], &rum_llm)
+            .unwrap();
+
+        // `archived_text` must NOT be re-distilled back into active `decisions.md`,
+        // `last_gamma_active_text` (>256th entry) must NOT be duplicated, and `novel_gamma_text` IS written to `research.md`.
+        let gamma_decisions_after =
+            memory::read_entries(&mem_root, Some("proj-gamma"), Some("decisions"), None, 100);
+        assert!(
+            gamma_decisions_after
+                .iter()
+                .all(|e| !e.text.contains("已溢出转入 archive")),
+            "archived entry must not be re-distilled into active decisions"
+        );
+        let gamma_research_after =
+            memory::read_entries(&mem_root, Some("proj-gamma"), Some("research"), None, 20);
+        assert_eq!(gamma_research_after.len(), 1);
+        assert_eq!(gamma_research_after[0].text, novel_gamma_text);
     }
 }

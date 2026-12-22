@@ -202,9 +202,68 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Parse `origin` remote `owner/repo` directly from `.git/config` (zero subprocess).
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn resolve_host_repo_from_common_git_dir(common_dir: &Path) -> Option<PathBuf> {
+    let norm = fs::canonicalize(common_dir).unwrap_or_else(|_| normalize_lexical_path(common_dir));
+    let name = norm.file_name().and_then(|n| n.to_str())?;
+    if name == ".git" {
+        return norm
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(canonical_or_self);
+    }
+    if let Some(stem) = name.strip_suffix(".git")
+        && !stem.is_empty()
+    {
+        return Some(norm.with_file_name(stem));
+    }
+    if norm.join("config").is_file()
+        || norm.join("HEAD").is_file()
+        || norm.join("worktrees").is_dir()
+    {
+        return Some(norm);
+    }
+    None
+}
+
+/// Parse `origin` remote `owner/repo` directly from `.git/config` or the underlying worktree
+/// common Git directory `config` (supporting both standard and bare repository worktrees).
 pub fn read_git_remote(repo: &Path) -> Option<String> {
-    let config_path = repo.join(".git/config");
+    let direct_config = repo.join(".git/config");
+    let config_path = if direct_config.is_file() {
+        direct_config
+    } else if let Some(common_dir) = resolve_worktree_common_git_dir(repo) {
+        let common_config = common_dir.join("config");
+        if common_config.is_file() {
+            common_config
+        } else {
+            resolve_host_repo_from_common_git_dir(&common_dir)?.join(".git/config")
+        }
+    } else {
+        enclosing_git_root(repo)?.join(".git/config")
+    };
     let content = fs::read_to_string(config_path).ok()?;
     let mut in_origin = false;
     for raw in content.lines() {
@@ -594,6 +653,70 @@ pub fn enclosing_git_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolve the underlying common Git directory (`<host>/.git` or `<bare>.git`) when `path`
+/// resides in a linked Git worktree whose `<git_root>/.git` is a pointer file.
+pub fn resolve_worktree_common_git_dir(path: &Path) -> Option<PathBuf> {
+    let git_root = enclosing_git_root(path)?;
+    let dot_git = git_root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let raw_gitdir = raw.lines().map(str::trim).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("gitdir").then_some(v.trim())
+    })?;
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir_joined = if Path::new(raw_gitdir).is_absolute() {
+        PathBuf::from(raw_gitdir)
+    } else {
+        git_root.join(raw_gitdir)
+    };
+    let gitdir =
+        fs::canonicalize(&gitdir_joined).unwrap_or_else(|_| normalize_lexical_path(&gitdir_joined));
+
+    let commondir_file = gitdir.join("commondir");
+    if commondir_file.is_file()
+        && let Ok(common_raw) = fs::read_to_string(&commondir_file)
+    {
+        let trimmed = common_raw.trim();
+        if !trimmed.is_empty() {
+            let common_joined = if Path::new(trimmed).is_absolute() {
+                PathBuf::from(trimmed)
+            } else {
+                gitdir.join(trimmed)
+            };
+            return Some(
+                fs::canonicalize(&common_joined)
+                    .unwrap_or_else(|_| normalize_lexical_path(&common_joined)),
+            );
+        }
+    }
+
+    if let Some(parent) = gitdir.parent()
+        && parent.file_name().and_then(|n| n.to_str()) == Some("worktrees")
+        && let Some(common_dir) = parent.parent()
+        && !common_dir.as_os_str().is_empty()
+    {
+        return Some(
+            fs::canonicalize(common_dir).unwrap_or_else(|_| normalize_lexical_path(common_dir)),
+        );
+    }
+
+    None
+}
+
+/// Resolve the canonical host git repository root ONLY when `path` is inside a linked Git
+/// worktree (`.git` pointer file resolving to a valid common Git directory). Returns `None`
+/// for normal `.git` directories, plain folders, submodules, or malformed `.git` files so
+/// existing workspace project names remain unchanged.
+pub fn canonical_git_project_root(path: &Path) -> Option<PathBuf> {
+    let common_dir = resolve_worktree_common_git_dir(path)?;
+    resolve_host_repo_from_common_git_dir(&common_dir)
+}
+
 fn match_exact_repo_name<'a>(
     prompt: &str,
     candidates: &'a [WorkspaceMemoryRow],
@@ -744,5 +867,158 @@ mod tests {
         assert_eq!(r4.mode, "node_root");
         assert!(r4.is_node_root);
         assert!(is_node_root(&r4.workspace));
+    }
+
+    #[test]
+    fn git_worktree_pointer_resolves_canonical_host_repo_project_name_and_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let host_repo = root.path().join("loop");
+        let wt_gitdir_rel = host_repo.join(".git/worktrees/tsk_rel");
+        let wt_gitdir_abs = host_repo.join(".git/worktrees/tsk_abs");
+        fs::create_dir_all(&wt_gitdir_rel).unwrap();
+        fs::create_dir_all(&wt_gitdir_abs).unwrap();
+        fs::write(
+            host_repo.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:Pvxlabs/loop.git\n",
+        )
+        .unwrap();
+        fs::write(wt_gitdir_rel.join("commondir"), "../..\n").unwrap();
+
+        // 1. Worktree with relative `gitdir:` + `commondir` pointer file.
+        let wt_rel = host_repo.join(".loop/worktrees/tsk_rel");
+        let wt_rel_sub = wt_rel.join("kernel/src/engine");
+        fs::create_dir_all(&wt_rel_sub).unwrap();
+        fs::write(
+            wt_rel.join(".git"),
+            "gitdir: ../../../.git/worktrees/tsk_rel\n",
+        )
+        .unwrap();
+
+        let expected_host = fs::canonicalize(&host_repo).unwrap();
+        assert_eq!(
+            canonical_git_project_root(&wt_rel),
+            Some(expected_host.clone())
+        );
+        assert_eq!(
+            canonical_git_project_root(&wt_rel_sub),
+            Some(expected_host.clone())
+        );
+        assert_eq!(crate::engine::model::project_name(&wt_rel), "loop");
+        assert_eq!(crate::engine::model::project_name(&wt_rel_sub), "engine");
+        assert_eq!(read_git_remote(&wt_rel).as_deref(), Some("Pvxlabs/loop"));
+
+        // 2. Sibling worktree with absolute `gitdir:` and `/worktrees/<wt>` parent fallback (no commondir file).
+        let wt_abs = root.path().join("external-worktrees/tsk_abs");
+        fs::create_dir_all(&wt_abs).unwrap();
+        fs::write(
+            wt_abs.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir_abs.display()),
+        )
+        .unwrap();
+        assert_eq!(canonical_git_project_root(&wt_abs), Some(expected_host));
+        assert_eq!(crate::engine::model::project_name(&wt_abs), "loop");
+        assert_eq!(read_git_remote(&wt_abs).as_deref(), Some("Pvxlabs/loop"));
+    }
+
+    #[test]
+    fn project_name_preserves_non_worktree_workspaces_and_resolves_bare_worktree_remote() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Ordinary git repository (`.git` directory) & subdirectory workspace keep leaf directory names.
+        let host_repo = root.path().join("loop");
+        let repo_subdir = host_repo.join("kernel");
+        fs::create_dir_all(host_repo.join(".git")).unwrap();
+        fs::create_dir_all(&repo_subdir).unwrap();
+        fs::write(
+            host_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:Pvxlabs/loop.git\n",
+        )
+        .unwrap();
+        assert_eq!(canonical_git_project_root(&host_repo), None);
+        assert_eq!(canonical_git_project_root(&repo_subdir), None);
+        assert_eq!(crate::engine::model::project_name(&host_repo), "loop");
+        assert_eq!(crate::engine::model::project_name(&repo_subdir), "kernel");
+        assert_eq!(
+            read_git_remote(&repo_subdir).as_deref(),
+            Some("Pvxlabs/loop")
+        );
+
+        // 2. Dotfiles `$HOME` with `.git` directory must NOT hijack non-git child workspaces.
+        let dotfiles_home = root.path().join("alice");
+        let scratch_ws = dotfiles_home.join("workspaces/my-scratch-app");
+        fs::create_dir_all(dotfiles_home.join(".git")).unwrap();
+        fs::create_dir_all(&scratch_ws).unwrap();
+        assert_eq!(
+            crate::engine::model::project_name(&scratch_ws),
+            "my-scratch-app"
+        );
+
+        // 3. Submodule `.git` file (`modules/...`) and malformed `.git` file keep their own leaf names.
+        let submod = host_repo.join("vendor/opaque-core");
+        fs::create_dir_all(host_repo.join(".git/modules/opaque-core")).unwrap();
+        fs::create_dir_all(&submod).unwrap();
+        fs::write(
+            submod.join(".git"),
+            "gitdir: ../../.git/modules/opaque-core\n",
+        )
+        .unwrap();
+        assert_eq!(crate::engine::model::project_name(&submod), "opaque-core");
+
+        let broken_wt = root.path().join("broken-wt");
+        fs::create_dir_all(&broken_wt).unwrap();
+        fs::write(broken_wt.join(".git"), "not a valid gitdir pointer\n").unwrap();
+        assert_eq!(crate::engine::model::project_name(&broken_wt), "broken-wt");
+
+        // 4. Bare repository worktrees (`orion.git`) resolve both host project name ("orion") and `origin` remote.
+        let bare_repo = root.path().join("orion.git");
+        let bare_wt_gitdir_a = bare_repo.join("worktrees/tsk_bare_a");
+        let bare_wt_gitdir_b = bare_repo.join("worktrees/tsk_bare_b");
+        fs::create_dir_all(&bare_wt_gitdir_a).unwrap();
+        fs::create_dir_all(&bare_wt_gitdir_b).unwrap();
+        fs::write(
+            bare_repo.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n[remote \"origin\"]\n\turl = https://github.com/Pvxlabs/orion.git\n",
+        )
+        .unwrap();
+        fs::write(bare_wt_gitdir_a.join("commondir"), "../..\n").unwrap();
+
+        let wt_bare_a = root.path().join("worktrees/tsk_bare_a");
+        fs::create_dir_all(&wt_bare_a).unwrap();
+        fs::write(
+            wt_bare_a.join(".git"),
+            "gitdir: ../../orion.git/worktrees/tsk_bare_a\n",
+        )
+        .unwrap();
+        assert_eq!(crate::engine::model::project_name(&wt_bare_a), "orion");
+        assert_eq!(
+            read_git_remote(&wt_bare_a).as_deref(),
+            Some("Pvxlabs/orion")
+        );
+
+        let wt_bare_b = root.path().join("worktrees/tsk_bare_b");
+        fs::create_dir_all(&wt_bare_b).unwrap();
+        fs::write(
+            wt_bare_b.join(".git"),
+            format!("gitdir: {}\n", bare_wt_gitdir_b.display()),
+        )
+        .unwrap();
+        assert_eq!(crate::engine::model::project_name(&wt_bare_b), "orion");
+        assert_eq!(
+            read_git_remote(&wt_bare_b).as_deref(),
+            Some("Pvxlabs/orion")
+        );
+
+        // 5. Symlink workspace paths always keep the symlink's own file_name().
+        let sym_repo = root.path().join("loop-alias");
+        let sym_wt = root.path().join("orion-wt-alias");
+        symlink(&host_repo, &sym_repo).unwrap();
+        symlink(&wt_bare_a, &sym_wt).unwrap();
+        assert_eq!(crate::engine::model::project_name(&sym_repo), "loop-alias");
+        assert_eq!(
+            crate::engine::model::project_name(&sym_wt),
+            "orion-wt-alias"
+        );
     }
 }

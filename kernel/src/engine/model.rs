@@ -667,6 +667,19 @@ pub fn normalize_workspace(value: &str) -> Result<PathBuf> {
 }
 
 pub fn project_name(workspace: &Path) -> String {
+    let is_symlink =
+        std::fs::symlink_metadata(workspace).is_ok_and(|meta| meta.file_type().is_symlink());
+    if !is_symlink
+        && workspace.join(".git").is_file()
+        && let Some(canon_root) =
+            crate::engine::workspace_memory::canonical_git_project_root(workspace)
+        && let Some(name) = canon_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+    {
+        return name;
+    }
     workspace
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
