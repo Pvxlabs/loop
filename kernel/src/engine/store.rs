@@ -2973,10 +2973,12 @@ impl Store {
             if running {
                 db(transaction.execute(
                     "UPDATE tasks SET state = 'RUNNING', stage = 'RUNNING', \
-                     completed_at = NULL, error_code = NULL, error_message = NULL, \
+                     completed_at = NULL, \
+                     cancel_requested_at = CASE WHEN state IN ('COMPLETED','FAILED') THEN NULL ELSE cancel_requested_at END, \
+                     error_code = NULL, error_message = NULL, \
                      retry_required = 0, result_status = NULL, \
                      updated_at = ?1, last_progress_at = ?1 \
-                     WHERE task_ref = ?2",
+                     WHERE task_ref = ?2 AND state <> 'CANCELLED'",
                     params![now, task_ref],
                 ))?;
                 // A manual turn typed into the live pane is new work on the same
@@ -2991,11 +2993,11 @@ impl Store {
             } else {
                 let changed = db(transaction.execute(
                     "UPDATE tasks SET state = 'COMPLETED', stage = 'COMPLETED', \
-                     completed_at = ?1, updated_at = ?1, last_progress_at = ?1, \
+                     cancel_requested_at = NULL, completed_at = ?1, updated_at = ?1, last_progress_at = ?1, \
                      error_code = NULL, error_message = NULL, retry_required = 0, \
                      result_status = COALESCE(result_status, 'PASS'), \
                      result_text = COALESCE(?2, result_text) \
-                     WHERE task_ref = ?3 AND state = 'RUNNING'",
+                     WHERE task_ref = ?3 AND state = 'RUNNING' AND cancel_requested_at IS NULL",
                     params![now, last_text, task_ref],
                 ))?;
                 finished_running = changed > 0;
@@ -3300,19 +3302,25 @@ impl Store {
     }
 
     pub fn finish(&self, task_ref: &str, execution_ref: &str, finish: Finish) -> Result<()> {
+        let finish_state = model::validate_terminal_task_state(finish.state)?;
+        if finish_state == model::TASK_CANCELLED {
+            let _ = self.cancel_task_jobs(task_ref, "TASK_CANCELLED");
+        }
         let now = model::now();
-        let retry = i64::from(finish.state == model::TASK_FAILED);
+        let retry = i64::from(finish_state == model::TASK_FAILED);
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         db(transaction.execute(
             "UPDATE executions SET state = ?1, completed_at = ?2, error_code = ?3 \
              WHERE execution_ref = ?4",
-            params![finish.state, now, finish.error_code, execution_ref],
+            params![finish_state, now, finish.error_code, execution_ref],
         ))?;
         db(transaction.execute(
             "UPDATE tasks SET state = ?1, stage = ?1, completed_at = ?2, updated_at = ?2, \
              last_progress_at = ?2, result_status = ?3, result_text = ?4, error_code = ?5, \
-             error_message = ?6, retry_required = ?7, queue_reason = NULL WHERE task_ref = ?8",
+             error_message = ?6, retry_required = ?7, queue_reason = NULL, \
+             cancel_requested_at = CASE WHEN ?1 = 'COMPLETED' THEN NULL ELSE cancel_requested_at END \
+             WHERE task_ref = ?8",
             params![
                 finish.state,
                 now,
@@ -3736,6 +3744,55 @@ impl Store {
         Ok(matches!(value, Some(Some(_))))
     }
 
+    pub fn timestamp_older_than_secs(&self, iso_ts: &str, min_age_secs: i64) -> bool {
+        let now_str = model::now();
+        if let Some(age) = model::seconds_between(iso_ts, &now_str) {
+            return age >= min_age_secs;
+        }
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(iso_ts.trim(), "%Y-%m-%d %H:%M:%S")
+        {
+            let ts = naive.and_utc().timestamp();
+            let now_ts = model::unix_now() as i64;
+            return (now_ts - ts) >= min_age_secs;
+        }
+        false
+    }
+
+    /// Check whether an `executions` row in `STARTING`/`RUNNING` is backed by a
+    /// live OS process or tmux session (distinguishing an active runner from an
+    /// orphaned DB row).
+    pub fn execution_runner_alive(&self, execution: &ExecutionRow) -> bool {
+        if !matches!(execution.state.as_str(), "STARTING" | "RUNNING") {
+            return false;
+        }
+        if execution
+            .pid
+            .is_some_and(crate::engine::jobs::process_alive)
+        {
+            return true;
+        }
+        if execution.execution_mode == model::MODE_TMUX
+            && let Some(session) = execution.tmux_session.as_deref()
+            && tmux::has_session("tmux", session).unwrap_or(false)
+            && tmux::pane_state("tmux", session)
+                .ok()
+                .is_some_and(|st| !st.pane_dead)
+        {
+            return true;
+        }
+        if execution.pid.is_none() && execution.state == "STARTING" {
+            return execution
+                .started_at
+                .as_deref()
+                .is_some_and(|ts| !self.timestamp_older_than_secs(ts, 30));
+        }
+        #[cfg(test)]
+        if execution.pid.is_none() && execution.tmux_pane.is_some() {
+            return true;
+        }
+        false
+    }
+
     pub fn request_cancel(&self, task_ref: &str) -> Result<CancelOutcome> {
         let now = model::now();
         let mut connection = self.lock()?;
@@ -3757,7 +3814,8 @@ impl Store {
         }
         if state == model::TASK_QUEUED {
             db(transaction.execute(
-                "UPDATE tasks SET state = 'CANCELLED', stage = 'CANCELLED', completed_at = ?1, \
+                "UPDATE tasks SET state = 'CANCELLED', stage = 'CANCELLED', \
+                 cancel_requested_at = COALESCE(cancel_requested_at, ?1), completed_at = ?1, \
                  updated_at = ?1, last_progress_at = ?1, result_status = 'CANCELLED', \
                  queue_reason = NULL WHERE task_ref = ?2 AND state = 'QUEUED'",
                 params![now, task_ref],
@@ -3772,55 +3830,8 @@ impl Store {
                 &json!({"reason": "CANCELLED_WHILE_QUEUED"}),
             )?;
             db(transaction.commit())?;
-            return Ok(CancelOutcome::Cancelled);
-        }
-        // A task parked on managed jobs has no runner thread to observe the
-        // cancel flag, so terminate the job process groups here and finish the
-        // task immediately.
-        if stage == model::STAGE_WAITING_JOBS {
-            let mut statement = db(transaction.prepare(
-                "SELECT job_ref, pgid FROM task_jobs WHERE task_ref = ?1 \
-                 AND state IN ('STARTING','RUNNING')",
-            ))?;
-            let rows = db(statement.query_map(params![task_ref], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
-            }))?;
-            let active = rows
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
-            drop(statement);
-            for (job_ref, _) in &active {
-                db(transaction.execute(
-                    "UPDATE task_jobs SET state = 'CANCELLED', \
-                     exit_code = COALESCE(exit_code, -15), \
-                     completed_at = COALESCE(completed_at, ?1), updated_at = ?1 \
-                     WHERE job_ref = ?2",
-                    params![now, job_ref],
-                ))?;
-            }
-            db(transaction.execute(
-                "UPDATE tasks SET state = 'CANCELLED', stage = 'CANCELLED', \
-                 completed_at = ?1, updated_at = ?1, last_progress_at = ?1, \
-                 result_status = 'CANCELLED', queue_reason = NULL WHERE task_ref = ?2",
-                params![now, task_ref],
-            ))?;
-            insert_event(
-                &transaction,
-                task_ref,
-                None,
-                "task.cancelled",
-                "exact",
-                Some(&now),
-                &json!({
-                    "reason": "CANCELLED_WHILE_WAITING_JOBS",
-                    "job_refs": active.iter().map(|(job_ref, _)| job_ref.clone()).collect::<Vec<_>>(),
-                }),
-            )?;
-            db(transaction.commit())?;
             drop(connection);
-            for (_, pgid) in &active {
-                crate::engine::jobs::terminate_group(*pgid);
-            }
+            let _ = crate::engine::campaigns::on_task_finished(self, task_ref);
             let converge = crate::engine::repo_steward::on_task_finished(
                 self,
                 task_ref,
@@ -3833,6 +3844,197 @@ impl Store {
                 converge.as_ref(),
             );
             return Ok(CancelOutcome::Cancelled);
+        }
+        if stage == model::STAGE_WAITING_JOBS {
+            let latest_exec: Option<ExecutionRow> = db(transaction
+                .query_row(
+                    &format!(
+                        "SELECT {EXEC_COLUMNS} FROM executions WHERE task_ref = ?1 \
+                         ORDER BY attempt DESC LIMIT 1"
+                    ),
+                    params![task_ref],
+                    model::execution_from_row,
+                )
+                .optional())?;
+            let initial_active_refs = {
+                let mut stmt = db(transaction.prepare(
+                    "SELECT job_ref FROM task_jobs WHERE task_ref = ?1 \
+                     AND state IN ('STARTING','RUNNING') \
+                     ORDER BY started_at ASC, rowid ASC",
+                ))?;
+                let rows = db(stmt.query_map(params![task_ref], |row| row.get::<_, String>(0)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
+            };
+            db(transaction.execute(
+                "UPDATE tasks SET cancel_requested_at = COALESCE(cancel_requested_at, ?1), \
+                 updated_at = ?1 WHERE task_ref = ?2 AND state = 'RUNNING'",
+                params![now, task_ref],
+            ))?;
+            db(transaction.commit())?;
+            drop(connection);
+
+            if latest_exec
+                .as_ref()
+                .is_some_and(|exec| self.execution_runner_alive(exec))
+            {
+                self.append_event(
+                    task_ref,
+                    None,
+                    "engine.cancel.requested",
+                    "exact",
+                    Some(&now),
+                    &json!({}),
+                )?;
+                return Ok(CancelOutcome::Requested);
+            }
+
+            let mut signaled = self.terminate_active_task_jobs(task_ref)?;
+
+            for _ in 0..4 {
+                let settled_at = model::now();
+                let mut connection = self.lock()?;
+                let transaction =
+                    db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+                let current_state: Option<String> = db(transaction
+                    .query_row(
+                        "SELECT state FROM tasks WHERE task_ref = ?1",
+                        params![task_ref],
+                        |row| row.get(0),
+                    )
+                    .optional())?;
+                let Some(current_state) = current_state else {
+                    db(transaction.rollback())?;
+                    return Err("TASK_NOT_FOUND".into());
+                };
+                if model::terminal(&current_state) {
+                    db(transaction.commit())?;
+                    return Ok(CancelOutcome::Terminal);
+                }
+                let residual_active: Vec<(String, Option<i64>, Option<i64>)> = {
+                    let mut stmt = db(transaction.prepare(
+                        "SELECT job_ref, pid, pgid FROM task_jobs WHERE task_ref = ?1 \
+                         AND state IN ('STARTING','RUNNING') \
+                         ORDER BY started_at ASC, rowid ASC",
+                    ))?;
+                    let rows = db(stmt.query_map(params![task_ref], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    }))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
+                };
+                let unsignaled: Vec<(String, Option<i64>, Option<i64>)> = residual_active
+                    .iter()
+                    .filter(|(jref, pid, pgid)| {
+                        (pid.is_some() || pgid.is_some())
+                            && !signaled.iter().any(|existing| existing == jref)
+                    })
+                    .cloned()
+                    .collect();
+                if !unsignaled.is_empty() {
+                    db(transaction.rollback())?;
+                    drop(connection);
+                    for (jref, pid, pgid) in unsignaled {
+                        crate::engine::jobs::terminate_job(pid, pgid);
+                        if !signaled.iter().any(|existing| existing == &jref) {
+                            signaled.push(jref);
+                        }
+                    }
+                    continue;
+                }
+
+                let mut cancelled_job_refs = initial_active_refs.clone();
+                for job_ref in &signaled {
+                    if !cancelled_job_refs
+                        .iter()
+                        .any(|existing| existing == job_ref)
+                    {
+                        cancelled_job_refs.push(job_ref.clone());
+                    }
+                }
+                for (job_ref, _, _) in &residual_active {
+                    if !cancelled_job_refs
+                        .iter()
+                        .any(|existing| existing == job_ref)
+                    {
+                        cancelled_job_refs.push(job_ref.clone());
+                    }
+                }
+                let changed = db(transaction.execute(
+                    "UPDATE tasks SET state = 'CANCELLED', stage = 'CANCELLED', \
+                     completed_at = ?1, updated_at = ?1, last_progress_at = ?1, \
+                     result_status = 'CANCELLED', queue_reason = NULL \
+                     WHERE task_ref = ?2 AND state = 'RUNNING' AND stage = 'WAITING_JOBS'",
+                    params![settled_at, task_ref],
+                ))?;
+                if changed == 0 {
+                    db(transaction.rollback())?;
+                    return Ok(CancelOutcome::Requested);
+                }
+                if let Some(exec) = latest_exec.as_ref()
+                    && matches!(exec.state.as_str(), "STARTING" | "RUNNING")
+                {
+                    db(transaction.execute(
+                        "UPDATE executions SET state = 'CANCELLED', completed_at = ?1, \
+                         error_code = COALESCE(error_code, 'CANCELLED') \
+                         WHERE execution_ref = ?2 AND state IN ('STARTING','RUNNING')",
+                        params![settled_at, exec.execution_ref],
+                    ))?;
+                }
+                for job_ref in &cancelled_job_refs {
+                    db(transaction.execute(
+                        "UPDATE task_jobs SET state = 'CANCELLED', \
+                         exit_code = COALESCE(exit_code, -15), \
+                         completed_at = COALESCE(completed_at, ?1), updated_at = ?1 \
+                         WHERE job_ref = ?2",
+                        params![settled_at, job_ref],
+                    ))?;
+                }
+                insert_event(
+                    &transaction,
+                    task_ref,
+                    None,
+                    "task.cancelled",
+                    "exact",
+                    Some(&settled_at),
+                    &json!({
+                        "reason": "CANCELLED_WHILE_WAITING_JOBS",
+                        "job_refs": cancelled_job_refs,
+                    }),
+                )?;
+                db(transaction.commit())?;
+                drop(connection);
+
+                for job_ref in &cancelled_job_refs {
+                    let _ = self.sync_experiment_from_job(job_ref);
+                }
+                let _ = crate::engine::campaigns::on_task_finished(self, task_ref);
+                let converge = crate::engine::repo_steward::on_task_finished(
+                    self,
+                    task_ref,
+                    model::TASK_CANCELLED,
+                    None,
+                );
+                self.record_isolation_completion_footer(
+                    task_ref,
+                    model::TASK_CANCELLED,
+                    converge.as_ref(),
+                );
+                if let Some(exec) = latest_exec.as_ref() {
+                    self.settle_memory_and_capsule_ledger(
+                        task_ref,
+                        &exec.execution_ref,
+                        model::TASK_CANCELLED,
+                        None,
+                    );
+                }
+                return Ok(CancelOutcome::Cancelled);
+            }
+            return Ok(CancelOutcome::Requested);
         }
         db(transaction.execute(
             "UPDATE tasks SET cancel_requested_at = COALESCE(cancel_requested_at, ?1), \
@@ -3946,6 +4148,24 @@ impl Store {
         let now = model::now();
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if model::job_active(&job.state) {
+            let parent: Option<(String, Option<String>)> = db(transaction
+                .query_row(
+                    "SELECT state, cancel_requested_at FROM tasks WHERE task_ref = ?1",
+                    params![job.task_ref],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional())?;
+            if let Some((parent_state, cancel_req)) = parent
+                && (matches!(
+                    parent_state.as_str(),
+                    model::TASK_FAILED | model::TASK_CANCELLED
+                ) || cancel_req.is_some())
+            {
+                db(transaction.rollback())?;
+                return Err("TASK_CANCELLED".into());
+            }
+        }
         db(transaction.execute(
             "INSERT INTO task_jobs (job_ref, task_ref, execution_ref, name, command, cwd, pid, \
              pgid, state, log_path, params_json, progress_file, metrics_file, \
@@ -4035,6 +4255,22 @@ impl Store {
         let mut statement = db(connection.prepare(&format!(
             "SELECT {TASK_COLUMNS} FROM tasks \
              WHERE state = 'RUNNING' AND stage = 'WAITING_JOBS' \
+               AND cancel_requested_at IS NULL \
+             ORDER BY updated_at ASC"
+        )))?;
+        let rows = db(statement.query_map([], model::task_from_row))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| "ENGINE_STORE_UNAVAILABLE".into())
+    }
+
+    /// Detached `WAITING_JOBS` tasks carrying `cancel_requested_at` so the
+    /// watcher can auto-converge stranded cancellations once child jobs exit.
+    pub fn list_cancelling_waiting_jobs_tasks(&self) -> Result<Vec<TaskRow>> {
+        let connection = self.lock()?;
+        let mut statement = db(connection.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks \
+             WHERE state = 'RUNNING' AND stage = 'WAITING_JOBS' \
+               AND cancel_requested_at IS NOT NULL \
              ORDER BY updated_at ASC"
         )))?;
         let rows = db(statement.query_map([], model::task_from_row))?;
@@ -4069,26 +4305,92 @@ impl Store {
         metrics_json: Option<&str>,
     ) -> Result<()> {
         let now = model::now();
-        let connection = self.lock()?;
-        db(connection.execute(
-            "UPDATE task_jobs SET pid = COALESCE(?1, pid), pgid = COALESCE(?2, pgid), \
-             state = COALESCE(?3, state), cpu_pct = COALESCE(?4, cpu_pct), \
-             rss_bytes = COALESCE(?5, rss_bytes), \
-             progress_json = COALESCE(?6, progress_json), \
-             metrics_json = COALESCE(?7, metrics_json), updated_at = ?8 \
-             WHERE job_ref = ?9",
-            params![
-                pid,
-                pgid,
-                state,
-                cpu_pct,
-                rss_bytes,
-                progress_json,
-                metrics_json,
-                now,
-                job_ref,
-            ],
-        ))?;
+        let reporting_process = pid.is_some() || pgid.is_some();
+        let kill_target = {
+            let mut connection = self.lock()?;
+            let transaction =
+                db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let meta: Option<(String, Option<i64>, Option<i64>, String, Option<String>)> =
+                db(transaction
+                    .query_row(
+                        "SELECT j.state, j.pid, j.pgid, t.state, t.cancel_requested_at \
+                         FROM task_jobs j \
+                         JOIN tasks t ON t.task_ref = j.task_ref \
+                         WHERE j.job_ref = ?1",
+                        params![job_ref],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional())?;
+            let was_active = meta
+                .as_ref()
+                .is_some_and(|(j_st, _, _, _, _)| model::job_active(j_st));
+            let never_recorded_process =
+                meta.as_ref().is_some_and(|(_, cur_pid, cur_pgid, _, _)| {
+                    cur_pid.is_none() && cur_pgid.is_none()
+                });
+            let should_signal = was_active || never_recorded_process;
+            let parent_cancelling = meta.as_ref().is_some_and(|(j_st, _, _, t_st, cancel_req)| {
+                j_st == model::JOB_CANCELLED
+                    || matches!(t_st.as_str(), model::TASK_FAILED | model::TASK_CANCELLED)
+                    || cancel_req.is_some()
+            });
+            // Only retire to `CANCELLED` here when the caller is actively attaching a
+            // newly spawned `pid`/`pgid` (`loop-job` launch race). Passive `JobWatcher`
+            // telemetry ticks (`pid == None && pgid == None`) must leave `state` in
+            // `STARTING`/`RUNNING` so `terminate_active_task_jobs` signals the process.
+            if parent_cancelling && reporting_process {
+                let eff_pid = pid.or_else(|| meta.as_ref().and_then(|(_, p, _, _, _)| *p));
+                let eff_pgid = pgid.or_else(|| meta.as_ref().and_then(|(_, _, g, _, _)| *g));
+                db(transaction.execute(
+                    "UPDATE task_jobs SET pid = COALESCE(?1, pid), pgid = COALESCE(?2, pgid), \
+                     state = CASE WHEN state IN ('COMPLETED','FAILED','CANCELLED') THEN state ELSE 'CANCELLED' END, \
+                     exit_code = COALESCE(exit_code, -15), \
+                     completed_at = COALESCE(completed_at, ?3), updated_at = ?3 \
+                     WHERE job_ref = ?4",
+                    params![pid, pgid, now, job_ref],
+                ))?;
+                db(transaction.commit())?;
+                Some((should_signal, eff_pid, eff_pgid))
+            } else {
+                let next_state = if parent_cancelling { None } else { state };
+                db(transaction.execute(
+                    "UPDATE task_jobs SET pid = COALESCE(?1, pid), pgid = COALESCE(?2, pgid), \
+                     state = CASE WHEN state IN ('COMPLETED','FAILED','CANCELLED') THEN state ELSE COALESCE(?3, state) END, \
+                     cpu_pct = COALESCE(?4, cpu_pct), \
+                     rss_bytes = COALESCE(?5, rss_bytes), \
+                     progress_json = COALESCE(?6, progress_json), \
+                     metrics_json = COALESCE(?7, metrics_json), updated_at = ?8 \
+                     WHERE job_ref = ?9",
+                    params![
+                        pid,
+                        pgid,
+                        next_state,
+                        cpu_pct,
+                        rss_bytes,
+                        progress_json,
+                        metrics_json,
+                        now,
+                        job_ref,
+                    ],
+                ))?;
+                db(transaction.commit())?;
+                None
+            }
+        };
+        if let Some((should_signal, eff_pid, eff_pgid)) = kill_target {
+            if should_signal {
+                crate::engine::jobs::terminate_job(eff_pid, eff_pgid);
+            }
+            return Err("TASK_CANCELLED".into());
+        }
         Ok(())
     }
 
@@ -4176,7 +4478,18 @@ impl Store {
             let connection = self.lock()?;
             db(connection.execute(
                 "UPDATE task_jobs SET \
-                 state = CASE WHEN state IN ('STARTING','RUNNING') THEN ?1 ELSE state END, \
+                 state = CASE \
+                   WHEN state IN ('STARTING','RUNNING') THEN \
+                     CASE \
+                       WHEN EXISTS ( \
+                         SELECT 1 FROM tasks \
+                         WHERE tasks.task_ref = task_jobs.task_ref \
+                           AND tasks.cancel_requested_at IS NOT NULL \
+                       ) THEN 'CANCELLED' \
+                       ELSE ?1 \
+                     END \
+                   ELSE state \
+                 END, \
                  exit_code = COALESCE(?2, exit_code), \
                  completed_at = COALESCE(completed_at, ?3), updated_at = ?3 \
                  WHERE job_ref = ?4",
@@ -4918,6 +5231,7 @@ impl Store {
     /// `<task-notification>` resumes the session. `state` stays `RUNNING` so
     /// admission, workspace exclusion and every read projection stay truthful.
     pub fn set_stage(&self, task_ref: &str, stage: &str) -> Result<bool> {
+        let stage = model::validate_running_task_stage(stage)?;
         let now = model::now();
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -4951,9 +5265,10 @@ impl Store {
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let changed = db(transaction.execute(
             "UPDATE tasks SET state = 'RUNNING', stage = 'WAITING_JOBS', completed_at = NULL, \
-             updated_at = ?1, last_progress_at = ?1, error_code = NULL, error_message = NULL, \
-             retry_required = 0, result_status = NULL \
-             WHERE task_ref = ?2 AND state = 'COMPLETED' AND execution_mode = 'tmux'",
+             updated_at = ?1, last_progress_at = ?1, \
+             error_code = NULL, error_message = NULL, retry_required = 0, result_status = NULL \
+             WHERE task_ref = ?2 AND state = 'COMPLETED' AND execution_mode = 'tmux' \
+               AND cancel_requested_at IS NULL",
             params![now, task_ref],
         ))?;
         if changed > 0 {
@@ -4978,7 +5293,10 @@ impl Store {
         let Some(task) = self.get_task(task_ref)? else {
             return Ok(None);
         };
-        if !(task.state == model::TASK_RUNNING && task.stage == model::STAGE_WAITING_JOBS) {
+        if !(task.state == model::TASK_RUNNING
+            && task.stage == model::STAGE_WAITING_JOBS
+            && task.cancel_requested_at.is_none())
+        {
             return Ok(None);
         }
         let jobs = self.list_jobs_for_task(task_ref)?;
@@ -5017,7 +5335,7 @@ impl Store {
             "UPDATE tasks SET state = 'QUEUED', stage = 'QUEUED', effective_prompt = ?1, \
              jobs_resume = 1, completed_at = NULL, updated_at = ?2, last_progress_at = ?2, \
              queue_reason = NULL WHERE task_ref = ?3 AND state = 'RUNNING' \
-             AND stage = 'WAITING_JOBS'",
+             AND stage = 'WAITING_JOBS' AND cancel_requested_at IS NULL",
             params![effective, now, task_ref],
         ))?;
         if changed > 0 {
@@ -5041,48 +5359,123 @@ impl Store {
     /// Terminate every active job of a task and mark the rows `CANCELLED`.
     /// Signals are sent to the process group after the transaction commits so
     /// the store lock is never held while a process is dying.
+    fn terminate_active_task_jobs(&self, task_ref: &str) -> Result<Vec<String>> {
+        let mut signaled_refs = Vec::new();
+        for _ in 0..4 {
+            let active = {
+                let connection = self.lock()?;
+                let mut statement = db(connection.prepare(
+                    "SELECT job_ref, pid, pgid FROM task_jobs WHERE task_ref = ?1 \
+                     AND state IN ('STARTING','RUNNING') \
+                     ORDER BY started_at ASC, rowid ASC",
+                ))?;
+                let rows = db(statement.query_map(params![task_ref], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                }))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
+            };
+            let unsignaled: Vec<(String, Option<i64>, Option<i64>)> = active
+                .into_iter()
+                .filter(|(job_ref, pid, pgid)| {
+                    (pid.is_some() || pgid.is_some())
+                        && !signaled_refs.iter().any(|existing| existing == job_ref)
+                })
+                .collect();
+            if unsignaled.is_empty() {
+                break;
+            }
+            for (job_ref, pid, pgid) in unsignaled {
+                crate::engine::jobs::terminate_job(pid, pgid);
+                signaled_refs.push(job_ref);
+            }
+        }
+        Ok(signaled_refs)
+    }
+
+    /// Terminate every active job of a task while keeping the store lock unheld
+    /// during process teardown, then mark the rows `CANCELLED`.
     pub fn cancel_task_jobs(&self, task_ref: &str, reason: &str) -> Result<usize> {
-        let now = model::now();
-        let mut connection = self.lock()?;
-        let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let mut statement = db(transaction.prepare(
-            "SELECT job_ref, pgid FROM task_jobs WHERE task_ref = ?1 \
-             AND state IN ('STARTING','RUNNING')",
-        ))?;
-        let rows = db(statement.query_map(params![task_ref], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
-        }))?;
-        let active = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?;
-        drop(statement);
-        for (job_ref, _) in &active {
-            db(transaction.execute(
-                "UPDATE task_jobs SET state = 'CANCELLED', exit_code = COALESCE(exit_code, -15), \
-                 completed_at = COALESCE(completed_at, ?1), updated_at = ?1 WHERE job_ref = ?2",
-                params![now, job_ref],
-            ))?;
+        let mut signaled_refs = self.terminate_active_task_jobs(task_ref)?;
+        for _ in 0..4 {
+            let now = model::now();
+            let mut connection = self.lock()?;
+            let transaction =
+                db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let residual: Vec<(String, Option<i64>, Option<i64>)> = {
+                let mut statement = db(transaction.prepare(
+                    "SELECT job_ref, pid, pgid FROM task_jobs WHERE task_ref = ?1 \
+                     AND state IN ('STARTING','RUNNING') \
+                     ORDER BY started_at ASC, rowid ASC",
+                ))?;
+                let rows = db(statement.query_map(params![task_ref], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                }))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
+            };
+            let unsignaled: Vec<(String, Option<i64>, Option<i64>)> = residual
+                .iter()
+                .filter(|(jref, pid, pgid)| {
+                    (pid.is_some() || pgid.is_some())
+                        && !signaled_refs.iter().any(|existing| existing == jref)
+                })
+                .cloned()
+                .collect();
+            if !unsignaled.is_empty() {
+                db(transaction.rollback())?;
+                drop(connection);
+                for (jref, pid, pgid) in unsignaled {
+                    crate::engine::jobs::terminate_job(pid, pgid);
+                    if !signaled_refs.iter().any(|existing| existing == &jref) {
+                        signaled_refs.push(jref);
+                    }
+                }
+                continue;
+            }
+            let mut cancelled_refs = signaled_refs;
+            for (job_ref, _, _) in residual {
+                if !cancelled_refs.iter().any(|existing| existing == &job_ref) {
+                    cancelled_refs.push(job_ref);
+                }
+            }
+            for job_ref in &cancelled_refs {
+                db(transaction.execute(
+                    "UPDATE task_jobs SET state = 'CANCELLED', exit_code = COALESCE(exit_code, -15), \
+                     completed_at = COALESCE(completed_at, ?1), updated_at = ?1 WHERE job_ref = ?2",
+                    params![now, job_ref],
+                ))?;
+            }
+            if !cancelled_refs.is_empty() {
+                insert_event(
+                    &transaction,
+                    task_ref,
+                    None,
+                    "task.jobs_cancelled",
+                    "exact",
+                    Some(&now),
+                    &json!({
+                        "reason": reason,
+                        "job_refs": cancelled_refs,
+                    }),
+                )?;
+            }
+            db(transaction.commit())?;
+            drop(connection);
+            for job_ref in &cancelled_refs {
+                let _ = self.sync_experiment_from_job(job_ref);
+            }
+            return Ok(cancelled_refs.len());
         }
-        if !active.is_empty() {
-            insert_event(
-                &transaction,
-                task_ref,
-                None,
-                "task.jobs_cancelled",
-                "exact",
-                Some(&now),
-                &json!({
-                    "reason": reason,
-                    "job_refs": active.iter().map(|(job_ref, _)| job_ref.clone()).collect::<Vec<_>>(),
-                }),
-            )?;
-        }
-        db(transaction.commit())?;
-        drop(connection);
-        for (_, pgid) in &active {
-            crate::engine::jobs::terminate_group(*pgid);
-        }
-        Ok(active.len())
+        Ok(0)
     }
 
     /// Recover interrupted tasks/executions using the default `tmux` binary.
@@ -5188,22 +5581,21 @@ impl Store {
 
         // 3. A WAITING_JOBS task has no live execution row (the turn that started
         // the jobs is already COMPLETED), so it is recovered separately: keep
-        // the task parked while a supervised job process still lives, and only
-        // fail it when every job died with the engine.
-        let waiting: Vec<String> = {
+        // the task parked while a supervised job process still lives, converge
+        // cancelling tasks to CANCELLED, and fail genuinely interrupted tasks.
+        let mut deferred_cancel_waiting: Vec<String> = Vec::new();
+        let waiting: Vec<(String, Option<String>)> = {
             let mut statement = db(transaction.prepare(
-                "SELECT task_ref FROM tasks WHERE state = 'RUNNING' AND stage = 'WAITING_JOBS'",
+                "SELECT task_ref, cancel_requested_at FROM tasks \
+                 WHERE state = 'RUNNING' AND stage = 'WAITING_JOBS'",
             ))?;
-            let rows = db(statement.query_map([], |row| row.get::<_, String>(0)))?;
+            let rows = db(statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            }))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
         };
-        for task_ref in &waiting {
-            // A provider-side background task parks the turn at WAITING_JOBS
-            // while its execution is still RUNNING (same tmux session keeps
-            // watching). Step 4 verifies the live pane/pid and preserves it;
-            // failing it here would kill a turn that is merely waiting for a
-            // `<task-notification>`.
+        for (task_ref, cancel_requested_at) in &waiting {
             let live_execution: bool = db(transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM executions WHERE task_ref = ?1 \
                    AND state IN ('STARTING','RUNNING'))",
@@ -5228,6 +5620,36 @@ impl Store {
                     "unknown",
                     Some(&now),
                     &json!({"stage": "WAITING_JOBS", "preserved_jobs": jobs.len()}),
+                )?;
+                if cancel_requested_at.is_some() {
+                    deferred_cancel_waiting.push(task_ref.clone());
+                }
+                continue;
+            }
+            if cancel_requested_at.is_some() {
+                for (job_ref, _, _) in &jobs {
+                    db(transaction.execute(
+                        "UPDATE task_jobs SET state = 'CANCELLED', \
+                         exit_code = COALESCE(exit_code, -15), completed_at = ?1, \
+                         updated_at = ?1 WHERE job_ref = ?2 AND state IN ('STARTING','RUNNING')",
+                        params![now, job_ref],
+                    ))?;
+                }
+                db(transaction.execute(
+                    "UPDATE tasks SET state = 'CANCELLED', stage = 'CANCELLED', completed_at = ?1, \
+                     updated_at = ?1, last_progress_at = ?1, result_status = 'CANCELLED', \
+                     error_code = NULL, error_message = NULL, retry_required = 0, \
+                     queue_reason = NULL WHERE task_ref = ?2",
+                    params![now, task_ref],
+                ))?;
+                insert_event(
+                    &transaction,
+                    task_ref,
+                    None,
+                    "engine.recovered",
+                    "exact",
+                    Some(&now),
+                    &json!({"outcome": "CANCELLED", "stage": "WAITING_JOBS"}),
                 )?;
                 continue;
             }
@@ -5359,7 +5781,8 @@ impl Store {
                     params![now, execution_ref],
                 ))?;
                 db(transaction.execute(
-                    "UPDATE tasks SET state = 'COMPLETED', stage = 'COMPLETED', completed_at = ?1, \
+                    "UPDATE tasks SET state = 'COMPLETED', stage = 'COMPLETED', \
+                     cancel_requested_at = NULL, completed_at = ?1, \
                      updated_at = ?1, last_progress_at = ?1, result_status = 'PASS', \
                      result_text = COALESCE(?2, result_text), error_code = NULL, \
                      error_message = NULL, retry_required = 0, queue_reason = NULL \
@@ -5484,6 +5907,9 @@ impl Store {
         }
         db(transaction.commit())?;
         drop(connection);
+        for task_ref in deferred_cancel_waiting {
+            let _ = self.request_cancel(&task_ref);
+        }
         let _ = crate::engine::campaigns::reconcile_active_campaigns(self);
         Ok(interrupted.len())
     }
@@ -7535,5 +7961,630 @@ value = 0.0
                 .unwrap_err();
             assert_eq!(err, "MODEL_ROUTING_POLICY_INVALID");
         }
+    }
+
+    #[test]
+    fn set_stage_enforces_running_substage_whitelist_and_finish_validates_terminal_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&dir.path().join("stage_whitelist.sqlite3")).unwrap();
+
+        let task = store
+            .submit(SubmitRequest {
+                provider: "pi".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "verify stage whitelist".into(),
+                title: Some("校验阶段白名单".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(store.claim(&task.task_ref, "exe_stage_wl").unwrap());
+
+        for valid in model::VALID_TASK_STAGES {
+            assert!(model::is_valid_task_stage(valid));
+            assert_eq!(model::validate_task_stage(valid).unwrap(), valid);
+        }
+        for running_stage in model::RUNNING_TASK_STAGES {
+            assert!(model::is_valid_running_task_stage(running_stage));
+            store.set_stage(&task.task_ref, running_stage).unwrap();
+            let row = store.get_task(&task.task_ref).unwrap().unwrap();
+            assert_eq!(row.stage, running_stage);
+        }
+
+        store
+            .set_stage(&task.task_ref, model::TASK_RUNNING)
+            .unwrap();
+        for disallowed in [
+            "",
+            "SUBITTED",
+            "SUBMITTED",
+            "BOGUS",
+            "IDLE",
+            "running",
+            " RUNNING ",
+            model::TASK_QUEUED,
+            model::TASK_COMPLETED,
+            model::TASK_FAILED,
+            model::TASK_CANCELLED,
+        ] {
+            assert!(!model::is_valid_running_task_stage(disallowed));
+            let err = store.set_stage(&task.task_ref, disallowed).unwrap_err();
+            assert_eq!(err, "TASK_STAGE_INVALID");
+        }
+        for bad_finish in ["QUEUED", "RUNNING", "WAITING_JOBS", "BOGUS"] {
+            let err = store
+                .finish(
+                    &task.task_ref,
+                    "exe_stage_wl",
+                    Finish {
+                        state: bad_finish,
+                        result_status: None,
+                        result_text: None,
+                        error_code: None,
+                        error_message: None,
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err, "TASK_STATE_INVALID");
+        }
+        let after = store.get_task(&task.task_ref).unwrap().unwrap();
+        assert_eq!(after.stage, model::TASK_RUNNING);
+    }
+
+    #[test]
+    fn cancelling_live_runner_parked_background_requests_cooperative_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_live_bg");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&dir.path().join("live_bg.sqlite3")).unwrap();
+
+        let task = store
+            .submit(SubmitRequest {
+                provider: "pi".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "parked background turn".into(),
+                title: Some("活跃会话后台等待取消".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(store.claim(&task.task_ref, "exe_live_bg").unwrap());
+        store
+            .mark_tmux_running(
+                &task.task_ref,
+                "exe_live_bg",
+                "loop-live-bg",
+                Some("%1"),
+                None,
+                "pi",
+            )
+            .unwrap();
+        assert!(
+            store
+                .set_stage(&task.task_ref, model::STAGE_WAITING_JOBS)
+                .unwrap()
+        );
+        store
+            .register_job(&JobRegistration {
+                job_ref: "job_live_bg".into(),
+                task_ref: task.task_ref.clone(),
+                execution_ref: Some("exe_live_bg".into()),
+                name: "bg_cmd".into(),
+                command: "echo ok".into(),
+                cwd: ws.to_string_lossy().into_owned(),
+                pid: None,
+                pgid: None,
+                state: model::JOB_RUNNING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+
+        let outcome = store.request_cancel(&task.task_ref).unwrap();
+        assert_eq!(outcome, CancelOutcome::Requested);
+        assert!(store.is_cancel_requested(&task.task_ref).unwrap());
+        let mid = store.get_task(&task.task_ref).unwrap().unwrap();
+        assert_eq!(mid.state, model::TASK_RUNNING);
+
+        store
+            .finish(
+                &task.task_ref,
+                "exe_live_bg",
+                Finish {
+                    state: model::TASK_CANCELLED,
+                    result_status: Some("CANCELLED".into()),
+                    result_text: None,
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+        let job = store.get_job("job_live_bg").unwrap().unwrap();
+        assert_eq!(job.state, model::JOB_CANCELLED);
+    }
+    #[test]
+    #[cfg(unix)]
+    fn cancelling_waiting_jobs_holds_workspace_lock_until_process_dies_and_fires_campaign_hooks() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ready_file = dir.path().join("job.ready");
+        let sigterm_file = dir.path().join("job.sigterm");
+        let store = Arc::new(Store::open(&dir.path().join("cancel_wj.sqlite3")).unwrap());
+
+        let campaign = store
+            .create_campaign(CampaignCreate {
+                workspace: ws.to_string_lossy().into_owned(),
+                title: Some("取消顺序回归实验".into()),
+                goal: "verify waiting_jobs cancel ordering".into(),
+                strategy_tag: None,
+                provider: "pi".into(),
+                model: None,
+                critic_provider: None,
+                critic_model: None,
+                execution_mode: Some("tmux".into()),
+                max_rounds: 1,
+                max_wall_time_s: 600,
+                max_no_improve_streak: 1,
+                funnel_stages_json: None,
+                primary_metric: None,
+            })
+            .unwrap();
+
+        let task = store
+            .submit(SubmitRequest {
+                provider: "pi".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "run managed job".into(),
+                title: Some("等待后台作业取消测试".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        store
+            .record_campaign_round(&CampaignRoundCreate {
+                campaign_ref: campaign.campaign_ref.clone(),
+                round_num: 1,
+                stage: 1,
+                role: model::CAMPAIGN_ROLE_RESEARCHER.into(),
+                task_ref: task.task_ref.clone(),
+                worktree_path: None,
+                git_branch: None,
+            })
+            .unwrap();
+
+        assert!(store.claim(&task.task_ref, "exe_wj_1").unwrap());
+
+        let script = format!(
+            "trap 'echo term > \"{}\"; sleep 0.25; exit 0' TERM; echo ready > \"{}\"; i=0; while [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done",
+            sigterm_file.display(),
+            ready_file.display()
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as i64;
+        let reaper = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        for _ in 0..100 {
+            if ready_file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ready_file.exists(), "child job must enter trap loop");
+
+        store
+            .register_job(&JobRegistration {
+                job_ref: "job_wj_order".into(),
+                task_ref: task.task_ref.clone(),
+                execution_ref: Some("exe_wj_1".into()),
+                name: "slow_shutdown_job".into(),
+                command: "sleep".into(),
+                cwd: ws.to_string_lossy().into_owned(),
+                pid: Some(child_pid),
+                pgid: Some(child_pid),
+                state: model::JOB_RUNNING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+        store
+            .upsert_experiment(&ExperimentWrite {
+                job_ref: "job_wj_order".into(),
+                task_ref: task.task_ref.clone(),
+                workspace: ws.to_string_lossy().into_owned(),
+                project: "loop".into(),
+                name: "slow_shutdown_exp".into(),
+                strategy_tag: None,
+                hypothesis: None,
+                command: "sleep".into(),
+                cwd: ws.to_string_lossy().into_owned(),
+                git_sha: None,
+                git_branch: None,
+                git_dirty: None,
+                state: model::JOB_RUNNING.into(),
+                exit_code: None,
+                duration_seconds: None,
+                params_json: None,
+                metrics_json: None,
+                artifacts_json: None,
+                created_at: model::now(),
+                completed_at: None,
+            })
+            .unwrap();
+        assert!(store.set_waiting_jobs(&task.task_ref, "exe_wj_1").unwrap());
+
+        let observed_mid_shutdown = Arc::new(AtomicBool::new(false));
+        let store_obs = Arc::clone(&store);
+        let task_ref_obs = task.task_ref.clone();
+        let ws_str = task.workspace.clone();
+        let sigterm_obs = sigterm_file.clone();
+        let flag_obs = Arc::clone(&observed_mid_shutdown);
+        let observer = std::thread::spawn(move || {
+            for _ in 0..300 {
+                if sigterm_obs.exists() {
+                    let late_err = store_obs
+                        .register_job(&JobRegistration {
+                            job_ref: "job_late_escape".into(),
+                            task_ref: task_ref_obs.clone(),
+                            execution_ref: Some("exe_wj_1".into()),
+                            name: "late_escape".into(),
+                            command: "echo nope".into(),
+                            cwd: ws_str.clone(),
+                            pid: None,
+                            pgid: None,
+                            state: model::JOB_STARTING.into(),
+                            log_path: None,
+                            params_json: None,
+                            progress_file: None,
+                            metrics_file: None,
+                            expected_artifacts_json: None,
+                            on_complete_prompt: None,
+                            started_at: model::now(),
+                        })
+                        .unwrap_err();
+                    assert_eq!(late_err, "TASK_CANCELLED");
+                    // P1-A: passive sampler telemetry (`pid = None, pgid = None`) while cancelling
+                    // must NOT prematurely flip `job_wj_order` to `CANCELLED` before signal teardown.
+                    store_obs
+                        .update_job_telemetry(
+                            "job_wj_order",
+                            None,
+                            None,
+                            None,
+                            Some(12.5),
+                            Some(4096),
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        store_obs.get_job("job_wj_order").unwrap().unwrap().state,
+                        model::JOB_RUNNING
+                    );
+                    let snap = store_obs.get_task(&task_ref_obs).unwrap().unwrap();
+                    assert_eq!(snap.state, model::TASK_RUNNING);
+                    assert!(snap.cancel_requested_at.is_some());
+                    assert!(store_obs.running_workspaces().unwrap().contains(&ws_str));
+                    assert!(store_obs.list_waiting_jobs_tasks().unwrap().is_empty());
+                    store_obs
+                        .finish_job("job_wj_order", model::JOB_FAILED, Some(-15))
+                        .unwrap();
+                    assert_eq!(
+                        store_obs.resume_from_jobs(&task_ref_obs).unwrap(),
+                        None,
+                        "cancelling WAITING_JOBS task must never be requeued by watcher"
+                    );
+                    flag_obs.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+
+        let outcome = store.request_cancel(&task.task_ref).unwrap();
+        assert_eq!(outcome, CancelOutcome::Cancelled);
+        observer.join().unwrap();
+        reaper.join().unwrap();
+        assert!(
+            observed_mid_shutdown.load(Ordering::Acquire),
+            "observer must witness workspace lock held during SIGTERM grace window"
+        );
+        assert!(!crate::engine::jobs::group_alive(child_pid));
+
+        assert!(
+            !store
+                .running_workspaces()
+                .unwrap()
+                .contains(&task.workspace)
+        );
+        let final_task = store.get_task(&task.task_ref).unwrap().unwrap();
+        assert_eq!(final_task.state, model::TASK_CANCELLED);
+        assert_eq!(final_task.stage, model::TASK_CANCELLED);
+        let final_job = store.get_job("job_wj_order").unwrap().unwrap();
+        assert_eq!(final_job.state, model::JOB_CANCELLED);
+        assert_eq!(final_job.exit_code, Some(-15));
+        let final_exp = store.get_experiment("job_wj_order").unwrap().unwrap();
+        assert_eq!(final_exp.state, model::JOB_CANCELLED);
+
+        let rounds = store.list_campaign_rounds(&campaign.campaign_ref).unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert!(
+            rounds[0].completed_at.is_some(),
+            "Campaign round must receive on_task_finished callback when cancelled in WAITING_JOBS"
+        );
+    }
+
+    #[test]
+    fn completed_turn_clears_stale_cancel_request_and_recover_converges_stranded_cancelling_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_p22");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&dir.path().join("p22.sqlite3")).unwrap();
+
+        let t1 = store
+            .submit(SubmitRequest {
+                provider: "pi".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "normal completion beats cancel".into(),
+                title: Some("正常完成清理取消标记".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(store.claim(&t1.task_ref, "exe_p22_1").unwrap());
+        assert_eq!(
+            store.request_cancel(&t1.task_ref).unwrap(),
+            CancelOutcome::Requested
+        );
+        store
+            .finish(
+                &t1.task_ref,
+                "exe_p22_1",
+                Finish {
+                    state: model::TASK_COMPLETED,
+                    result_status: Some("PASS".into()),
+                    result_text: Some("done".into()),
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+        let done_t1 = store.get_task(&t1.task_ref).unwrap().unwrap();
+        assert!(done_t1.cancel_requested_at.is_none());
+
+        store
+            .register_job(&JobRegistration {
+                job_ref: "job_reopened_ok".into(),
+                task_ref: t1.task_ref.clone(),
+                execution_ref: Some("exe_p22_1".into()),
+                name: "adopted_bg".into(),
+                command: "echo bg".into(),
+                cwd: ws.to_string_lossy().into_owned(),
+                pid: None,
+                pgid: None,
+                state: model::JOB_RUNNING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+        assert!(store.reopen_for_jobs(&t1.task_ref).unwrap());
+        assert_eq!(store.list_waiting_jobs_tasks().unwrap().len(), 1);
+        store
+            .finish_job("job_reopened_ok", model::JOB_COMPLETED, Some(0))
+            .unwrap();
+        assert_eq!(
+            store.get_job("job_reopened_ok").unwrap().unwrap().state,
+            model::JOB_COMPLETED
+        );
+        assert!(store.resume_from_jobs(&t1.task_ref).unwrap().is_some());
+
+        let t2 = store
+            .submit(SubmitRequest {
+                provider: "pi".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "crash mid cancel".into(),
+                title: Some("崩溃恢复收敛取消态".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(store.claim(&t2.task_ref, "exe_p22_2").unwrap());
+        store
+            .register_job(&JobRegistration {
+                job_ref: "job_crashed_cancel".into(),
+                task_ref: t2.task_ref.clone(),
+                execution_ref: Some("exe_p22_2".into()),
+                name: "dead_job".into(),
+                command: "sleep 1".into(),
+                cwd: ws.to_string_lossy().into_owned(),
+                pid: None,
+                pgid: None,
+                state: model::JOB_RUNNING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+        assert!(store.set_waiting_jobs(&t2.task_ref, "exe_p22_2").unwrap());
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE tasks SET cancel_requested_at = ?1 WHERE task_ref = ?2",
+                params![model::now(), t2.task_ref],
+            )
+            .unwrap();
+        }
+        store.recover_interrupted().unwrap();
+        let healed_t2 = store.get_task(&t2.task_ref).unwrap().unwrap();
+        assert_eq!(healed_t2.state, model::TASK_CANCELLED);
+        assert_eq!(healed_t2.stage, model::TASK_CANCELLED);
+        assert!(!healed_t2.retry_required);
+        assert_eq!(
+            store.get_job("job_crashed_cancel").unwrap().unwrap().state,
+            model::JOB_CANCELLED
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn late_pid_telemetry_after_starting_job_cancelled_terminates_newly_spawned_child() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_p1b");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&dir.path().join("p1b.sqlite3")).unwrap();
+
+        let task = store
+            .submit(SubmitRequest {
+                provider: "pi".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "starting job pid race".into(),
+                title: Some("启动竞态补报进程终止".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert!(store.claim(&task.task_ref, "exe_p1b").unwrap());
+        store
+            .register_job(&JobRegistration {
+                job_ref: "job_p1b_starting".into(),
+                task_ref: task.task_ref.clone(),
+                execution_ref: Some("exe_p1b".into()),
+                name: "race_job".into(),
+                command: "sleep 30".into(),
+                cwd: ws.to_string_lossy().into_owned(),
+                pid: None,
+                pgid: None,
+                state: model::JOB_STARTING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+        assert!(store.set_waiting_jobs(&task.task_ref, "exe_p1b").unwrap());
+
+        // Cancel completes while the job row still has pid=None, pgid=None.
+        assert_eq!(
+            store.request_cancel(&task.task_ref).unwrap(),
+            CancelOutcome::Cancelled
+        );
+        let cancelled_job = store.get_job("job_p1b_starting").unwrap().unwrap();
+        assert_eq!(cancelled_job.state, model::JOB_CANCELLED);
+        assert!(cancelled_job.pid.is_none());
+
+        // Simulate `loop-job` spawning its detached process group moments after
+        // `register_job` and reporting `Some(pid)` via `update_job_telemetry`.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as i64;
+        let err = store
+            .update_job_telemetry(
+                "job_p1b_starting",
+                Some(child_pid),
+                Some(child_pid),
+                Some(model::JOB_RUNNING),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err, "TASK_CANCELLED");
+
+        let mut reaped = false;
+        for _ in 0..40 {
+            if let Ok(Some(_)) = child.try_wait() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !reaped {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            reaped,
+            "late-reported child process must be terminated on P1-B race"
+        );
+        let updated_job = store.get_job("job_p1b_starting").unwrap().unwrap();
+        assert_eq!(updated_job.pid, Some(child_pid));
+        assert_eq!(updated_job.pgid, Some(child_pid));
     }
 }

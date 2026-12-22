@@ -165,6 +165,165 @@ pub struct CruiseProposal {
 /// Explicit read-only headers (`[LOOP_READONLY]`), read-only proposal categories (`运维巡检` /
 /// `外部预警`), and non-mutation phrases take highest priority so negative instructions such as
 /// `"全程只读，不要执行 git commit"` or `"不修改文件、不提交代码"` never fail open.
+fn strip_leading_list_marker(text: &str) -> &str {
+    let mut s = text.trim_start();
+    loop {
+        let before = s;
+        if let Some(rest) = s.strip_prefix(['-', '*', '•']) {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix('(').or_else(|| s.strip_prefix('（')) {
+            let digits_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+            if digits_end > 0 {
+                let after_digits = &rest[digits_end..];
+                if let Some(after_paren) = after_digits
+                    .strip_prefix(')')
+                    .or_else(|| after_digits.strip_prefix('）'))
+                {
+                    s = after_paren.trim_start();
+                }
+            }
+        } else {
+            let digits_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+            if digits_end > 0 {
+                let after_digits = &s[digits_end..];
+                if let Some(after_punct) = after_digits
+                    .strip_prefix(')')
+                    .or_else(|| after_digits.strip_prefix('）'))
+                    .or_else(|| after_digits.strip_prefix('.'))
+                    .or_else(|| after_digits.strip_prefix('、'))
+                {
+                    s = after_punct.trim_start();
+                }
+            }
+        }
+        if s.len() == before.len() {
+            break;
+        }
+    }
+    s
+}
+
+fn is_negated_before(prefix: &str) -> bool {
+    const DIRECT_NEGATIONS: [&str; 9] = [
+        "不要", "禁止", "不得", "无需", "避免", "严禁", "切勿", "勿", "不",
+    ];
+    const DIRECTIVE_NEGATIONS: [&str; 8] = [
+        "不要", "禁止", "不得", "无需", "避免", "严禁", "切勿", "请勿",
+    ];
+    let trimmed = prefix.trim_end_matches([' ', '\t']);
+    if DIRECT_NEGATIONS.iter().any(|neg| trimmed.ends_with(neg)) {
+        return true;
+    }
+    // Restrict coordinated directive negation ("不要修改文件并提交") to the active
+    // comma-free sub-clause and exclude bare single-char "不" so descriptive words
+    // such as "覆盖不足并修复" or "不重启服务并修改配置" never falsely negate the verb.
+    let sub_clause = match trimmed.rfind(['。', '；', ';', '\n', '，', ',']) {
+        Some(idx) => &trimmed[idx + trimmed[idx..].chars().next().unwrap().len_utf8()..],
+        None => trimmed,
+    };
+    let tail: String = sub_clause
+        .chars()
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    DIRECTIVE_NEGATIONS.iter().any(|neg| tail.contains(neg))
+}
+
+fn has_unnegated_mutation_intent(action_prompt: &str) -> bool {
+    let body = strip_leading_list_marker(action_prompt);
+    const LEADING_MUTATION_VERBS: [&str; 13] = [
+        "修复", "实现", "重构", "修改", "新增", "添加", "编写", "优化", "补齐", "升级", "合入",
+        "更新", "完成",
+    ];
+    const NOUN_SUFFIXES: [&str; 30] = [
+        "情况", "记录", "日志", "历史", "状态", "进度", "结果", "清单", "报告", "路径", "原因",
+        "说明", "建议", "方案", "细节", "度", "计划", "策略", "机制", "边界", "逻辑", "链路",
+        "流程", "规则", "语义", "缺口", "风险", "影响", "成本", "代价",
+    ];
+    for verb in LEADING_MUTATION_VERBS {
+        if let Some(after_verb) = body.strip_prefix(verb) {
+            let trimmed_after = after_verb.trim_start_matches([' ', '\t']);
+            let is_nominalized_readonly = NOUN_SUFFIXES.iter().any(|n| {
+                trimmed_after.strip_prefix(n).is_some_and(|rest| {
+                    let rest = rest.trim_start_matches([' ', '\t']);
+                    let rest = rest
+                        .strip_prefix('的')
+                        .unwrap_or(rest)
+                        .trim_start_matches([' ', '\t']);
+                    rest.starts_with("只读")
+                })
+            });
+            if !is_nominalized_readonly {
+                return true;
+            }
+        }
+    }
+    const COMPOUND_MUTATIONS: [&str; 22] = [
+        "并修改",
+        "再修改",
+        "然后修改",
+        "后修改",
+        "接着修改",
+        "并修复",
+        "再修复",
+        "然后修复",
+        "后修复",
+        "接着修复",
+        "并实现",
+        "后实现",
+        "并重构",
+        "并补齐",
+        "后补齐",
+        "并提交",
+        "后提交",
+        "再提交",
+        "实现并提交",
+        "修复并提交",
+        "执行 git commit",
+        "执行git commit",
+    ];
+    const REPORT_OBJECTS: [&str; 8] = [
+        "报告", "结论", "清单", "结果", "诊断", "审计", "摘要", "说明",
+    ];
+    for clause in COMPOUND_MUTATIONS {
+        let mut search_from = 0;
+        while let Some(rel) = action_prompt[search_from..].find(clause) {
+            let abs = search_from + rel;
+            let after = action_prompt[abs + clause.len()..].trim_start_matches([' ', '\t']);
+            let is_report_submit =
+                clause.ends_with("提交") && REPORT_OBJECTS.iter().any(|obj| after.starts_with(obj));
+            if !is_report_submit && !is_negated_before(&action_prompt[..abs]) {
+                return true;
+            }
+            search_from = abs + clause.len();
+        }
+    }
+    false
+}
+
+fn contains_unqualified_marker(action_prompt: &str, marker: &str) -> bool {
+    const NARROW_QUALIFIERS: [&str; 12] = [
+        "风格", "格式", "注释", "之外", "以外", "样式", "签名", "接口", "目录", "路径", "中的",
+        "里的",
+    ];
+    let mut search_from = 0;
+    while let Some(rel) = action_prompt[search_from..].find(marker) {
+        let after = &action_prompt[search_from + rel + marker.len()..];
+        let trimmed_after = after.trim_start_matches([' ', '\t']);
+        if !NARROW_QUALIFIERS
+            .iter()
+            .any(|q| trimmed_after.starts_with(q))
+        {
+            return true;
+        }
+        search_from += rel + marker.len();
+    }
+    false
+}
+
 pub fn infer_proposal_read_only(proposal_type: Option<&str>, action_prompt: &str) -> bool {
     if action_prompt.contains(crate::engine::tmux_runner::READONLY_MARKER)
         || action_prompt.contains("[Independent Read-Only Critic Audit")
@@ -176,19 +335,74 @@ pub fn infer_proposal_read_only(proposal_type: Option<&str>, action_prompt: &str
     {
         return true;
     }
-    const READ_ONLY_MARKERS: [&str; 8] = [
+    // Global unambiguous read-only prohibitions take precedence over heuristic
+    // mutation vetoes, while still running through `contains_unqualified_marker`
+    // so scoped constraints like "禁止修改代码风格" or "禁止创建或修改 migrations/"
+    // are never misclassified as read-only.
+    const STRICT_GLOBAL_MARKERS: [&str; 13] = [
         "不要修改任何文件",
+        "不修改任何文件",
+        "禁止修改任何文件",
+        "禁止创建或修改任何",
+        "不要创建或修改任何",
+        "禁止修改代码",
+        "禁止改代码",
+        "全程只读",
+        "不要执行写入",
+        "不执行任何写入",
+        "不执行任何变更",
+        "不要改写文件",
+        "不改写文件",
+    ];
+    if STRICT_GLOBAL_MARKERS
+        .iter()
+        .any(|marker| contains_unqualified_marker(action_prompt, marker))
+    {
+        return true;
+    }
+    if has_unnegated_mutation_intent(action_prompt) {
+        return false;
+    }
+    const BOUNDARY_MARKERS: [&str; 12] = [
         "不修改文件",
+        "禁止修改文件",
         "不要改代码",
         "不改代码",
-        "全程只读",
-        "禁止创建或修改",
+        "不要修改代码",
+        "不修改代码",
         "不执行任何删除",
-        "禁止修改任何文件",
+        "仅只读",
+        "只读任务",
+        "只读诊断任务",
+        "只读分析任务",
+        "只读核对任务",
     ];
-    READ_ONLY_MARKERS
+    if BOUNDARY_MARKERS
         .iter()
-        .any(|marker| action_prompt.contains(marker))
+        .any(|marker| contains_unqualified_marker(action_prompt, marker))
+    {
+        return true;
+    }
+    const READ_ONLY_ACTIONS: [&str; 14] = [
+        "只读核对",
+        "只读分析",
+        "只读检查",
+        "只读排查",
+        "只读审计",
+        "只读核验",
+        "只读巡检",
+        "只读诊断",
+        "只读追踪",
+        "只读复核",
+        "只读评审",
+        "只读验证",
+        "只读体检",
+        "只读对比",
+    ];
+    let body = strip_leading_list_marker(action_prompt);
+    READ_ONLY_ACTIONS
+        .iter()
+        .any(|action| contains_unqualified_marker(body, action))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4831,6 +5045,91 @@ mod tests {
         assert!(!infer_proposal_read_only(
             Some("体验打磨"),
             "完成 UI 补丁并提交代码"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("策略验证"),
+            "只读核对 kernel/src/engine/dataprep.rs 中 schema v2 pin_rules 的测试覆盖，汇总结果并列出缺失用例与最小补测建议，不修改代码。"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("策略验证"),
+            "只读检查当前仓库中 60f5c4f 修复是否已合入，不要执行编译、改写文件或触碰生产服务。"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("策略验证"),
+            "1) 只读检查当前仓库中 60f5c4f 修复是否已合入，输出阻塞清单。"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "只读检查 router.rs 升级梯分支，然后修改匹配表并提交代码"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "只读检查 X 后修复并提交"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "只读检查 X，并执行git commit"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复 X，不修改代码风格"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("架构演进"),
+            "实现 Y，不要修改代码之外的配置"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("架构演进"),
+            "重构但不执行任何删除"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("缺陷修复"),
+            "只读审计 X 并提交结论报告，不要修改任何文件"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("策略验证"),
+            "完成情况只读核对，全程只读"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复记录只读检查"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复建议只读核对"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("架构演进"),
+            "优化方案只读评审"
+        ));
+        assert!(infer_proposal_read_only(Some("策略验证"), "完成度只读检查"));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复 X，禁止修改代码风格"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("架构演进"),
+            "实现 X；禁止创建或修改 migrations/"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "只读核对单测覆盖不足并修复缺口"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复状态同步竞态，先只读排查根因再动手"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复路径解析漏洞，只读核对调用方后补齐测试"
+        ));
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "修复只读任务分类误判"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("策略验证"),
+            "当前为只读任务，核对 dataprep 锁状态"
         ));
         assert!(!infer_proposal_read_only(
             Some("性能优化"),

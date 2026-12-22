@@ -1494,7 +1494,32 @@ fn adopt_untracked_workloads_with(
 }
 
 fn resume_waiting(store: &Store) -> Result<()> {
+    // Auto-converge any detached `WAITING_JOBS` task whose `cancel_requested_at`
+    // was persisted across a crash or stranded without a live runner once its
+    // child jobs have exited.
+    for task in store.list_cancelling_waiting_jobs_tasks()? {
+        if let Ok(Some(execution)) = store.latest_execution(&task.task_ref)
+            && store.execution_runner_alive(&execution)
+        {
+            continue;
+        }
+        let task_jobs = store.list_jobs_for_task(&task.task_ref)?;
+        // Converge immediately when all jobs already exited, or when the cancel
+        // timestamp is from an earlier wall-clock minute/window (>15s stale) so an
+        // orphaned runner's live child jobs are actively terminated without racing
+        // an in-flight <6s synchronous `request_cancel` call.
+        let stale_cancel = task
+            .cancel_requested_at
+            .as_deref()
+            .is_some_and(|ts| store.timestamp_older_than_secs(ts, 15));
+        if stale_cancel || !task_jobs.iter().any(|job| model::job_active(&job.state)) {
+            let _ = store.request_cancel(&task.task_ref);
+        }
+    }
     for task in store.list_waiting_jobs_tasks()? {
+        if task.cancel_requested_at.is_some() {
+            continue;
+        }
         // A `WAITING_JOBS` task whose newest execution is still live is parked
         // on a provider-side background task: the tmux runner owns the resume
         // (the `<task-notification>` wakes the same session). Queueing a second

@@ -28,6 +28,63 @@ pub const STAGE_WAITING_INPUT: &str = "WAITING_INPUT";
 /// `RUNNING` so admission, workspace exclusion, `?state=active` and every
 /// existing `CHECK` constraint keep working unchanged.
 pub const STAGE_WAITING_JOBS: &str = "WAITING_JOBS";
+pub const STAGE_STARTING: &str = "STARTING";
+
+/// Complete 8-value whitelist for `tasks.stage` across queued, active, parked,
+/// and terminal lifecycle transitions.
+pub const VALID_TASK_STAGES: [&str; 8] = [
+    TASK_QUEUED,
+    STAGE_STARTING,
+    TASK_RUNNING,
+    STAGE_WAITING_INPUT,
+    STAGE_WAITING_JOBS,
+    TASK_COMPLETED,
+    TASK_FAILED,
+    TASK_CANCELLED,
+];
+
+/// Valid sub-stages while `tasks.state == 'RUNNING'`.
+pub const RUNNING_TASK_STAGES: [&str; 4] = [
+    STAGE_STARTING,
+    TASK_RUNNING,
+    STAGE_WAITING_INPUT,
+    STAGE_WAITING_JOBS,
+];
+
+/// Valid terminal values for `tasks.state` / `tasks.stage`.
+pub const TERMINAL_TASK_STATES: [&str; 3] = [TASK_COMPLETED, TASK_FAILED, TASK_CANCELLED];
+
+pub fn is_valid_task_stage(stage: &str) -> bool {
+    VALID_TASK_STAGES.contains(&stage)
+}
+
+pub fn validate_task_stage(stage: &str) -> Result<&'static str> {
+    VALID_TASK_STAGES
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == stage)
+        .ok_or_else(|| "TASK_STAGE_INVALID".into())
+}
+
+pub fn is_valid_running_task_stage(stage: &str) -> bool {
+    RUNNING_TASK_STAGES.contains(&stage)
+}
+
+pub fn validate_running_task_stage(stage: &str) -> Result<&'static str> {
+    RUNNING_TASK_STAGES
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == stage)
+        .ok_or_else(|| "TASK_STAGE_INVALID".into())
+}
+
+pub fn validate_terminal_task_state(state: &str) -> Result<&'static str> {
+    TERMINAL_TASK_STATES
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == state)
+        .ok_or_else(|| "TASK_STATE_INVALID".into())
+}
 
 pub const ISOLATION_AUTO: &str = "auto";
 pub const ISOLATION_WORKTREE: &str = "worktree";
