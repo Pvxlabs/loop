@@ -558,13 +558,124 @@ fn interpreter_script<'a>(exe: &str, argv: &'a [String]) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// Long-running server/daemon executables and interpreter modules. They serve
+/// indefinitely, so adopting one as a finite job leaves its owner parked in
+/// `WAITING_JOBS` forever and re-wakes it on every service restart.
+const LONG_RUNNING_DAEMON_BINARIES: &[&str] = &[
+    "uvicorn",
+    "gunicorn",
+    "hypercorn",
+    "daphne",
+    "granian",
+    "vite",
+    "webpack-dev-server",
+    "nginx",
+    "caddy",
+    "httpd",
+    "redis-server",
+    "postgres",
+    "mysqld",
+    "mongod",
+    "sshd",
+    "supervisord",
+    "pm2",
+];
+
+/// Python `-m` modules that start a resident server rather than a finite task.
+const PYTHON_DAEMON_MODULES: &[&str] = &[
+    "uvicorn",
+    "gunicorn",
+    "hypercorn",
+    "daphne",
+    "granian",
+    "http.server",
+];
+
+fn node_script_stem(base: &str) -> &str {
+    base.strip_suffix(".js")
+        .or_else(|| base.strip_suffix(".mjs"))
+        .or_else(|| base.strip_suffix(".cjs"))
+        .unwrap_or(base)
+}
+
+/// True for resident web/API servers and dev servers (`uvicorn`, `gunicorn`,
+/// `vite`, `next start`, `nginx`, ...), while keeping finite builds (`esbuild`
+/// without `--serve`, `vite build`, `next build`) and ordinary workloads
+/// (`python train.py`, `pytest`, `npm run build`, `cargo build`) adoptable.
+fn is_long_running_daemon_process(exe_base: &str, argv: &[String]) -> bool {
+    let exe = exe_base.to_ascii_lowercase();
+    if exe.is_empty() {
+        return false;
+    }
+    if exe == "esbuild" {
+        return argv.iter().skip(1).any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower == "--serve"
+                || lower.starts_with("--serve=")
+                || lower == "--servedir"
+                || lower.starts_with("--servedir=")
+        });
+    }
+    if exe == "next" {
+        return argv
+            .iter()
+            .skip(1)
+            .any(|arg| matches!(arg.to_ascii_lowercase().as_str(), "dev" | "start"));
+    }
+    if exe == "vite" {
+        return !argv
+            .iter()
+            .skip(1)
+            .any(|arg| arg.eq_ignore_ascii_case("build"));
+    }
+    if LONG_RUNNING_DAEMON_BINARIES.contains(&exe.as_str()) {
+        return true;
+    }
+    let interpreter = matches!(exe.as_str(), "node" | "nodejs" | "python" | "python3")
+        || exe.starts_with("python3.");
+    if !interpreter {
+        return false;
+    }
+    let Some(script) = interpreter_script(&exe, argv) else {
+        return false;
+    };
+    let lower = script.to_ascii_lowercase().replace('\\', "/");
+    if exe.starts_with("python") {
+        return PYTHON_DAEMON_MODULES.iter().any(|module| {
+            lower == *module
+                || lower.starts_with(&format!("{module}."))
+                || token_basename(&lower) == *module
+                || token_basename(&lower).starts_with(&format!("{module}."))
+        });
+    }
+    let base = token_basename(&lower);
+    let stem = node_script_stem(&base);
+    if stem == "vite" {
+        return !argv
+            .iter()
+            .skip(1)
+            .any(|arg| arg.eq_ignore_ascii_case("build"));
+    }
+    if stem == "next" {
+        return argv
+            .iter()
+            .skip(1)
+            .any(|arg| matches!(arg.to_ascii_lowercase().as_str(), "dev" | "start"));
+    }
+    LONG_RUNNING_DAEMON_BINARIES.contains(&stem)
+}
+
 /// True when the process is a resident MCP/LSP/browser sidecar launched by an
-/// agent harness rather than a managed workload. Auto-adoption must skip these
-/// so OAuth/protocol servers never show up as RUNNING jobs.
+/// agent harness, or a long-running daemon server, rather than a managed
+/// workload. Auto-adoption must skip these so OAuth/protocol servers and
+/// resident services never show up as RUNNING jobs.
 fn is_sidecar_process(exe_base: &str, argv: &[String]) -> bool {
     let exe = exe_base.to_ascii_lowercase();
     if exe.is_empty() {
         return false;
+    }
+    if is_long_running_daemon_process(&exe, argv) {
+        return true;
     }
     if is_lsp_server_name(&exe) || is_mcp_token(&exe) {
         return true;
@@ -1909,6 +2020,74 @@ mod tests {
             );
         }
         assert!(excluded_from_adoption("sh -c 'playwright-mcp'"));
+    }
+
+    #[test]
+    fn resident_daemons_are_excluded_from_adoption() {
+        let daemons = [
+            "python -m uvicorn app.main:app --host 0.0.0.0 --port 8000",
+            "/opt/venv/bin/python3 -m gunicorn app:app --bind 0.0.0.0:8000",
+            "python3 -m http.server 8000",
+            "/usr/local/bin/uvicorn app:app --port 8000",
+            "/path/to/uvicorn app:app",
+            "/path/to/gunicorn app:app",
+            "node /work/app/node_modules/.bin/vite --host 0.0.0.0",
+            "node /work/app/node_modules/vite/bin/vite.js",
+            "node /work/app/node_modules/.bin/webpack-dev-server --port 3000",
+            "node /work/app/node_modules/next/dist/bin/next dev",
+            "next start",
+            "next dev -p 3000",
+            "vite",
+            "webpack-dev-server --hot",
+            "esbuild app.ts --bundle --serve=8000",
+            "nginx -g daemon off;",
+            "/usr/sbin/caddy run --config Caddyfile",
+            "httpd -D FOREGROUND",
+            "redis-server /etc/redis.conf",
+            "postgres -D /var/lib/postgresql/data",
+            "mysqld",
+            "mongod --bind_ip 127.0.0.1",
+            "sshd -D",
+            "supervisord -n",
+            "pm2 start ecosystem.config.js",
+        ];
+        for command in daemons {
+            assert!(
+                excluded_from_adoption(command),
+                "daemon wrongly adoptable: {command}"
+            );
+            assert!(
+                command_is_sidecar(command),
+                "daemon missed by self-heal: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn finite_workloads_are_not_treated_as_daemons() {
+        let workloads = [
+            "python train.py --epochs 10",
+            "python3 /work/runs/train.py --config exp.yaml",
+            "python -m pytest -q",
+            "pytest tests/",
+            "npm run build",
+            "node /work/app/node_modules/.bin/next build",
+            "node /work/app/node_modules/.bin/vite build",
+            "esbuild app.ts --bundle --outfile=dist/app.js",
+            "cargo build --release",
+            "cargo test --lib",
+            "node /work/dev/some-service/server.js --port 8080",
+        ];
+        for command in workloads {
+            assert!(
+                !excluded_from_adoption(command),
+                "finite workload wrongly excluded: {command}"
+            );
+            assert!(
+                !command_is_sidecar(command),
+                "finite workload wrongly reaped: {command}"
+            );
+        }
     }
 
     #[test]
