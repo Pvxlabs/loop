@@ -106,12 +106,25 @@ fn run(store: Arc<Store>, stop: Arc<AtomicBool>) {
 /// One sampler pass. Public so tests can drive the transition deterministically
 /// without waiting on the two-second loop.
 pub fn tick(store: &Store, state: &mut WatchState) -> Result<()> {
+    tick_with_purge(store, state, purge_adopted_sidecar_rows)
+}
+
+fn tick_with_purge<F>(store: &Store, state: &mut WatchState, purge: F) -> Result<()>
+where
+    F: FnOnce(&Store) -> Result<usize>,
+{
     // Auto-adoption used to record resident MCP/LSP/browser sidecars as jobs.
     // Purge those rows (including terminal `CANCELLED exit -15` leftovers from
     // the old cancel-based heal) once per watcher lifetime, before sampling.
+    // A purge failure must never block sampling or resuming parked tasks; the
+    // flag stays false so the sweep is retried on the next tick.
     if !state.purged_adopted_sidecars {
-        purge_adopted_sidecar_rows(store)?;
-        state.purged_adopted_sidecars = true;
+        match purge(store) {
+            Ok(_) => state.purged_adopted_sidecars = true,
+            Err(error) => {
+                eprintln!("loop-engine job watcher: purge_adopted_sidecar_rows: {error}");
+            }
+        }
     }
     let _ = adopt_untracked_workloads(store);
     sample_active(store, state)?;
@@ -126,11 +139,21 @@ pub fn tick(store: &Store, state: &mut WatchState) -> Result<()> {
 /// still be serving a live agent session.
 pub fn purge_adopted_sidecar_rows(store: &Store) -> Result<usize> {
     let mut deleted = 0usize;
+    let mut first_error: Option<String> = None;
     for job in store.list_adopted_jobs()? {
         if !should_reap_adopted_job(store, &job) {
             continue;
         }
-        store.delete_job(&job.job_ref)?;
+        if let Err(error) = store.delete_job(&job.job_ref) {
+            eprintln!(
+                "loop-engine job watcher: purge delete_job {} failed: {error}",
+                job.job_ref
+            );
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+            continue;
+        }
         let _ = store.append_event(
             &job.task_ref,
             job.execution_ref.as_deref(),
@@ -146,6 +169,9 @@ pub fn purge_adopted_sidecar_rows(store: &Store) -> Result<usize> {
             }),
         );
         deleted += 1;
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(deleted)
 }
@@ -665,6 +691,26 @@ fn is_long_running_daemon_process(exe_base: &str, argv: &[String]) -> bool {
     LONG_RUNNING_DAEMON_BINARIES.contains(&stem)
 }
 
+/// True when an `sccache` invocation starts or tunes the resident compiler
+/// cache server rather than wrapping one finite compilation.
+fn is_sccache_daemon_invocation(argv: &[String]) -> bool {
+    if argv.len() <= 1 {
+        return true;
+    }
+    const DAEMON_FLAGS: &[&str] = &[
+        "--start-server",
+        "--idle-timeout",
+        "--server-startup-timeout",
+        "--stop-server",
+    ];
+    argv.iter().skip(1).any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        DAEMON_FLAGS
+            .iter()
+            .any(|flag| lower == *flag || lower.starts_with(&format!("{flag}=")))
+    })
+}
+
 /// True when the process is a resident MCP/LSP/browser sidecar launched by an
 /// agent harness, or a long-running daemon server, rather than a managed
 /// workload. Auto-adoption must skip these so OAuth/protocol servers and
@@ -684,8 +730,11 @@ fn is_sidecar_process(exe_base: &str, argv: &[String]) -> bool {
         return true;
     }
     // Compiler-cache daemons spawned by agent builds stay resident between
-    // compilations; they are infrastructure, not a workload.
-    if exe == "sccache" && argv.len() <= 1 {
+    // compilations; they are infrastructure, not a workload. A bare `sccache`
+    // or a daemon lifecycle/tuning invocation (`--start-server`,
+    // `--idle-timeout N`, `--server-startup-timeout N`) is resident, while a
+    // short compiler invocation (`sccache gcc -c foo.c`) is not.
+    if exe == "sccache" && is_sccache_daemon_invocation(argv) {
         return true;
     }
     // npm/npx/pnpm/yarn wrappers: `npm exec chrome-devtools-mcp@1.9.0`,
@@ -2682,6 +2731,173 @@ mod tests {
             resumed_task.state,
             model::TASK_QUEUED,
             "WAITING_JOBS task must automatically unblock once wedged STARTING job times out"
+        );
+    }
+
+    #[test]
+    fn sccache_daemon_invocations_are_sidecars_but_compile_wrappers_are_not() {
+        for command in [
+            "/work/cache/sccache/bin/sccache",
+            "/work/cache/sccache/bin/sccache --start-server",
+            "sccache --start-server --idle-timeout=600",
+            "sccache --idle-timeout 600",
+            "sccache --server-startup-timeout 30",
+        ] {
+            let argv = argv_of(command);
+            let exe = token_basename(&argv[0]);
+            assert!(
+                command_is_sidecar(command),
+                "sccache daemon missed by self-heal: {command}"
+            );
+            assert!(
+                is_sidecar_process(&exe, &argv),
+                "sccache daemon missed by sidecar filter: {command}"
+            );
+            assert!(
+                is_bg_sidecar_process(&exe, &argv),
+                "sccache daemon missed by bg sidecar filter: {command}"
+            );
+            assert!(
+                excluded_from_adoption(command),
+                "sccache daemon wrongly adoptable: {command}"
+            );
+        }
+        for command in [
+            "sccache gcc -c main.c",
+            "sccache clang++ -O2 main.cpp",
+            "/work/cache/sccache/bin/sccache rustc --emit=metadata foo.rs",
+        ] {
+            let argv = argv_of(command);
+            let exe = token_basename(&argv[0]);
+            assert!(
+                !command_is_sidecar(command),
+                "finite sccache compile wrongly reaped: {command}"
+            );
+            assert!(
+                !is_sidecar_process(&exe, &argv),
+                "finite sccache compile wrongly filtered: {command}"
+            );
+            assert!(
+                !is_bg_sidecar_process(&exe, &argv),
+                "finite sccache compile wrongly filtered as bg: {command}"
+            );
+            assert!(
+                !excluded_from_adoption(command),
+                "finite sccache compile wrongly excluded: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn tick_purge_failure_does_not_block_sampling_or_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let task = queued_task(&store, &dir);
+        assert!(store.claim(&task.task_ref, "exe_1").unwrap());
+        store
+            .register_job(&JobRegistration {
+                job_ref: "job_starting_wedged".into(),
+                task_ref: task.task_ref.clone(),
+                execution_ref: Some("exe_1".into()),
+                name: "wedged".into(),
+                command: "cargo test --lib".into(),
+                cwd: dir.path().display().to_string(),
+                pid: None,
+                pgid: None,
+                state: model::JOB_STARTING.into(),
+                log_path: None,
+                params_json: None,
+                progress_file: None,
+                metrics_file: None,
+                expected_artifacts_json: None,
+                on_complete_prompt: None,
+                started_at: model::now(),
+            })
+            .unwrap();
+        assert!(store.set_waiting_jobs(&task.task_ref, "exe_1").unwrap());
+
+        let mut state = WatchState::default();
+        state.starting_no_pid_since.insert(
+            "job_starting_wedged".into(),
+            Instant::now() - STARTING_NO_PID_TIMEOUT - Duration::from_secs(1),
+        );
+
+        tick_with_purge(&store, &mut state, |_| Err("injected purge failure".into())).unwrap();
+
+        assert!(
+            !state.purged_adopted_sidecars,
+            "failed purge must keep the sweep pending for retry"
+        );
+        let wedged_row = store.get_job("job_starting_wedged").unwrap().unwrap();
+        assert_eq!(
+            wedged_row.state,
+            model::JOB_FAILED,
+            "sample_active must still run after a purge failure"
+        );
+        let resumed_task = store.get_task(&task.task_ref).unwrap().unwrap();
+        assert_eq!(
+            resumed_task.state,
+            model::TASK_QUEUED,
+            "resume_waiting must still run after a purge failure"
+        );
+
+        tick_with_purge(&store, &mut state, purge_adopted_sidecar_rows).unwrap();
+        assert!(
+            state.purged_adopted_sidecars,
+            "successful purge must mark the one-shot sweep done"
+        );
+    }
+
+    #[test]
+    fn purge_logs_and_continues_when_single_row_delete_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let task = queued_task(&store, &dir);
+        assert!(store.claim(&task.task_ref, "exe_1").unwrap());
+
+        let register_adopted = |job_ref: &str, command: &str| {
+            store
+                .register_job(&JobRegistration {
+                    job_ref: job_ref.into(),
+                    task_ref: task.task_ref.clone(),
+                    execution_ref: Some("exe_1".into()),
+                    name: "adopted-sidecar".into(),
+                    command: command.into(),
+                    cwd: "/tmp".into(),
+                    pid: None,
+                    pgid: None,
+                    state: model::JOB_RUNNING.into(),
+                    log_path: None,
+                    params_json: Some(r#"{"adopted":true,"source":"auto_adopt"}"#.into()),
+                    progress_file: None,
+                    metrics_file: None,
+                    expected_artifacts_json: None,
+                    on_complete_prompt: None,
+                    started_at: model::now(),
+                })
+                .unwrap();
+        };
+        register_adopted("job_auto_fail", "sccache --start-server");
+        register_adopted("job_auto_ok", "npm exec @playwright/mcp@latest");
+
+        let raw = rusqlite::Connection::open(dir.path().join("engine.sqlite3")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_auto_delete BEFORE DELETE ON task_jobs \
+             WHEN old.job_ref = 'job_auto_fail' \
+             BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
+        )
+        .unwrap();
+        drop(raw);
+
+        let result = purge_adopted_sidecar_rows(&store);
+        assert!(result.is_err(), "injected delete failure must be reported");
+        assert!(
+            store.get_job("job_auto_fail").unwrap().is_some(),
+            "failed row must remain for the next retry"
+        );
+        assert!(
+            store.get_job("job_auto_ok").unwrap().is_none(),
+            "remaining sidecar rows must still be purged after a single-row failure"
         );
     }
 }
