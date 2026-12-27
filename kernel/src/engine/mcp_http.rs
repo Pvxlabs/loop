@@ -1474,7 +1474,7 @@ fn route_request(req: HttpRequest, state: &AppState) -> HttpResponse {
 
     if req.method == "OPTIONS" {
         return match path {
-            "/" | "/robots.txt" | "/favicon.ico" | "/favicon.png" | "/icon.png" | "/apple-touch-icon.png" => {
+            "/" | "/robots.txt" | "/google5a9fbe004c858c50.html" | "/favicon.ico" | "/favicon.png" | "/icon.png" | "/apple-touch-icon.png" => {
                 HttpResponse::empty(204)
                     .with_header("Allow", "GET, HEAD, OPTIONS")
                     .with_header("Access-Control-Allow-Origin", "*")
@@ -1566,6 +1566,17 @@ fn route_request(req: HttpRequest, state: &AppState) -> HttpResponse {
             }
             HttpResponse::html(200, LOOP_ROOT_HTML.to_string())
                 .with_header("Cache-Control", "public, max-age=3600")
+        }
+        "/google5a9fbe004c858c50.html" => {
+            if !matches!(req.method.as_str(), "GET" | "HEAD") {
+                return HttpResponse::json(405, &json!({"error": "method_not_allowed"}))
+                    .with_header("Allow", "GET, HEAD, OPTIONS");
+            }
+            HttpResponse::bytes(
+                200,
+                "text/html; charset=utf-8",
+                b"google-site-verification: google5a9fbe004c858c50.html",
+            )
         }
         "/robots.txt" => {
             if !matches!(req.method.as_str(), "GET" | "HEAD") {
