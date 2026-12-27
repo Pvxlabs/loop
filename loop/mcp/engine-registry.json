@@ -1,7 +1,7 @@
 {
-  "protocol": "2025-06-18",
+  "protocol": "2025-11-25",
   "discover_protocol": "2026-07-28",
-  "server_name": "loop-engine",
+  "server_name": "loop-mcp",
   "server_version": "0.1.0",
   "instructions": "Unified multi-node LOOP MCP server controlling local and remote Loop engines across p620, imac, and air from a single MCP connection with full unsandboxed user permissions (via ~/.local/share/loop/engine-exec.sock). Every tool accepts an optional 'node' parameter ('local' default, 'p620', 'imac', 'air', 'auto', or 'all' on loop_engine_status / loop_list_tasks). When 'node' is omitted or 'auto', paths under /work/, /hot/, /cold/, /data/, or /home/pvxlabs automatically route to p620, and follow-up calls using a task_ref or exec_id automatically route to the owning node via affinity cache and peer discovery. Every task runs in an explicit absolute workspace with one of three providers: claude (native claude CLI, falling back to claude-go), agy (Antigravity CLI), or pi (pi.dev CLI). All providers use a native interactive tmux PTY by default; claude is followed through its JSONL transcript, agy through SessionStart/Stop hooks, and pi through its engine-owned session JSONL (--session-dir/--session-id). pi defaults to google-ai-ultra/gemini-4-neon and maps Loop effort to --thinking; pi is tmux-only, so execution_mode=stdio is rejected at submit time. Pass execution_mode=stdio to use the legacy headless adapter as a rollback path. Submission returns a task_ref, node, plus tmux_session/attach_command when a session exists, and attach_ready reports whether it can be attached to now. At most four tasks run concurrently per node; tasks in the same workspace are serialized. Pass parent_task_id to hand an upstream task's result into the new prompt under an [Upstream Task Context: ...] header; add continue_session=true to follow up inside the terminal parent's native session instead. AskUserQuestion / loop_ask_user parks the task at stage=WAITING_INPUT and loop_get_task returns the structured pending_question; loop_wait_task wakes immediately on that stage by default (wake_on_waiting_input=true), and loop_send_input (approved=true) delivers the operator's answer. loop_peek_pane is a read-only redacted view of the pane tail, loop_engine_status (pass node='all' for all 3 nodes) summarises concurrency, queue depth and provider availability, and loop_get_events supports tail=N plus compact=true to cut orchestrator token cost. Cancellation requires approved=true. This server never returns provider credentials or raw tool output.",
   "tools": [
@@ -11,22 +11,47 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "provider": { "type": "string", "enum": ["pi", "agy", "auto", "claude"], "description": "Execution CLI provider, or 'auto' (default) to let JEV route across L0 Pi DeepSeek V4.1 Flash -> L1 Pi Hydrogen -> L2 Pi Neon -> L3 AGY Carbon. Prioritize 'pi' for DeepSeek/Hydrogen/Neon and 'agy' for L3 Carbon (legacy 'claude' retained for compatibility)." },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "pi",
+              "agy",
+              "auto",
+              "claude"
+            ],
+            "description": "Execution CLI provider, or 'auto' (default) to let JEV route across L0 Pi DeepSeek V4.1 Flash -> L1 Pi Hydrogen -> L2 Pi Neon -> L3 AGY Carbon. Prioritize 'pi' for DeepSeek/Hydrogen/Neon and 'agy' for L3 Carbon (legacy 'claude' retained for compatibility)."
+          },
           "workspace": {
             "type": "string",
             "description": "Optional absolute path to an existing directory (repository or worktree). Omit or pass 'auto' to let Loop infer the repository from prompt and workspace memory, falling back to the node root."
           },
-          "prompt": { "type": "string", "minLength": 1, "maxLength": 200000 },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200000
+          },
           "title": {
             "type": "string",
             "maxLength": 200,
             "description": "Ultra-concise semantic title summarizing the core task intent (6-16 chars, e.g. 'Stage 4 零分配 Rust AVX2', '弹层毛玻璃统一'). Omit project/repo name prefixes (do NOT write 'orion-microfm「...」' or 'Loop ...') and never copy prompt openers like '请在 workstation-p620...'. When omitted on a new root task, loop-engine automatically generates a concise title in the background."
           },
-          "project": { "type": "string", "maxLength": 120 },
-          "model": { "type": "string", "maxLength": 120 },
+          "project": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 120
+          },
           "effort": {
             "type": "string",
-            "enum": ["low", "medium", "high", "xhigh", "max"],
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
             "description": "Optional reasoning effort level for the CLI session (--effort)."
           },
           "parent_task_id": {
@@ -36,7 +61,10 @@
           },
           "execution_mode": {
             "type": "string",
-            "enum": ["tmux", "stdio"],
+            "enum": [
+              "tmux",
+              "stdio"
+            ],
             "description": "Both providers default to tmux (native interactive PTY). Use stdio to keep the legacy headless adapter for rollback."
           },
           "tmux_tag": {
@@ -66,7 +94,11 @@
           },
           "isolation": {
             "type": "string",
-            "enum": ["auto", "worktree", "shared"],
+            "enum": [
+              "auto",
+              "worktree",
+              "shared"
+            ],
             "default": "auto",
             "description": "Workspace isolation policy: 'auto' (default) runs in the main workspace when free and automatically allocates a Git worktree on WORKSPACE_BUSY; 'worktree' always allocates a dedicated Git worktree upfront; 'shared' always queues for the main workspace."
           },
@@ -76,10 +108,17 @@
             "description": "Shorthand alias for isolation='worktree': forces immediate Git worktree isolation for this task."
           }
         },
-        "required": ["prompt"],
+        "required": [
+          "prompt"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_resolve_workspace",
@@ -87,14 +126,33 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "prompt": { "type": "string", "minLength": 1, "maxLength": 200000 },
-          "refresh": { "type": "boolean", "default": false, "description": "Rescan standard workspace roots on disk before resolving." },
-          "use_jev": { "type": "boolean", "default": true, "description": "Use fast System 1 JEV routing when exact path/name matching does not match." }
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200000
+          },
+          "refresh": {
+            "type": "boolean",
+            "default": false,
+            "description": "Rescan standard workspace roots on disk before resolving."
+          },
+          "use_jev": {
+            "type": "boolean",
+            "default": true,
+            "description": "Use fast System 1 JEV routing when exact path/name matching does not match."
+          }
         },
-        "required": ["prompt"],
+        "required": [
+          "prompt"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_list_tasks",
@@ -102,13 +160,32 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "state": { "type": "string", "enum": ["active", "recent", "all"] },
-          "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-          "offset": { "type": "integer", "minimum": 0 }
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "recent",
+              "all"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          }
         },
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_get_task",
@@ -116,12 +193,22 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "task_ref": { "type": "string", "pattern": "^tsk_[a-f0-9]{24}$" }
+          "task_ref": {
+            "type": "string",
+            "pattern": "^tsk_[a-f0-9]{24}$"
+          }
         },
-        "required": ["task_ref"],
+        "required": [
+          "task_ref"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_get_events",
@@ -129,8 +216,14 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "task_ref": { "type": "string", "pattern": "^tsk_[a-f0-9]{24}$" },
-          "after": { "type": "string", "maxLength": 64 },
+          "task_ref": {
+            "type": "string",
+            "pattern": "^tsk_[a-f0-9]{24}$"
+          },
+          "after": {
+            "type": "string",
+            "maxLength": 64
+          },
           "tail": {
             "type": "integer",
             "minimum": 1,
@@ -142,12 +235,23 @@
             "default": false,
             "description": "Omit thinking bodies and truncate oversized tool results."
           },
-          "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
         },
-        "required": ["task_ref"],
+        "required": [
+          "task_ref"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_wait_task",
@@ -155,7 +259,10 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "task_ref": { "type": "string", "pattern": "^tsk_[a-f0-9]{24}$" },
+          "task_ref": {
+            "type": "string",
+            "pattern": "^tsk_[a-f0-9]{24}$"
+          },
           "timeout_s": {
             "type": "integer",
             "minimum": 1,
@@ -176,10 +283,17 @@
             "description": "Return immediately when the task enters WAITING_INPUT; set false to wait only for a terminal state."
           }
         },
-        "required": ["task_ref"],
+        "required": [
+          "task_ref"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_cancel_task",
@@ -187,13 +301,27 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "task_ref": { "type": "string", "pattern": "^tsk_[a-f0-9]{24}$" },
-          "approved": { "type": "boolean", "const": true }
+          "task_ref": {
+            "type": "string",
+            "pattern": "^tsk_[a-f0-9]{24}$"
+          },
+          "approved": {
+            "type": "boolean",
+            "const": true
+          }
         },
-        "required": ["task_ref", "approved"],
+        "required": [
+          "task_ref",
+          "approved"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_rename_task",
@@ -201,13 +329,28 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "task_ref": { "type": "string", "pattern": "^tsk_[a-f0-9]{24}$" },
-          "title": { "type": "string", "minLength": 1, "maxLength": 200 }
+          "task_ref": {
+            "type": "string",
+            "pattern": "^tsk_[a-f0-9]{24}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
         },
-        "required": ["task_ref", "title"],
+        "required": [
+          "task_ref",
+          "title"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_ask_user",
@@ -255,7 +398,12 @@
         },
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_send_input",
@@ -263,19 +411,34 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "task_ref": { "type": "string", "pattern": "^tsk_[a-f0-9]{24}$" },
+          "task_ref": {
+            "type": "string",
+            "pattern": "^tsk_[a-f0-9]{24}$"
+          },
           "input": {
             "type": "string",
             "minLength": 1,
             "maxLength": 16384,
             "description": "Response text pasted into the pane (a newline is submitted after it)."
           },
-          "approved": { "type": "boolean", "const": true }
+          "approved": {
+            "type": "boolean",
+            "const": true
+          }
         },
-        "required": ["task_ref", "input", "approved"],
+        "required": [
+          "task_ref",
+          "input",
+          "approved"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_peek_pane",
@@ -283,7 +446,10 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "task_ref": { "type": "string", "pattern": "^tsk_[a-f0-9]{24}$" },
+          "task_ref": {
+            "type": "string",
+            "pattern": "^tsk_[a-f0-9]{24}$"
+          },
           "lines": {
             "type": "integer",
             "minimum": 1,
@@ -292,10 +458,17 @@
             "description": "Scrollback rows requested from tmux capture-pane."
           }
         },
-        "required": ["task_ref"],
+        "required": [
+          "task_ref"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_engine_status",
@@ -305,7 +478,12 @@
         "properties": {},
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_exec",
@@ -337,14 +515,23 @@
           },
           "env": {
             "type": "object",
-            "additionalProperties": { "type": "string" },
+            "additionalProperties": {
+              "type": "string"
+            },
             "description": "Optional extra environment variables passed to the command."
           }
         },
-        "required": ["command"],
+        "required": [
+          "command"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_exec_read",
@@ -377,10 +564,17 @@
             "description": "Maximum bytes to return in this read chunk."
           }
         },
-        "required": ["exec_id"],
+        "required": [
+          "exec_id"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_exec_stop",
@@ -394,14 +588,25 @@
           },
           "signal": {
             "type": "string",
-            "enum": ["SIGTERM", "SIGINT", "SIGKILL"],
+            "enum": [
+              "SIGTERM",
+              "SIGINT",
+              "SIGKILL"
+            ],
             "default": "SIGTERM"
           }
         },
-        "required": ["exec_id"],
+        "required": [
+          "exec_id"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_supervisor_triage",
@@ -413,10 +618,17 @@
             "description": "Waiting prompt text or structured task state JSON to evaluate."
           }
         },
-        "required": ["state"],
+        "required": [
+          "state"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_supervisor_run",
@@ -424,14 +636,31 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "prompt": { "type": "string", "minLength": 1, "maxLength": 65536 },
-          "cwd": { "type": "string", "description": "Optional absolute working directory." },
-          "session_id": { "type": "string", "maxLength": 128 }
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Optional absolute working directory."
+          },
+          "session_id": {
+            "type": "string",
+            "maxLength": 128
+          }
         },
-        "required": ["prompt"],
+        "required": [
+          "prompt"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_supervisor_supervise",
@@ -442,13 +671,26 @@
           "state": {
             "description": "Waiting prompt text or structured task state JSON."
           },
-          "cwd": { "type": "string", "description": "Optional absolute working directory for System 2 local inspection." },
-          "session_id": { "type": "string", "maxLength": 128 }
+          "cwd": {
+            "type": "string",
+            "description": "Optional absolute working directory for System 2 local inspection."
+          },
+          "session_id": {
+            "type": "string",
+            "maxLength": 128
+          }
         },
-        "required": ["state"],
+        "required": [
+          "state"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_supervisor_usage",
@@ -458,7 +700,12 @@
         "properties": {},
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_supervisor_route",
@@ -466,16 +713,37 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "prompt": { "type": "string", "minLength": 1, "maxLength": 200000 },
-          "workspace": { "type": "string" },
-          "project": { "type": "string" },
-          "host": { "type": "string" },
-          "opencode_rolling_remaining_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200000
+          },
+          "workspace": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "opencode_rolling_remaining_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          }
         },
-        "required": ["prompt"],
+        "required": [
+          "prompt"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_supervisor_escalate",
@@ -483,17 +751,45 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "current_provider": { "type": "string", "enum": ["pi", "agy", "claude"] },
-          "current_model": { "type": "string" },
-          "current_effort": { "type": "string" },
-          "failure_count": { "type": "integer", "minimum": 0, "maximum": 20, "default": 1 },
-          "error_summary": { "type": "string" },
-          "broad_implementation": { "type": "boolean", "default": false }
+          "current_provider": {
+            "type": "string",
+            "enum": [
+              "pi",
+              "agy",
+              "claude"
+            ]
+          },
+          "current_model": {
+            "type": "string"
+          },
+          "current_effort": {
+            "type": "string"
+          },
+          "failure_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20,
+            "default": 1
+          },
+          "error_summary": {
+            "type": "string"
+          },
+          "broad_implementation": {
+            "type": "boolean",
+            "default": false
+          }
         },
-        "required": ["current_provider"],
+        "required": [
+          "current_provider"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_memory_read",
@@ -501,14 +797,34 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "project": { "type": "string" },
-          "bucket": { "type": "string", "enum": ["decisions", "research"] },
-          "query": { "type": "string" },
-          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+          "project": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string",
+            "enum": [
+              "decisions",
+              "research"
+            ]
+          },
+          "query": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          }
         },
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_memory_write",
@@ -516,17 +832,44 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
-          "project": { "type": "string" },
-          "bucket": { "type": "string", "enum": ["decisions", "research"], "default": "decisions" },
-          "host": { "type": "string" },
-          "task_ref": { "type": "string" },
-          "sync": { "type": "boolean", "default": true }
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "project": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string",
+            "enum": [
+              "decisions",
+              "research"
+            ],
+            "default": "decisions"
+          },
+          "host": {
+            "type": "string"
+          },
+          "task_ref": {
+            "type": "string"
+          },
+          "sync": {
+            "type": "boolean",
+            "default": true
+          }
         },
-        "required": ["text"],
+        "required": [
+          "text"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_memory_sync",
@@ -534,11 +877,19 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "peer": { "type": "string", "description": "SSH host alias to sync with (defaults to p620 on macOS)." }
+          "peer": {
+            "type": "string",
+            "description": "SSH host alias to sync with (defaults to p620 on macOS)."
+          }
         },
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_memory_learn",
@@ -546,17 +897,48 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "text": { "type": "string", "maxLength": 16000, "description": "Inline text, notes, URL, or file path to learn from." },
-          "url": { "type": "string", "maxLength": 2048, "description": "Optional HTTPS URL to fetch and distill into a skill." },
-          "file_path": { "type": "string", "maxLength": 1024, "description": "Optional local file or document path to read and distill into a skill." },
-          "capsule_id": { "type": "string", "maxLength": 64, "description": "Optional target Memory Capsule slug (auto-routed when omitted)." },
-          "workspace": { "type": "string", "maxLength": 1024, "description": "Optional workspace path hint for capsule routing." },
-          "peer": { "type": "string", "description": "Optional SSH host alias to sync with after learning." },
-          "sync": { "type": "boolean", "default": true }
+          "text": {
+            "type": "string",
+            "maxLength": 16000,
+            "description": "Inline text, notes, URL, or file path to learn from."
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "Optional HTTPS URL to fetch and distill into a skill."
+          },
+          "file_path": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Optional local file or document path to read and distill into a skill."
+          },
+          "capsule_id": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Optional target Memory Capsule slug (auto-routed when omitted)."
+          },
+          "workspace": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Optional workspace path hint for capsule routing."
+          },
+          "peer": {
+            "type": "string",
+            "description": "Optional SSH host alias to sync with after learning."
+          },
+          "sync": {
+            "type": "boolean",
+            "default": true
+          }
         },
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
     },
     {
       "name": "loop_cruise_list",
@@ -572,7 +954,12 @@
         },
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     },
     {
       "name": "loop_cruise_run",
@@ -588,14 +975,45 @@
           },
           "lane": {
             "type": "string",
-            "enum": ["auto", "all", "hygiene", "rumination", "proposal"],
+            "enum": [
+              "auto",
+              "all",
+              "hygiene",
+              "rumination",
+              "proposal"
+            ],
             "description": "Optional Cruise 2.0 lane mode ('auto' runs quota-adaptive 3-lane Hygiene -> Rumination -> Proposal)."
           }
         },
-        "required": ["capsule_id"],
+        "required": [
+          "capsule_id"
+        ],
         "additionalProperties": false
       },
-      "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    }
+  ],
+  "server_title": "Loop",
+  "website_url": "https://loop-mcp.proveuxs.com",
+  "icons": [
+    {
+      "src": "https://loop-mcp.proveuxs.com/favicon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "256x256"
+      ]
+    },
+    {
+      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAABGdBTUEAALGPC/xhBQAAACBjSFJNAAB6JgAAgIQAAPoAAACA6AAAdTAAAOpgAAA6mAAAF3CculE8AAAARGVYSWZNTQAqAAAACAABh2kABAAAAAEAAAAaAAAAAAADoAEAAwAAAAEAAQAAoAIABAAAAAEAAABAoAMABAAAAAEAAABAAAAAAEZRQrAAAAGfaVRYdFhNTDpjb20uYWRvYmUueG1wAAAAAAA8eDp4bXBtZXRhIHhtbG5zOng9ImFkb2JlOm5zOm1ldGEvIiB4OnhtcHRrPSJYTVAgQ29yZSA2LjAuMCI+CiAgIDxyZGY6UkRGIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyI+CiAgICAgIDxyZGY6RGVzY3JpcHRpb24gcmRmOmFib3V0PSIiCiAgICAgICAgICAgIHhtbG5zOmV4aWY9Imh0dHA6Ly9ucy5hZG9iZS5jb20vZXhpZi8xLjAvIj4KICAgICAgICAgPGV4aWY6UGl4ZWxYRGltZW5zaW9uPjEwMjQ8L2V4aWY6UGl4ZWxYRGltZW5zaW9uPgogICAgICAgICA8ZXhpZjpQaXhlbFlEaW1lbnNpb24+MTAyNDwvZXhpZjpQaXhlbFlEaW1lbnNpb24+CiAgICAgIDwvcmRmOkRlc2NyaXB0aW9uPgogICA8L3JkZjpSREY+CjwveDp4bXBtZXRhPgpVgmNYAAAKwUlEQVR4Ae2bSW9VRxaAz3uebQYjhN0RGMVM2YWYP9BmWEMDiwC9AMQGmrAgiHYjhRAGhTYIIYEQXgGrQKsD3bDGmF8ATXaAaRAExQ5CzMIjN+ere8uuV+++5/ves1Es50h23RrOWKdOnaqyU4GCTGFIT2Hdjep/GGBK+7/6QLloCAgkFa4ECtcik60eapH4d0r1S3348MFRuVSNfd4+vbH6xxrv45daT/kGKJXg5MP/IwhOvjkbX4mnvAeUEwEJPRMOGnIL4ZMrQR1veXUb1J3PBl9XQp8TdcCOsf1uGY4Ix2h7CqWj8cPDw/L48WO5f/++PHz4UHp7f5W3b98ajGnTpkljY4M0NzfL4sWLZf78+VJWVmb6MISfrFtRLLus0urjd3jtZhscHna3QR+juLohHGl++/b/5OrVq9LZ2Sl3796Vly9fytDQkCqVqQbGKi8vl/r6evnssyWycuVKWbPmL9LS8oURIs4QxUmXiZXSmWGuMltjawjsjnPrVpmUpNPhGBQ+ffq0dHXdlNevX0tFRYVRMJ3OH3Y0LzEGGhwclBkzZsjy5a2ya9cuYxDEoj9TDlqLh8gAxRJwfSpUvrv7gRw48K1cufIfGRgYkOrqarMUiuHArPf19UllZaWsW7dWDh48JIsWLVQjYHBr9GIoWxxdoqEH2IbiynCtp+TSpX/J3r175enTp1JTU1O04r4UGOL9+/cyd+5cOX78uGzY8KVZQv4y8vGS1PP7YwIKKA8cOnRYNm/eLM+ePZPa2tpxUx7a8IAmtOEBL9tuPkr4lRrSGGAdOVQlpOaucFri6mkVjFloa/uHnDhxwrh7vjXO+mVtsyMAdmy4rsVEfmKFbTeDvF+MZVns2bNH2tv/aYxTiidkbIPGEpahapyvjrGYmcNHjhjl87k8UZ94MHv2bFm6dKksW7ZMFi5cKLNmzTLcXrx4IQ8ePJBbt27JnTt35Pnz52bdsyv4gHHghcFnzJgu+/fvD5eDPzBB3Uz40NBwUMyPWj3QNR9UVlYFtbV1QV3dtKwf2lOpdLB48ZLg+++PBnfv3gt0BkGNBfoYw1hwwM1HG97IABSjA96vW07hBoChRvtg3rymoKqqOktxjEF7TU1t8PXXe4Kenh5QDJB35OJJnwVwwIVGPh7IgCxALrr52gs2ALsGM7Vp01/NDMXNPDPT0NAY/PjjZatPwcJZRGhAC5pxvPASZEEmZMunbFwfSUdCpHAcgmmSE1RX18S6J7OFwF1dXUaHkCm4ufj4fZnjIAItaMZ5AksEWTo7b0T8MvHjlHbbom2QGD/WTxhV1NJy6tRpE9TsFmjjjUpgIvjZs2eltbVVoz1ZG3QtxPHw+6iPjtNZNbSgSQCEhwvIQIA9deqUkyWO4ru0sr91J7LkbGmJx9XLytJy56ef5MaNG2bLs2NtSbKyY8cOk7X5yvv0LA7tbp//TR1aZII7/rbDJEQW15Zkm8iEbMiYHHTC4G6ZUtofiNhv20/b1f9elTdv3mQlOmx1bG1tbW3RtsRl6ygNcN26/aYdcOvud9jHiVDzjb+3GR7wcgEvQCZkC8eP0rO04krGhuaK6/XaOM2TxHDIIVnxATfctm2bNDTMCV3fwx/RsMh2vADa8ICXD8iEbAMqI7Im4Ycoif0F13ry5GdzpPUTFOICSc769esNX1+48aojMDzgBU8XkInj9s8qY+JloAQTGwBm9+7dM+d5P1XFM5Z+sVTdc4F8MIHPFW38vqEND7JJeLqATNw1IGMhUJABHj56aM7qPgMi9bKWZbFR2h9bSt3uMqTS8PSB2ICMhYAaAMdKBr29vVnbkMUkAH4syMULA/2qV22FgLMNhoaw5ghjeKZ53r19lxX9YYb71c+qN3xz4cfRA4F222frhlCePg5R8PSB3cDeM9o+lzZttm7L6DRolbdliG4HWaUs0dhyZJDFcpmNTW8UaxTP8nH7aPOTITvOLV0c99vgqxkshOfN0bptjy3r6upimRORCUAGEtKKZWAbOae6dLw6vPxdAFQMg4wGXPywJet3kCIRKgAaGxtjlwAkHuh5ftzAF96r5+LFEkDGxKB0CzJAc3Ozudn1GXCHz2UGyQpCTBgobXjAy74buLzIBZCxEEhsAM4gi/TRgnt73/3IwrjJYWYSJyGFSBmNLddkDB7w8rNRZEI2ZETWpJDYAOy7TU3zZMmSJVm5ABGZa6zLly9PqAfgXfCAl78LkAMgGzLG5Qi5DOJsg+EQazy/1LsaqdL7eV5s/CwMTO7uz507Jz26D+OeLj7fSeq5xtEOzR7NQ+ABLx+QCdmQEVnz8QPX9hsPsJUxSyW8Zs0amT59etZuwPrDPY8dO6azY44jI0yssJZ+rnqudqIKNI+1Hzc8/LMI0R+ZkM3dInPxs+2U3DCEfBOUQ0PDmod/rs9Vy6W/v9/KO1JyW9uhFxd6jaVrNLrRhS4sXPqmHqGZfmfMyLgIR7ugBc2OjrPmRniEYfSBLMiEbMhoeI3QgXb0w3j7HfWHMcAdbAfFlFgXV/xK3+oIQq61Gc4aJRjt3LlTLyi6pBIjmF1BBQAsn9AiTt10miHmlxmnOIpbWVluaEET2v4ugwzIgkxm6Y3wcPlFpN2+qClxEIzG63l7SFasWC5r166NvZ3BPUlUNm7cKP/WWcMIZdpWKIADLjSgBU3f9aHJLRSyrFSZBlW2gkANkurvH4imJzkqgnTrel+5YoV5rooTjKhMpN6+fbt5L/zkkz8ZB6Dd9xzLmdmFFk7zyy895h2wo6PDzHwuHnPmzJFOvQ5bpIcxaBcKRRkAJpWVFXLx4iXZsmVLJHR2AoSizBCnt61bt+q93jp93V2k48ti5WT9dnd368vyFTl//rwJeLlenKCNwhcuXFAP2SD9A9wEFQ6pPscDIOC6Q746fRjhO32yPnTwYN7XYAR1n8ZaWlpkwcIFMqs+ehpT9/6/etTt27fHfBpDRWvYbw8ckO/0KX5AlUfufPKCF9efYQAGFQI8jqZ0e+Ky8uTJkx/1cXT37t265bbr8gjMvl+I3HYsBkn19WkM4KtISKfSagSRI4ePyNGjR02UjluvRZLPQLPxY9++ffLN/m8k0GvBD/wCrAuEtcT10AAWqcgSLyBi//DDRXMtPpF/INHe3i6bNm00u1EwDn/epHNnV33xpT7MaWI0aAS7rlfTX27YYCI37/i5In4SW4MLDfZ//iqEa2+Uhxc8Q0Bu+0OL/Xb1sW3Z/eoB/XYkvSWDPaVdv35dzpw5IzdvlvZHUn9ubZWvNAlatWqVkS3uHFK80BrDxtsAoTApqaqqMGd3Ivu1a9fM0xVX1q9evQoPUzq7ZsMHIfrGeDNnzjSnuhWaY6xevVr/TK5FM7y0mfVRby1eZR8z9d7xgLhtwnWPYvor9HSmIUKUjz6sPJFu/lDy0SO9ve2Vd+/eGXm4xmrQm5zmTz815/mmpiapqa7SACcyqK9Argy+AqXU0SfDAKUQGwuXLI9cnUuNfDCkNz6c50uJHfno+33mVriUbdAnmKuOQmxjRWSruUiOS3t4SpkoHxsXESeQiK6B/P44gbx/F6R14p084Hch0kcXwvl/AdYBcTFJaeW04ydv3cSAzCtElLFBIVdpFbb9k7PO9E3pGMDET2kD4LdhHmA9ePIv6dHVi04J9Mn0gMm9pDOVxwAJ9PkNMhvDM71i71wAAAAASUVORK5CYII=",
+      "mimeType": "image/png",
+      "sizes": [
+        "64x64"
+      ]
     }
   ]
 }

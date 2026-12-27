@@ -980,6 +980,37 @@ impl HttpRequest {
     }
 }
 
+const LOOP_FAVICON_PNG: &[u8] = include_bytes!("../../assets/loop-favicon.png");
+const LOOP_FAVICON_ICO: &[u8] = include_bytes!("../../assets/loop-favicon.ico");
+const LOOP_ROOT_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Loop MCP</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="256x256" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f12;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif}
+    main{display:flex;align-items:center;gap:14px;padding:20px 24px;border:1px solid #1f2933;border-radius:14px;background:#11161b}
+    img{width:40px;height:40px;border-radius:10px}
+    h1{margin:0;font-size:16px;font-weight:600}
+    p{margin:2px 0 0;color:#8b949e;font-size:13px}
+  </style>
+</head>
+<body>
+  <main>
+    <img src="/favicon.png" alt="Loop">
+    <div>
+      <h1>Loop</h1>
+      <p>Loop Model Context Protocol Endpoint</p>
+    </div>
+  </main>
+</body>
+</html>
+"#;
+
 struct HttpResponse {
     status: u16,
     content_type: Option<&'static str>,
@@ -1005,11 +1036,23 @@ impl HttpResponse {
                 ("X-Frame-Options".into(), "DENY".into()),
                 (
                     "Content-Security-Policy".into(),
-                    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'".into(),
+                    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'".into(),
                 ),
                 ("Referrer-Policy".into(), "no-referrer".into()),
             ],
             body: html.into_bytes(),
+        }
+    }
+
+    fn bytes(status: u16, content_type: &'static str, body: &[u8]) -> Self {
+        Self {
+            status,
+            content_type: Some(content_type),
+            extra_headers: vec![
+                ("Access-Control-Allow-Origin".into(), "*".into()),
+                ("Cache-Control".into(), "public, max-age=86400".into()),
+            ],
+            body: body.to_vec(),
         }
     }
 
@@ -1431,6 +1474,12 @@ fn route_request(req: HttpRequest, state: &AppState) -> HttpResponse {
 
     if req.method == "OPTIONS" {
         return match path {
+            "/" | "/robots.txt" | "/favicon.ico" | "/favicon.png" | "/icon.png" | "/apple-touch-icon.png" => {
+                HttpResponse::empty(204)
+                    .with_header("Allow", "GET, HEAD, OPTIONS")
+                    .with_header("Access-Control-Allow-Origin", "*")
+                    .with_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            }
             "/.well-known/oauth-protected-resource"
             | "/.well-known/oauth-protected-resource/mcp"
             | "/mcp/.well-known/oauth-protected-resource"
@@ -1510,6 +1559,35 @@ fn route_request(req: HttpRequest, state: &AppState) -> HttpResponse {
             }
             handle_oauth_token(&req, state)
         }
+        "/" => {
+            if !matches!(req.method.as_str(), "GET" | "HEAD") {
+                return HttpResponse::json(405, &json!({"error": "method_not_allowed"}))
+                    .with_header("Allow", "GET, HEAD, OPTIONS");
+            }
+            HttpResponse::html(200, LOOP_ROOT_HTML.to_string())
+                .with_header("Cache-Control", "public, max-age=3600")
+        }
+        "/robots.txt" => {
+            if !matches!(req.method.as_str(), "GET" | "HEAD") {
+                return HttpResponse::json(405, &json!({"error": "method_not_allowed"}))
+                    .with_header("Allow", "GET, HEAD, OPTIONS");
+            }
+            HttpResponse::bytes(200, "text/plain; charset=utf-8", b"User-agent: *\nAllow: /\n")
+        }
+        "/favicon.ico" => {
+            if !matches!(req.method.as_str(), "GET" | "HEAD") {
+                return HttpResponse::json(405, &json!({"error": "method_not_allowed"}))
+                    .with_header("Allow", "GET, HEAD, OPTIONS");
+            }
+            HttpResponse::bytes(200, "image/x-icon", LOOP_FAVICON_ICO)
+        }
+        "/favicon.png" | "/icon.png" | "/apple-touch-icon.png" => {
+            if !matches!(req.method.as_str(), "GET" | "HEAD") {
+                return HttpResponse::json(405, &json!({"error": "method_not_allowed"}))
+                    .with_header("Allow", "GET, HEAD, OPTIONS");
+            }
+            HttpResponse::bytes(200, "image/png", LOOP_FAVICON_PNG)
+        }
         "/mcp" => handle_mcp_endpoint(&req, state),
         _ => HttpResponse::json(404, &json!({"error": "not_found"})),
     }
@@ -1522,6 +1600,8 @@ fn handle_protected_resource_metadata(state: &AppState) -> HttpResponse {
         &json!({
             "resource": format!("{base}/mcp"),
             "authorization_servers": [base],
+            "resource_name": "Loop",
+            "logo_uri": format!("{base}/favicon.png"),
             "bearer_methods_supported": ["header"],
             "scopes_supported": ["mcp"],
             "issuer": base,
@@ -1546,6 +1626,7 @@ fn handle_authorization_server_metadata(state: &AppState) -> HttpResponse {
         200,
         &json!({
             "issuer": base,
+            "logo_uri": format!("{base}/favicon.png"),
             "authorization_endpoint": format!("{base}/oauth/authorize"),
             "token_endpoint": format!("{base}/oauth/token"),
             "registration_endpoint": format!("{base}/oauth/register"),
@@ -2848,7 +2929,7 @@ mod tests {
         assert_eq!(init_resp.status, 200);
         let init_json = init_resp.json();
         assert_eq!(init_json["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(init_json["result"]["serverInfo"]["name"], "loop-engine");
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "loop-mcp");
 
         let notif_resp = send_http(
             addr,

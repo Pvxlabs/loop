@@ -2417,7 +2417,10 @@ fn handle_with_mode(
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {
                         "name": registry["server_name"],
+                        "title": registry.get("server_title").cloned().unwrap_or_else(|| json!("Loop")),
                         "version": registry["server_version"],
+                        "websiteUrl": registry.get("website_url").cloned().unwrap_or_else(|| json!("https://loop-mcp.proveuxs.com")),
+                        "icons": registry.get("icons").cloned().unwrap_or_else(|| json!([])),
                     },
                     "instructions": registry["instructions"],
                 }
