@@ -29,7 +29,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
@@ -64,6 +64,7 @@ const JEV_MATCH_CONFIDENCE: f64 = 0.65;
 const HEURISTIC_MATCH_THRESHOLD: usize = 30;
 const NEW_DOMAIN_CHOICE: &str = "__new_domain__";
 const CAPSULE_TOMBSTONES_FILE: &str = ".tombstones.json";
+const MAX_CAPSULE_TOMBSTONES: usize = 256;
 
 fn is_builtin_capsule_id(slug: &str) -> bool {
     matches!(slug, "strategy-dev" | "loop-dev" | "infra-ops")
@@ -657,6 +658,7 @@ pub fn list_capsules(root: &Path) -> Result<Vec<MemoryCapsule>> {
     if !root.exists() {
         return Ok(Vec::new());
     }
+    let tombstones = load_capsule_tombstones_unlocked(root);
     let mut items = Vec::new();
     let entries = fs::read_dir(root).map_err(|e| format!("CAPSULE_DIR_READ:{e}"))?;
     for entry in entries.flatten() {
@@ -681,7 +683,7 @@ pub fn list_capsules(root: &Path) -> Result<Vec<MemoryCapsule>> {
             continue;
         }
         cap.id = sanitize_capsule_slug(&cap.id);
-        if cap.id.is_empty() {
+        if cap.id.is_empty() || is_capsule_suppressed_by_tombstones(&cap, &tombstones) {
             continue;
         }
         items.push(cap);
@@ -861,6 +863,11 @@ pub fn upsert_capsule(root: &Path, input: MemoryCapsule) -> Result<MemoryCapsule
     } else {
         Vec::new()
     };
+    let updated_at = next_capsule_updated_at_unlocked(
+        root,
+        &slug,
+        existing.as_ref().map(|c| c.updated_at.as_str()),
+    );
     let mut capsule = MemoryCapsule {
         id: slug,
         name,
@@ -874,7 +881,7 @@ pub fn upsert_capsule(root: &Path, input: MemoryCapsule) -> Result<MemoryCapsule
         routing_hint: input.routing_hint.trim().to_owned(),
         keywords: clean_capsule_list(input.keywords, None),
         use_count,
-        updated_at: model::now(),
+        updated_at,
         preference_signals: CapsulePreferences {
             liked: clean_capsule_list(
                 input.preference_signals.liked,
@@ -896,7 +903,7 @@ pub fn upsert_capsule(root: &Path, input: MemoryCapsule) -> Result<MemoryCapsule
 }
 
 /// Delete a non-builtin Memory Capsule `<id>.json` from disk and record an LWW tombstone
-/// in `<root>/.tombstones.json` so cross-host sync never resurrects older copies.
+/// in `<root>/.tombstones.json` so cross-host sync never resurrects older copies or ledgers.
 pub fn delete_capsule(root: &Path, id: &str) -> Result<()> {
     let slug = sanitize_capsule_slug(id);
     if slug.is_empty() {
@@ -904,32 +911,337 @@ pub fn delete_capsule(root: &Path, id: &str) -> Result<()> {
     }
     let _lock = acquire_capsule_write_lock(root)?;
     let _ = ensure_builtin_capsules_unlocked(root)?;
-    let Some(existing) = load_capsule_unlocked(root, &slug)? else {
+    let Some(mut existing) = load_capsule_raw_unlocked(root, &slug)? else {
         return Err("CAPSULE_NOT_FOUND".into());
     };
-    if existing.origin == CapsuleOrigin::Builtin {
+    existing.id = slug.clone();
+    if existing.origin == CapsuleOrigin::Builtin || is_builtin_capsule_id(&slug) {
         return Err("CAPSULE_BUILTIN_PROTECTED".into());
     }
-    let path = capsule_file_path(root, &slug);
-    if path.is_file() {
-        fs::remove_file(&path).map_err(|e| format!("CAPSULE_DELETE:{e}"))?;
-    }
     let mut tombstones = load_capsule_tombstones_unlocked(root);
-    let deleted_at = model::now();
+    let prev_tomb = tombstones.get(&slug).cloned();
+    let ledger_floor = max_local_ledger_updated_at_for_slug_unlocked(root, &slug);
+    let floor = max_timestamp_str(
+        [
+            Some(existing.updated_at.as_str()),
+            prev_tomb.as_deref(),
+            ledger_floor.as_deref(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    let deleted_at = monotonic_now_after(floor);
     tombstones
-        .entry(slug)
+        .entry(slug.clone())
         .and_modify(|prev| {
-            if deleted_at.as_str() > prev.as_str() {
+            if should_replace_tombstone_ts(&deleted_at, prev) {
                 *prev = deleted_at.clone();
             }
         })
         .or_insert(deleted_at);
+    prune_excess_tombstones(&mut tombstones, Some(&slug));
+    // Persist `.tombstones.json` BEFORE deleting ledger/capsule files so any mid-delete crash
+    // or IO error self-heals under tombstone suppression instead of leaving a resurrection window.
     save_capsule_tombstones_unlocked(root, &tombstones)?;
+    remove_capsule_ledger_files_unlocked(root, &slug)?;
+    let path = capsule_file_path(root, &slug);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("CAPSULE_DELETE:{e}")),
+    }
     Ok(())
+}
+
+const MAX_RFC3339_TIMESTAMP_NANOS: &str = "9999-12-31T23:59:59.999999999Z";
+
+fn is_plausible_timestamp_str(s: &str) -> bool {
+    let trimmed = s.trim();
+    DateTime::parse_from_rfc3339(trimmed).is_ok()
+        || (trimmed.len() >= 4
+            && trimmed.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+            && trimmed <= MAX_RFC3339_TIMESTAMP_NANOS)
+}
+
+fn compare_capsule_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
+    let ta = a.trim();
+    let tb = b.trim();
+    match (
+        is_plausible_timestamp_str(ta),
+        is_plausible_timestamp_str(tb),
+    ) {
+        (true, true) => crate::engine::memory::compare_timestamps(ta, tb),
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => ta.cmp(tb),
+    }
+}
+
+fn is_timestamp_at_or_before(ts: &str, cutoff: &str) -> bool {
+    compare_capsule_timestamps(ts, cutoff) != std::cmp::Ordering::Greater
+}
+
+fn should_replace_tombstone_ts(candidate: &str, existing: &str) -> bool {
+    let cand = candidate.trim();
+    let prev = existing.trim();
+    match compare_capsule_timestamps(cand, prev) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => cand > prev,
+    }
+}
+
+fn max_timestamp_str<'a>(candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut best: Option<&'a str> = None;
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        best = Some(match best {
+            None => trimmed,
+            Some(prev) => {
+                if should_replace_tombstone_ts(trimmed, prev) {
+                    trimmed
+                } else {
+                    prev
+                }
+            }
+        });
+    }
+    best
+}
+
+fn advance_non_rfc3339_floor(floor: &str) -> String {
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(floor, fmt) {
+            let cand = (ndt.and_utc() + chrono::Duration::milliseconds(1))
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            if cand.as_str() > floor {
+                return cand;
+            }
+        }
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(floor, "%Y-%m-%d")
+        && let Some(ndt) = nd.and_hms_milli_opt(0, 0, 0, 1)
+    {
+        let cand = ndt.and_utc().to_rfc3339_opts(SecondsFormat::Millis, true);
+        if cand.as_str() > floor {
+            return cand;
+        }
+    }
+    if floor.len() >= 4
+        && floor.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && let Ok(year) = floor[..4].parse::<i32>()
+        && year < 9999
+        && let Some(nd) = chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+        && let Some(ndt) = nd.and_hms_milli_opt(0, 0, 0, 0)
+    {
+        let cand = ndt.and_utc().to_rfc3339_opts(SecondsFormat::Millis, true);
+        if cand.as_str() > floor {
+            return cand;
+        }
+    }
+    for fallback in ["9999-12-31T23:59:59.999Z", MAX_RFC3339_TIMESTAMP_NANOS] {
+        if fallback > floor {
+            return fallback.to_owned();
+        }
+    }
+    model::now()
+}
+
+fn monotonic_now_after(floor_ts: Option<&str>) -> String {
+    let now = model::now();
+    let Some(raw_floor) = floor_ts else {
+        return now;
+    };
+    let floor = raw_floor.trim();
+    if floor.is_empty() {
+        return now;
+    }
+    if let (Ok(now_dt), Ok(floor_dt)) = (
+        DateTime::parse_from_rfc3339(&now),
+        DateTime::parse_from_rfc3339(floor),
+    ) {
+        if now_dt <= floor_dt {
+            let stepped = (floor_dt.with_timezone(&Utc) + chrono::Duration::milliseconds(1))
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            if DateTime::parse_from_rfc3339(&stepped).is_ok_and(|dt| dt > floor_dt) {
+                return stepped;
+            }
+            return (floor_dt.with_timezone(&Utc) + chrono::Duration::nanoseconds(1))
+                .to_rfc3339_opts(SecondsFormat::Nanos, true);
+        }
+        return now;
+    }
+    if !is_plausible_timestamp_str(floor) || now.as_str() > floor {
+        return now;
+    }
+    advance_non_rfc3339_floor(floor)
+}
+
+fn is_capsule_suppressed_by_tombstones(
+    cap: &MemoryCapsule,
+    tombstones: &BTreeMap<String, String>,
+) -> bool {
+    if cap.origin == CapsuleOrigin::Builtin || is_builtin_capsule_id(&cap.id) {
+        return false;
+    }
+    tombstones
+        .get(&cap.id)
+        .is_some_and(|deleted_at| is_timestamp_at_or_before(&cap.updated_at, deleted_at))
+}
+
+fn has_live_capsule_file_with_tombstones(
+    root: &Path,
+    slug: &str,
+    tombstones: &BTreeMap<String, String>,
+) -> bool {
+    if is_builtin_capsule_id(slug) {
+        return true;
+    }
+    load_capsule_raw_unlocked(root, slug)
+        .ok()
+        .flatten()
+        .is_some_and(|mut cap| {
+            cap.id = slug.to_owned();
+            !is_capsule_suppressed_by_tombstones(&cap, tombstones)
+        })
+}
+
+fn is_ledger_suppressed_by_tombstones(
+    root: &Path,
+    slug: &str,
+    ledger_updated_at: &str,
+    tombstones: &BTreeMap<String, String>,
+) -> bool {
+    let Some(tombstone_ts) = tombstones.get(slug) else {
+        return false;
+    };
+    !has_live_capsule_file_with_tombstones(root, slug, tombstones)
+        || is_timestamp_at_or_before(ledger_updated_at, tombstone_ts)
+}
+
+fn should_remove_ledger_file_for_tombstone(
+    path: &Path,
+    tombstone_ts: &str,
+    has_live_capsule: bool,
+) -> Result<bool> {
+    if !has_live_capsule {
+        return Ok(true);
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("CAPSULE_LEDGER_READ:{e}")),
+    };
+    match serde_json::from_str::<CapsuleLedger>(&raw) {
+        Ok(parsed) => Ok(is_timestamp_at_or_before(&parsed.updated_at, tombstone_ts)),
+        Err(_) => Ok(true),
+    }
+}
+
+fn remove_suppressed_ledger_files_for_slug_unlocked(
+    root: &Path,
+    slug: &str,
+    tombstone_ts: &str,
+    has_live_capsule: bool,
+) -> Result<()> {
+    let expected_name = format!("{slug}.json");
+    let canonical_path = ledger_file_path(root, slug);
+    if canonical_path.is_file()
+        && should_remove_ledger_file_for_tombstone(&canonical_path, tombstone_ts, has_live_capsule)?
+    {
+        match fs::remove_file(&canonical_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("CAPSULE_LEDGER_DELETE:{e}")),
+        }
+    }
+    let ledgers_dir = root.join("ledgers");
+    let entries = match fs::read_dir(&ledgers_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("CAPSULE_LEDGER_DIR_READ:{e}")),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && name.eq_ignore_ascii_case(&expected_name)
+            && should_remove_ledger_file_for_tombstone(&path, tombstone_ts, has_live_capsule)?
+        {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("CAPSULE_LEDGER_DELETE:{e}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_capsule_ledger_files_unlocked(root: &Path, slug: &str) -> Result<()> {
+    remove_suppressed_ledger_files_for_slug_unlocked(root, slug, "", false)
+}
+
+fn max_local_ledger_updated_at_for_slug_unlocked(root: &Path, slug: &str) -> Option<String> {
+    let mut timestamps = Vec::new();
+    let canonical_path = ledger_file_path(root, slug);
+    if let Ok(raw) = fs::read_to_string(&canonical_path)
+        && let Ok(parsed) = serde_json::from_str::<CapsuleLedger>(&raw)
+        && !parsed.updated_at.trim().is_empty()
+    {
+        timestamps.push(parsed.updated_at);
+    }
+    let expected_name = format!("{slug}.json");
+    let ledgers_dir = root.join("ledgers");
+    if let Ok(entries) = fs::read_dir(&ledgers_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && name.eq_ignore_ascii_case(&expected_name)
+                && let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(parsed) = serde_json::from_str::<CapsuleLedger>(&raw)
+                && !parsed.updated_at.trim().is_empty()
+            {
+                timestamps.push(parsed.updated_at);
+            }
+        }
+    }
+    max_timestamp_str(timestamps.iter().map(String::as_str)).map(str::to_owned)
 }
 
 fn tombstones_file_path(root: &Path) -> PathBuf {
     root.join(CAPSULE_TOMBSTONES_FILE)
+}
+
+fn prune_excess_tombstones(
+    tombstones: &mut BTreeMap<String, String>,
+    protected_slug: Option<&str>,
+) {
+    if tombstones.len() <= MAX_CAPSULE_TOMBSTONES {
+        return;
+    }
+    let excess = tombstones.len() - MAX_CAPSULE_TOMBSTONES;
+    let mut ranked: Vec<(String, String)> = tombstones
+        .iter()
+        .filter(|(slug, _)| Some(slug.as_str()) != protected_slug)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    ranked.sort_by(|a, b| {
+        compare_capsule_timestamps(&a.1, &b.1)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (old_slug, _) in ranked.into_iter().take(excess) {
+        tombstones.remove(&old_slug);
+    }
 }
 
 fn sanitize_tombstones_map(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -946,12 +1258,13 @@ fn sanitize_tombstones_map(raw: &BTreeMap<String, String>) -> BTreeMap<String, S
         }
         out.entry(clean_slug)
             .and_modify(|existing: &mut String| {
-                if clean_ts > existing.as_str() {
+                if should_replace_tombstone_ts(clean_ts, existing) {
                     *existing = clean_ts.to_owned();
                 }
             })
             .or_insert_with(|| clean_ts.to_owned());
     }
+    prune_excess_tombstones(&mut out, None);
     out
 }
 
@@ -985,7 +1298,7 @@ pub fn load_capsule(root: &Path, id: &str) -> Result<Option<MemoryCapsule>> {
     load_capsule_unlocked(root, id)
 }
 
-fn load_capsule_unlocked(root: &Path, id: &str) -> Result<Option<MemoryCapsule>> {
+fn load_capsule_raw_unlocked(root: &Path, id: &str) -> Result<Option<MemoryCapsule>> {
     let slug = sanitize_capsule_slug(id);
     if slug.is_empty() {
         return Ok(None);
@@ -996,9 +1309,40 @@ fn load_capsule_unlocked(root: &Path, id: &str) -> Result<Option<MemoryCapsule>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("CAPSULE_READ:{e}")),
     };
-    let cap: MemoryCapsule =
+    let mut cap: MemoryCapsule =
         serde_json::from_str(&raw).map_err(|e| format!("CAPSULE_DECODE:{e}"))?;
+    cap.id = slug;
     Ok(Some(cap))
+}
+
+fn load_capsule_unlocked(root: &Path, id: &str) -> Result<Option<MemoryCapsule>> {
+    let Some(cap) = load_capsule_raw_unlocked(root, id)? else {
+        return Ok(None);
+    };
+    if cap.origin != CapsuleOrigin::Builtin && !is_builtin_capsule_id(&cap.id) {
+        let tombstones = load_capsule_tombstones_unlocked(root);
+        if is_capsule_suppressed_by_tombstones(&cap, &tombstones) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cap))
+}
+
+fn next_capsule_updated_at_unlocked(
+    root: &Path,
+    slug: &str,
+    existing_updated_at: Option<&str>,
+) -> String {
+    let tombstones = load_capsule_tombstones_unlocked(root);
+    let floor = max_timestamp_str(
+        [
+            existing_updated_at,
+            tombstones.get(slug).map(String::as_str),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    monotonic_now_after(floor)
 }
 
 pub fn save_capsule(root: &Path, capsule: &MemoryCapsule) -> Result<PathBuf> {
@@ -1013,20 +1357,32 @@ fn save_capsule_unlocked(root: &Path, capsule: &MemoryCapsule) -> Result<PathBuf
     }
     let mut normalized = capsule.clone();
     normalized.id = slug.clone();
-    if normalized.updated_at.trim().is_empty() {
-        normalized.updated_at = model::now();
+    let mut tombstones = load_capsule_tombstones_unlocked(root);
+    let is_builtin = normalized.origin == CapsuleOrigin::Builtin || is_builtin_capsule_id(&slug);
+    if is_builtin {
+        if normalized.updated_at.trim().is_empty() {
+            normalized.updated_at = model::now();
+        }
+    } else {
+        let tomb_floor = tombstones.get(&slug).map(String::as_str);
+        if normalized.updated_at.trim().is_empty()
+            || tomb_floor.is_some_and(|t| is_timestamp_at_or_before(&normalized.updated_at, t))
+        {
+            normalized.updated_at = monotonic_now_after(tomb_floor);
+        }
     }
     let path = capsule_file_path(root, &slug);
     let json =
         serde_json::to_string_pretty(&normalized).map_err(|e| format!("CAPSULE_ENCODE:{e}"))?;
     write_atomic(&path, &format!("{json}\n"))?;
-    let mut tombstones = load_capsule_tombstones_unlocked(root);
-    if let Some(deleted_at) = tombstones.get(&slug)
-        && (normalized.origin == CapsuleOrigin::Builtin
-            || normalized.updated_at.as_str() > deleted_at.as_str())
-    {
-        tombstones.remove(&slug);
-        save_capsule_tombstones_unlocked(root, &tombstones)?;
+    if is_builtin {
+        if tombstones.remove(&slug).is_some() {
+            save_capsule_tombstones_unlocked(root, &tombstones)?;
+        }
+    } else if let Some(deleted_at) = tombstones.get(&slug) {
+        // Keep `deleted_at` in `.tombstones.json` as a persistent lower-bound watermark for `slug`
+        // so stale pre-deletion ledgers on remote hubs never flow back onto recreated capsules.
+        remove_suppressed_ledger_files_for_slug_unlocked(root, &slug, deleted_at, true)?;
     }
     Ok(path)
 }
@@ -1050,7 +1406,7 @@ fn sort_capsules(items: &mut Vec<MemoryCapsule>) {
         ob.cmp(&oa)
             .then_with(|| builtin_rank(&a.id).cmp(&builtin_rank(&b.id)))
             .then_with(|| b.use_count.cmp(&a.use_count))
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| compare_capsule_timestamps(&b.updated_at, &a.updated_at))
             .then_with(|| a.id.cmp(&b.id))
     });
 }
@@ -1274,7 +1630,8 @@ fn bump_capsule_usage(capsules_root: &Path, fallback: MemoryCapsule) -> Result<M
     let _lock = acquire_capsule_write_lock(capsules_root)?;
     let mut cap = load_capsule_unlocked(capsules_root, &fallback.id)?.unwrap_or(fallback);
     cap.use_count = cap.use_count.saturating_add(1);
-    cap.updated_at = model::now();
+    cap.updated_at =
+        next_capsule_updated_at_unlocked(capsules_root, &cap.id, Some(&cap.updated_at));
     save_capsule_unlocked(capsules_root, &cap)?;
     Ok(cap)
 }
@@ -1574,12 +1931,17 @@ fn incubate_capsule(
             .cloned()
     {
         concurrent.use_count = concurrent.use_count.saturating_add(1);
-        concurrent.updated_at = model::now();
+        concurrent.updated_at = next_capsule_updated_at_unlocked(
+            capsules_root,
+            &concurrent.id,
+            Some(&concurrent.updated_at),
+        );
         save_capsule_unlocked(capsules_root, &concurrent)?;
         return Ok(concurrent);
     }
 
-    let capsule = build_incubated_capsule_candidate(&existing, prompt, workspace);
+    let mut capsule = build_incubated_capsule_candidate(&existing, prompt, workspace);
+    capsule.updated_at = next_capsule_updated_at_unlocked(capsules_root, &capsule.id, None);
     save_capsule_unlocked(capsules_root, &capsule)?;
     Ok(capsule)
 }
@@ -2056,7 +2418,22 @@ pub fn extract_prompt_path_candidates(prompt: &str) -> Vec<String> {
         c.is_whitespace()
             || matches!(
                 c,
-                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '，' | '。' | '：' | '、'
+                '`' | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '，'
+                    | '。'
+                    | '：'
+                    | '、'
             )
     }) {
         let cleaned = raw.trim_matches(|c: char| matches!(c, ':' | '.'));
@@ -2097,11 +2474,9 @@ pub fn any_path_glob_matches(
             candidates.push(ws.to_string_lossy().into_owned());
         }
     }
-    patterns.iter().any(|pat| {
-        candidates
-            .iter()
-            .any(|cand| path_glob_matches(pat, cand))
-    })
+    patterns
+        .iter()
+        .any(|pat| candidates.iter().any(|cand| path_glob_matches(pat, cand)))
 }
 
 /// Render `[Active Memory Capsule]` in V2 progressive-disclosure mode:
@@ -2117,7 +2492,13 @@ pub fn render_capsule_v2_for_prompt(
     prompt: &str,
 ) -> CapsuleV2Render {
     render_capsule_v2_for_prompt_with_provider(
-        capsules_root, capsule, current_workspace, known_workspaces, current_workspace_has_facts, prompt, None,
+        capsules_root,
+        capsule,
+        current_workspace,
+        known_workspaces,
+        current_workspace_has_facts,
+        prompt,
+        None,
     )
 }
 
@@ -2406,7 +2787,10 @@ fn infer_legacy_skill_scope(title: &str) -> (bool, Vec<String>) {
         );
     }
     if title.contains("/cold") || title.contains("/hot") {
-        return (false, vec!["scripts/**".to_owned(), "**/steward*".to_owned()]);
+        return (
+            false,
+            vec!["scripts/**".to_owned(), "**/steward*".to_owned()],
+        );
     }
     (false, Vec::new())
 }
@@ -2522,7 +2906,10 @@ pub fn select_skills_for_prompt(capsule: &MemoryCapsule, prompt: &str) -> Vec<Ca
 
 /// Prune skills that have `hits == 0` (and non-positive utility, non-`always_on`) and have been
 /// unused for more than `SKILL_DECAY_DAYS` days.
-pub fn prune_stale_skills(skills: Vec<CapsuleSkill>, now: DateTime<Utc>) -> (Vec<CapsuleSkill>, usize) {
+pub fn prune_stale_skills(
+    skills: Vec<CapsuleSkill>,
+    now: DateTime<Utc>,
+) -> (Vec<CapsuleSkill>, usize) {
     let mut kept = Vec::with_capacity(skills.len());
     let mut pruned = 0usize;
     for skill in skills {
@@ -2555,7 +2942,7 @@ pub fn record_skill_hits(root: &Path, capsule_id: &str, skill_ids: &[String]) ->
     if cap.learned_skills.is_empty() && !cap.skills_and_runbooks.is_empty() {
         cap.learned_skills = cap.effective_skills();
     }
-    let now = model::now();
+    let now = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     let mut touched = false;
     for skill in &mut cap.learned_skills {
         if wanted.contains(skill.id.as_str()) {
@@ -2590,7 +2977,7 @@ pub fn settle_skill_outcomes(
     if cap.learned_skills.is_empty() && !cap.skills_and_runbooks.is_empty() {
         cap.learned_skills = cap.effective_skills();
     }
-    let now = model::now();
+    let now = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     let mut touched = false;
     for skill in &mut cap.learned_skills {
         if wanted.contains(skill.id.as_str()) {
@@ -2654,6 +3041,7 @@ pub fn collect_local_capsule_ledgers(root: &Path) -> BTreeMap<String, String> {
     let Ok(entries) = fs::read_dir(&dir) else {
         return out;
     };
+    let tombstones = load_capsule_tombstones_unlocked(root);
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -2665,9 +3053,17 @@ pub fn collect_local_capsule_ledgers(root: &Path) -> BTreeMap<String, String> {
         if !is_safe_capsule_filename(name) {
             continue;
         }
+        let stem = name.trim_end_matches(".json");
+        let slug = sanitize_capsule_slug(stem);
+        if slug.is_empty() || slug == "none" || slug == "auto" || slug != stem {
+            continue;
+        }
         if let Ok(raw) = fs::read_to_string(&path)
-            && serde_json::from_str::<CapsuleLedger>(&raw).is_ok()
+            && let Ok(parsed) = serde_json::from_str::<CapsuleLedger>(&raw)
         {
+            if is_ledger_suppressed_by_tombstones(root, &slug, &parsed.updated_at, &tombstones) {
+                continue;
+            }
             out.insert(name.to_owned(), raw);
         }
     }
@@ -2680,32 +3076,55 @@ pub fn merge_capsule_ledger_map_locked(
     incoming: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
     let _lock = acquire_capsule_write_lock(root)?;
+    let tombstones = load_capsule_tombstones_unlocked(root);
+    for (tomb_slug, tomb_ts) in &tombstones {
+        let has_live = has_live_capsule_file_with_tombstones(root, tomb_slug, &tombstones);
+        remove_suppressed_ledger_files_for_slug_unlocked(root, tomb_slug, tomb_ts, has_live)?;
+    }
     let mut merged = collect_local_capsule_ledgers(root);
     let ledgers_dir = root.join("ledgers");
     if !incoming.is_empty() {
         fs::create_dir_all(&ledgers_dir).map_err(|e| format!("CAPSULE_LEDGER_DIR:{e}"))?;
     }
     for (filename, remote_raw) in incoming {
-        if !is_safe_capsule_filename(filename) {
-            continue;
+        let lowered_filename = filename.trim().to_ascii_lowercase();
+        if !is_safe_capsule_filename(&lowered_filename) {
+            return Err(format!("CAPSULE_LEDGER_FILENAME_INVALID:{filename}"));
         }
-        let Ok(remote_ledger) = serde_json::from_str::<CapsuleLedger>(remote_raw) else {
-            continue;
-        };
-        let slug = sanitize_capsule_slug(filename.trim_end_matches(".json"));
+        let slug = sanitize_capsule_slug(lowered_filename.trim_end_matches(".json"));
         if slug.is_empty() || slug == "none" || slug == "auto" {
-            continue;
+            return Err(format!("CAPSULE_LEDGER_ID_INVALID:{filename}"));
         }
+        let canonical_key = format!("{slug}.json");
+        let remote_ledger = serde_json::from_str::<CapsuleLedger>(remote_raw)
+            .map_err(|e| format!("CAPSULE_LEDGER_DECODE:{filename}:{e}"))?;
         let keep_ts = remote_ledger.updated_at.trim().to_owned();
+        if let Some(tombstone_ts) = tombstones.get(&slug) {
+            let has_live = has_live_capsule_file_with_tombstones(root, &slug, &tombstones);
+            if !has_live || is_timestamp_at_or_before(&keep_ts, tombstone_ts) {
+                remove_suppressed_ledger_files_for_slug_unlocked(
+                    root,
+                    &slug,
+                    tombstone_ts,
+                    has_live,
+                )?;
+                if !has_live {
+                    merged.remove(&canonical_key);
+                    if filename != &canonical_key {
+                        merged.remove(filename);
+                    }
+                }
+                continue;
+            }
+        }
         let normalized_remote = sanitize_capsule_ledger(&slug, remote_ledger, keep_ts);
-        let Ok(remote_encoded) = serde_json::to_string_pretty(&normalized_remote) else {
-            continue;
-        };
+        let remote_encoded = serde_json::to_string_pretty(&normalized_remote)
+            .map_err(|e| format!("CAPSULE_LEDGER_ENCODE:{filename}:{e}"))?;
         let should_take_remote = match merged
-            .get(filename)
+            .get(&canonical_key)
             .and_then(|raw| serde_json::from_str::<CapsuleLedger>(raw).ok())
         {
-            Some(local_ledger) => match crate::engine::memory::compare_timestamps(
+            Some(local_ledger) => match compare_capsule_timestamps(
                 &normalized_remote.updated_at,
                 &local_ledger.updated_at,
             ) {
@@ -2724,11 +3143,14 @@ pub fn merge_capsule_ledger_map_locked(
             },
             None => true,
         };
-        if should_take_remote
-            && let Ok(saved) = persist_capsule_ledger_unlocked(root, &slug, normalized_remote)
-            && let Ok(encoded) = serde_json::to_string_pretty(&saved)
-        {
-            merged.insert(filename.clone(), encoded);
+        if should_take_remote {
+            let saved = persist_capsule_ledger_unlocked(root, &slug, normalized_remote)?;
+            let encoded = serde_json::to_string_pretty(&saved)
+                .map_err(|e| format!("CAPSULE_LEDGER_ENCODE:{filename}:{e}"))?;
+            if filename != &canonical_key {
+                merged.remove(filename);
+            }
+            merged.insert(canonical_key, encoded);
         }
     }
     Ok(merged)
@@ -2740,6 +3162,12 @@ pub fn load_capsule_ledger(root: &Path, capsule_id: &str) -> Result<Option<Capsu
     if slug.is_empty() || slug == "none" || slug == "auto" {
         return Ok(None);
     }
+    let tombstones = load_capsule_tombstones_unlocked(root);
+    if tombstones.contains_key(&slug)
+        && !has_live_capsule_file_with_tombstones(root, &slug, &tombstones)
+    {
+        return Ok(None);
+    }
     let path = ledger_file_path(root, &slug);
     let raw = match fs::read_to_string(&path) {
         Ok(r) => r,
@@ -2748,6 +3176,9 @@ pub fn load_capsule_ledger(root: &Path, capsule_id: &str) -> Result<Option<Capsu
     };
     let parsed: CapsuleLedger =
         serde_json::from_str(&raw).map_err(|e| format!("CAPSULE_LEDGER_DECODE:{e}"))?;
+    if is_ledger_suppressed_by_tombstones(root, &slug, &parsed.updated_at, &tombstones) {
+        return Ok(None);
+    }
     Ok(Some(parsed))
 }
 
@@ -2805,6 +3236,25 @@ fn persist_capsule_ledger_unlocked(
     let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("CAPSULE_LEDGER_ENCODE:{e}"))?;
     write_atomic(&path, &format!("{json}\n"))?;
+    if let (Some(expected_name), Some(parent), Ok(target_meta)) = (
+        path.file_name().and_then(|n| n.to_str()),
+        path.parent(),
+        fs::metadata(&path),
+    ) && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            if let Some(actual_name) = entry.file_name().to_str()
+                && actual_name != expected_name
+                && actual_name.eq_ignore_ascii_case(expected_name)
+                && let Ok(entry_meta) = entry.metadata()
+                && entry_meta.dev() == target_meta.dev()
+                && entry_meta.ino() == target_meta.ino()
+            {
+                let _ = fs::rename(entry.path(), &path);
+                break;
+            }
+        }
+    }
     Ok(normalized)
 }
 
@@ -2813,7 +3263,19 @@ fn upsert_capsule_ledger_unlocked(
     slug: &str,
     input: CapsuleLedger,
 ) -> Result<CapsuleLedger> {
-    let normalized = sanitize_capsule_ledger(slug, input, model::now());
+    let tombstones = load_capsule_tombstones_unlocked(root);
+    let existing_ledger_ts = max_local_ledger_updated_at_for_slug_unlocked(root, slug)
+        .filter(|ts| !is_ledger_suppressed_by_tombstones(root, slug, ts, &tombstones));
+    let floor = max_timestamp_str(
+        [
+            tombstones.get(slug).map(String::as_str),
+            existing_ledger_ts.as_deref(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    let updated_at = monotonic_now_after(floor);
+    let normalized = sanitize_capsule_ledger(slug, input, updated_at);
     persist_capsule_ledger_unlocked(root, slug, normalized)
 }
 
@@ -2900,7 +3362,7 @@ pub fn replace_capsule_skills(
         .ok_or_else(|| format!("CAPSULE_NOT_FOUND:{capsule_id}"))?;
     cap.learned_skills = normalize_skill_list(skills);
     cap.sync_legacy_skills_from_learned();
-    cap.updated_at = model::now();
+    cap.updated_at = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     save_capsule_unlocked(root, &cap)?;
     Ok(cap)
 }
@@ -2961,7 +3423,7 @@ pub fn commit_learned_capsule_skills(
 
     cap.learned_skills = normalized_skills;
     cap.sync_legacy_skills_from_learned();
-    cap.updated_at = model::now();
+    cap.updated_at = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     save_capsule_unlocked(root, &cap)?;
     Ok(cap)
 }
@@ -2989,7 +3451,7 @@ pub fn delete_capsule_skill(
         return Err(format!("SKILL_NOT_FOUND:{target}"));
     }
     cap.sync_legacy_skills_from_learned();
-    cap.updated_at = model::now();
+    cap.updated_at = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     save_capsule_unlocked(root, &cap)?;
     Ok(cap)
 }
@@ -3105,7 +3567,7 @@ pub fn upsert_external_source(
     } else {
         cap.external_sources.push(norm);
     }
-    cap.updated_at = model::now();
+    cap.updated_at = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     save_capsule_unlocked(root, &cap)?;
     Ok(cap)
 }
@@ -3133,7 +3595,7 @@ pub fn remove_external_source(
     if cap.external_sources.len() == before {
         return Err(format!("EXTERNAL_SOURCE_NOT_FOUND:{target}"));
     }
-    cap.updated_at = model::now();
+    cap.updated_at = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     save_capsule_unlocked(root, &cap)?;
     Ok(cap)
 }
@@ -3164,7 +3626,7 @@ pub fn toggle_external_source(
         return Err(format!("EXTERNAL_SOURCE_NOT_FOUND:{target}"));
     };
     item.enabled = enabled.unwrap_or(!item.enabled);
-    cap.updated_at = model::now();
+    cap.updated_at = next_capsule_updated_at_unlocked(root, &cap.id, Some(&cap.updated_at));
     save_capsule_unlocked(root, &cap)?;
     Ok(cap)
 }
@@ -3225,6 +3687,7 @@ pub fn collect_local_capsules(root: &Path) -> BTreeMap<String, String> {
     let Ok(entries) = fs::read_dir(root) else {
         return out;
     };
+    let tombstones = load_capsule_tombstones_unlocked(root);
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -3234,6 +3697,14 @@ pub fn collect_local_capsules(root: &Path) -> BTreeMap<String, String> {
             && !name.starts_with('.')
             && let Ok(content) = fs::read_to_string(&path)
         {
+            if !tombstones.is_empty()
+                && let Ok(mut cap) = serde_json::from_str::<MemoryCapsule>(&content)
+            {
+                cap.id = sanitize_capsule_slug(name.trim_end_matches(".json"));
+                if is_capsule_suppressed_by_tombstones(&cap, &tombstones) {
+                    continue;
+                }
+            }
             out.insert(name.to_owned(), content);
         }
     }
@@ -3262,7 +3733,8 @@ pub fn record_preference_signal(
         &mut capsule.preference_signals.disliked
     };
     push_dedup_preference(list, clean);
-    capsule.updated_at = model::now();
+    capsule.updated_at =
+        next_capsule_updated_at_unlocked(root, &capsule.id, Some(&capsule.updated_at));
     save_capsule_unlocked(root, &capsule)?;
     Ok(capsule)
 }
@@ -3354,36 +3826,46 @@ fn merge_learned_skills(primary: &[CapsuleSkill], secondary: &[CapsuleSkill]) ->
     merged
 }
 
+fn merge_capsule_structs(l: MemoryCapsule, r: MemoryCapsule) -> MemoryCapsule {
+    let take_remote = match compare_capsule_timestamps(&r.updated_at, &l.updated_at) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            let l_json = serde_json::to_string(&l).unwrap_or_default();
+            let r_json = serde_json::to_string(&r).unwrap_or_default();
+            r_json > l_json
+        }
+    };
+    let (mut winner, loser) = if take_remote {
+        (r.clone(), &l)
+    } else {
+        (l.clone(), &r)
+    };
+    winner.use_count = l.use_count.max(r.use_count);
+    winner.preference_signals.liked = merge_preference_lists(
+        &winner.preference_signals.liked,
+        &loser.preference_signals.liked,
+    );
+    winner.preference_signals.disliked = merge_preference_lists(
+        &winner.preference_signals.disliked,
+        &loser.preference_signals.disliked,
+    );
+    if winner.external_sources.is_empty() && !loser.external_sources.is_empty() {
+        winner.external_sources = loser.external_sources.clone();
+    }
+    if !winner.learned_skills.is_empty() || !loser.learned_skills.is_empty() {
+        winner.learned_skills = merge_learned_skills(&winner.learned_skills, &loser.learned_skills);
+        winner.sync_legacy_skills_from_learned();
+    }
+    winner
+}
+
 /// Merge two capsule versions using `updated_at` LWW and max `use_count`.
 pub fn merge_capsule_documents(local_raw: &str, remote_raw: &str) -> Option<MemoryCapsule> {
     let local = serde_json::from_str::<MemoryCapsule>(local_raw).ok();
     let remote = serde_json::from_str::<MemoryCapsule>(remote_raw).ok();
     match (local, remote) {
-        (Some(l), Some(r)) => {
-            let (mut winner, loser) = if r.updated_at > l.updated_at {
-                (r.clone(), &l)
-            } else {
-                (l.clone(), &r)
-            };
-            winner.use_count = l.use_count.max(r.use_count);
-            winner.preference_signals.liked = merge_preference_lists(
-                &winner.preference_signals.liked,
-                &loser.preference_signals.liked,
-            );
-            winner.preference_signals.disliked = merge_preference_lists(
-                &winner.preference_signals.disliked,
-                &loser.preference_signals.disliked,
-            );
-            if winner.external_sources.is_empty() && !loser.external_sources.is_empty() {
-                winner.external_sources = loser.external_sources.clone();
-            }
-            if !winner.learned_skills.is_empty() || !loser.learned_skills.is_empty() {
-                winner.learned_skills =
-                    merge_learned_skills(&winner.learned_skills, &loser.learned_skills);
-                winner.sync_legacy_skills_from_learned();
-            }
-            Some(winner)
-        }
+        (Some(l), Some(r)) => Some(merge_capsule_structs(l, r)),
         (Some(l), None) => Some(l),
         (None, Some(r)) => Some(r),
         (None, None) => None,
@@ -3438,7 +3920,9 @@ pub fn merge_capsule_map_locked(
 /// For non-builtin capsules:
 /// - If `cap.updated_at <= deleted_at`, the capsule is suppressed from the merged map and
 ///   physically deleted from `root` if present.
-/// - If `cap.updated_at > deleted_at`, the newer capsule wins and the stale tombstone is removed.
+/// - If `cap.updated_at > deleted_at`, the newer capsule wins while `deleted_at` is retained in
+///   `merged_tombstones` (capped at `MAX_CAPSULE_TOMBSTONES` oldest-evicted entries) as a
+///   persistent lower-bound watermark so pre-deletion ledgers never flow back onto recreated capsules.
 /// Builtin capsules (`origin == Builtin`) are never suppressed by tombstones.
 pub fn merge_capsule_map_with_tombstones_locked(
     root: &Path,
@@ -3453,7 +3937,7 @@ pub fn merge_capsule_map_with_tombstones_locked(
         merged_tombstones
             .entry(slug)
             .and_modify(|existing| {
-                if ts.as_str() > existing.as_str() {
+                if should_replace_tombstone_ts(&ts, existing) {
                     *existing = ts.clone();
                 }
             })
@@ -3476,32 +3960,50 @@ pub fn merge_capsule_map_with_tombstones_locked(
     for name in all_names {
         let local_raw = disk_map.remove(&name).unwrap_or_default();
         let remote_raw = incoming.get(&name).map(String::as_str).unwrap_or("");
-        let merged_cap = if local_raw.is_empty() {
-            serde_json::from_str::<MemoryCapsule>(remote_raw).ok()
-        } else if remote_raw.is_empty() {
-            serde_json::from_str::<MemoryCapsule>(&local_raw).ok()
+        let stem = &name[..name.len() - 5];
+        let deleted_at = merged_tombstones.get(stem).map(String::as_str);
+
+        let filter_live = |mut cap: MemoryCapsule| -> Option<MemoryCapsule> {
+            cap.id = stem.to_owned();
+            if cap.origin == CapsuleOrigin::Builtin || is_builtin_capsule_id(stem) {
+                return Some(cap);
+            }
+            if let Some(tomb_ts) = deleted_at
+                && is_timestamp_at_or_before(&cap.updated_at, tomb_ts)
+            {
+                return None;
+            }
+            Some(cap)
+        };
+
+        let local_cap = if local_raw.is_empty() {
+            None
         } else {
-            merge_capsule_documents(&local_raw, remote_raw)
+            serde_json::from_str::<MemoryCapsule>(&local_raw)
+                .ok()
+                .and_then(&filter_live)
+        };
+        let remote_cap = if remote_raw.is_empty() {
+            None
+        } else {
+            serde_json::from_str::<MemoryCapsule>(remote_raw)
+                .ok()
+                .and_then(&filter_live)
+        };
+
+        let merged_cap = match (local_cap, remote_cap) {
+            (Some(l), Some(r)) => Some(merge_capsule_structs(l, r)),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
         };
         let Some(mut cap) = merged_cap else {
             continue;
         };
-        let stem = &name[..name.len() - 5];
         cap.id = stem.to_owned();
 
-        if cap.origin == CapsuleOrigin::Builtin {
+        if cap.origin == CapsuleOrigin::Builtin || is_builtin_capsule_id(stem) {
             merged_tombstones.remove(stem);
-        } else if let Some(deleted_at) = merged_tombstones.get(stem) {
-            if cap.updated_at.as_str() <= deleted_at.as_str() {
-                let local_path = root.join(&name);
-                if local_path.is_file() {
-                    fs::remove_file(&local_path)
-                        .map_err(|e| format!("CAPSULE_TOMBSTONE_DELETE:{e}"))?;
-                }
-                continue;
-            } else {
-                merged_tombstones.remove(stem);
-            }
         }
 
         let serialized = serde_json::to_string_pretty(&cap)
@@ -3513,6 +4015,23 @@ pub fn merge_capsule_map_with_tombstones_locked(
         merged_map.insert(name, serialized);
     }
 
+    for (tomb_slug, deleted_at) in &merged_tombstones {
+        let cap_filename = format!("{tomb_slug}.json");
+        let has_live = merged_map.contains_key(&cap_filename);
+        if !has_live {
+            let local_path = root.join(&cap_filename);
+            if local_path.is_file() {
+                match fs::remove_file(&local_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("CAPSULE_TOMBSTONE_DELETE:{e}")),
+                }
+            }
+        }
+        remove_suppressed_ledger_files_for_slug_unlocked(root, tomb_slug, deleted_at, has_live)?;
+    }
+
+    prune_excess_tombstones(&mut merged_tombstones, None);
     if merged_tombstones != local_tombstones {
         save_capsule_tombstones_unlocked(root, &merged_tombstones)?;
     }
@@ -4226,18 +4745,35 @@ mod tests {
         assert!(merged_builtin.contains_key("loop-dev.json"));
         assert!(!cleaned_tombstones.contains_key("loop-dev"));
 
-        // 4. Explicit save with a strictly newer `updated_at` clears the old tombstone.
+        // 4. Explicit save with a strictly newer `updated_at` keeps the recreated capsule live
+        //    while retaining `deleted_at` in `.tombstones.json` as a persistent ledger watermark.
         let mut recreated = old_cap.clone();
         recreated.description = "Recreated newer version".to_owned();
         recreated.updated_at = "2099-01-01T00:00:00Z".to_owned();
         save_capsule(&root, &recreated).unwrap();
         assert!(root.join("temp-domain.json").is_file());
-        assert!(!load_capsule_tombstones(&root).contains_key("temp-domain"));
+        assert_eq!(
+            load_capsule(&root, "temp-domain")
+                .unwrap()
+                .expect("recreated capsule must load")
+                .description,
+            "Recreated newer version"
+        );
+        assert!(
+            list_capsules(&root)
+                .unwrap()
+                .iter()
+                .any(|c| c.id == "temp-domain")
+        );
+        assert_eq!(
+            load_capsule_tombstones(&root).get("temp-domain"),
+            Some(&deleted_at)
+        );
 
-        // 5. Subsequent merge with a peer still holding the old tombstone keeps the newer capsule
-        //    and removes the stale tombstone from merged tombstones.
+        // 5. Subsequent merge with a peer holding the tombstone keeps the newer capsule AND
+        //    preserves the tombstone watermark in merged tombstones.
         let mut stale_remote_tombstones = BTreeMap::new();
-        stale_remote_tombstones.insert("temp-domain".to_owned(), deleted_at);
+        stale_remote_tombstones.insert("temp-domain".to_owned(), deleted_at.clone());
         let (final_caps, final_tombstones) = merge_capsule_map_with_tombstones_locked(
             &root,
             &BTreeMap::new(),
@@ -4245,7 +4781,7 @@ mod tests {
         )
         .unwrap();
         assert!(final_caps.contains_key("temp-domain.json"));
-        assert!(!final_tombstones.contains_key("temp-domain"));
+        assert_eq!(final_tombstones.get("temp-domain"), Some(&deleted_at));
     }
 
     #[test]
@@ -4401,10 +4937,27 @@ mod tests {
             true,
             "优化 kernel/src/engine/store.rs 的事务锁",
         );
-        assert!(backend_render.inlined_skill_ids.contains(&"adr-core".to_owned()));
-        assert!(backend_render.inlined_skill_ids.contains(&"sql-wal".to_owned()));
-        assert!(!backend_render.inlined_skill_ids.contains(&"ui-linear".to_owned()));
-        assert!(backend_render.deferred_skills.iter().any(|s| s.id == "ui-linear"));
+        assert!(
+            backend_render
+                .inlined_skill_ids
+                .contains(&"adr-core".to_owned())
+        );
+        assert!(
+            backend_render
+                .inlined_skill_ids
+                .contains(&"sql-wal".to_owned())
+        );
+        assert!(
+            !backend_render
+                .inlined_skill_ids
+                .contains(&"ui-linear".to_owned())
+        );
+        assert!(
+            backend_render
+                .deferred_skills
+                .iter()
+                .any(|s| s.id == "ui-linear")
+        );
         assert!(backend_render.block.contains("Active Ledger:"));
         assert!(backend_render.block.contains("记忆胶囊 V2 渐进式披露"));
         let listed = list_capsules(&cap_root).unwrap();
@@ -4417,8 +4970,618 @@ mod tests {
         assert_eq!(expanded.id, "ui-linear");
         settle_skill_outcomes(&cap_root, "loop-dev", &["ui-linear".to_owned()], 2).unwrap();
         let reloaded = load_capsule(&cap_root, "loop-dev").unwrap().unwrap();
-        let ui_sk = reloaded.learned_skills.iter().find(|s| s.id == "ui-linear").unwrap();
+        let ui_sk = reloaded
+            .learned_skills
+            .iter()
+            .find(|s| s.id == "ui-linear")
+            .unwrap();
         assert_eq!(ui_sk.hits, 1);
         assert_eq!(ui_sk.utility_score, 2);
+    }
+
+    #[test]
+    fn capsule_ledger_collect_and_merge_skip_invalid_exports_and_canonicalize_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("capsules");
+        let ledgers_dir = cap_root.join("ledgers");
+        fs::create_dir_all(&ledgers_dir).unwrap();
+
+        let mk_ledger = |id: &str, goal: &str, ts: &str| {
+            serde_json::to_string(&CapsuleLedger {
+                capsule_id: id.to_owned(),
+                active_goal: goal.to_owned(),
+                verified_artifacts: vec!["capsules.rs".to_owned()],
+                open_blockers: Vec::new(),
+                next_step: None,
+                last_task_ref: Some("tsk_test".to_owned()),
+                updated_at: ts.to_owned(),
+            })
+            .unwrap()
+        };
+
+        // Seed stray legacy `auto.json`, `none.json`, non-canonical uppercase `Legacy-Upper.json`,
+        // and canonical `loop-dev.json`.
+        fs::write(
+            ledgers_dir.join("auto.json"),
+            mk_ledger("auto", "legacy auto", "2026-12-20T00:00:00Z"),
+        )
+        .unwrap();
+        fs::write(
+            ledgers_dir.join("none.json"),
+            mk_ledger("none", "legacy none", "2026-12-20T00:00:00Z"),
+        )
+        .unwrap();
+        fs::write(
+            ledgers_dir.join("Legacy-Upper.json"),
+            mk_ledger("Legacy-Upper", "legacy uppercase", "2026-12-20T00:00:00Z"),
+        )
+        .unwrap();
+        fs::write(
+            ledgers_dir.join("loop-dev.json"),
+            mk_ledger("loop-dev", "canonical local", "2026-12-21T00:00:00Z"),
+        )
+        .unwrap();
+
+        // 1. Export must exclude `auto.json`, `none.json`, and non-canonical `Legacy-Upper.json`.
+        let exported = collect_local_capsule_ledgers(&cap_root);
+        assert_eq!(
+            exported.keys().cloned().collect::<Vec<_>>(),
+            vec!["loop-dev.json".to_owned()]
+        );
+
+        // 2. Merging uppercase incoming filenames converges both disk files and returned keys to `<slug>.json`.
+        let mut incoming = BTreeMap::new();
+        incoming.insert(
+            "Legacy-Upper.json".to_owned(),
+            mk_ledger(
+                "Legacy-Upper",
+                "remote canonicalized",
+                "2026-12-22T00:00:00Z",
+            ),
+        );
+        incoming.insert(
+            "Strategy-Dev.json".to_owned(),
+            mk_ledger("Strategy-Dev", "remote strategy", "2026-12-23T00:00:00Z"),
+        );
+        let merged = merge_capsule_ledger_map_locked(&cap_root, &incoming).unwrap();
+        assert_eq!(
+            merged.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "legacy-upper.json".to_owned(),
+                "loop-dev.json".to_owned(),
+                "strategy-dev.json".to_owned(),
+            ]
+        );
+        assert!(!merged.contains_key("Legacy-Upper.json"));
+        assert!(!merged.contains_key("Strategy-Dev.json"));
+        assert_eq!(
+            load_capsule_ledger(&cap_root, "legacy-upper")
+                .unwrap()
+                .unwrap()
+                .active_goal,
+            "remote canonicalized"
+        );
+        assert_eq!(
+            collect_local_capsule_ledgers(&cap_root)
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                "legacy-upper.json".to_owned(),
+                "loop-dev.json".to_owned(),
+                "strategy-dev.json".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_capsule_cleans_ledger_and_tombstone_suppresses_orphan_and_sync_resurrection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("capsules");
+        ensure_builtin_capsules(&cap_root).unwrap();
+
+        let mk_custom_capsule = |id: &str, name: &str| MemoryCapsule {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            icon: "sparkles".to_owned(),
+            origin: CapsuleOrigin::Custom,
+            description: format!("{name} desc"),
+            repos: Vec::new(),
+            memory_projects: vec![id.to_owned()],
+            mcps: Vec::new(),
+            skills_and_runbooks: Vec::new(),
+            routing_hint: String::new(),
+            keywords: Vec::new(),
+            use_count: 1,
+            updated_at: String::new(),
+            preference_signals: CapsulePreferences::default(),
+            external_sources: Vec::new(),
+            learned_skills: Vec::new(),
+        };
+
+        // 1. `delete_capsule` removes both `<slug>.json` and `ledgers/<slug>.json`
+        //    (including APFS / mixed-case same-directory variants).
+        upsert_capsule(&cap_root, mk_custom_capsule("alpha-lab", "Alpha Lab")).unwrap();
+        let old_alpha_ledger = upsert_capsule_ledger(
+            &cap_root,
+            CapsuleLedger {
+                capsule_id: "alpha-lab".to_owned(),
+                active_goal: "旧目标：删除前遗留".to_owned(),
+                verified_artifacts: vec!["old_artifact.rs".to_owned()],
+                open_blockers: vec!["tsk_old: 旧阻塞".to_owned()],
+                next_step: Some("旧下一步".to_owned()),
+                last_task_ref: Some("tsk_old".to_owned()),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(cap_root.join("ledgers/alpha-lab.json").is_file());
+        let old_alpha_ledger_raw = serde_json::to_string(&old_alpha_ledger).unwrap();
+
+        upsert_capsule(&cap_root, mk_custom_capsule("case-cap", "Case Cap")).unwrap();
+        fs::create_dir_all(cap_root.join("ledgers")).unwrap();
+        fs::write(
+            cap_root.join("ledgers/Case-Cap.json"),
+            serde_json::to_string(&CapsuleLedger {
+                capsule_id: "case-cap".to_owned(),
+                active_goal: "大小写变体台账".to_owned(),
+                verified_artifacts: Vec::new(),
+                open_blockers: Vec::new(),
+                next_step: None,
+                last_task_ref: None,
+                updated_at: "2026-12-20T00:00:00Z".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        delete_capsule(&cap_root, "case-cap").unwrap();
+        assert!(!cap_root.join("case-cap.json").exists());
+        assert!(!cap_root.join("ledgers/case-cap.json").exists());
+        assert!(!cap_root.join("ledgers/Case-Cap.json").exists());
+        assert!(
+            load_capsule_ledger(&cap_root, "case-cap")
+                .unwrap()
+                .is_none()
+        );
+
+        delete_capsule(&cap_root, "alpha-lab").unwrap();
+        assert!(!cap_root.join("alpha-lab.json").exists());
+        assert!(!cap_root.join("ledgers/alpha-lab.json").exists());
+        let tombstones = load_capsule_tombstones(&cap_root);
+        let alpha_tombstone = tombstones
+            .get("alpha-lab")
+            .expect("alpha-lab tombstone must exist")
+            .clone();
+        assert!(
+            load_capsule_ledger(&cap_root, "alpha-lab")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!collect_local_capsule_ledgers(&cap_root).contains_key("alpha-lab.json"));
+
+        // 2. If a pre-upgrade orphan `ledgers/alpha-lab.json` remains on disk or arrives via
+        //    cross-host sync (`remote_ledger.updated_at <= tombstone_ts`), `.tombstones.json`
+        //    suppresses `load_capsule_ledger` & `collect_local_capsule_ledgers`, and
+        //    `merge_capsule_ledger_map_locked` silently ignores remote & purges local orphan.
+        fs::write(
+            cap_root.join("ledgers/alpha-lab.json"),
+            &old_alpha_ledger_raw,
+        )
+        .unwrap();
+        assert!(
+            load_capsule_ledger(&cap_root, "alpha-lab")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!collect_local_capsule_ledgers(&cap_root).contains_key("alpha-lab.json"));
+
+        let mut remote_incoming = BTreeMap::new();
+        remote_incoming.insert("alpha-lab.json".to_owned(), old_alpha_ledger_raw.clone());
+        remote_incoming.insert("Alpha-Lab.json".to_owned(), old_alpha_ledger_raw.clone());
+        remote_incoming.insert(
+            "loop-dev.json".to_owned(),
+            serde_json::to_string(&CapsuleLedger {
+                capsule_id: "loop-dev".to_owned(),
+                active_goal: "主线任务".to_owned(),
+                verified_artifacts: Vec::new(),
+                open_blockers: Vec::new(),
+                next_step: None,
+                last_task_ref: None,
+                updated_at: "2026-12-24T00:00:00Z".to_owned(),
+            })
+            .unwrap(),
+        );
+        let merged = merge_capsule_ledger_map_locked(&cap_root, &remote_incoming).unwrap();
+        assert!(!merged.contains_key("alpha-lab.json"));
+        assert!(!merged.contains_key("Alpha-Lab.json"));
+        assert!(merged.contains_key("loop-dev.json"));
+        assert!(!cap_root.join("ledgers/alpha-lab.json").exists());
+        assert!(
+            load_capsule_ledger(&cap_root, "alpha-lab")
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Recreating a same-name capsule never resurrects old `active_goal` / `open_blockers`:
+        //    (a) Even if an old orphan file (`updated_at <= tombstone_ts`) sat on disk before recreate:
+        fs::write(
+            cap_root.join("ledgers/alpha-lab.json"),
+            &old_alpha_ledger_raw,
+        )
+        .unwrap();
+        let recreated_alpha =
+            upsert_capsule(&cap_root, mk_custom_capsule("alpha-lab", "Alpha Recreated")).unwrap();
+        assert_eq!(recreated_alpha.id, "alpha-lab");
+        assert!(
+            load_capsule_ledger(&cap_root, "alpha-lab")
+                .unwrap()
+                .is_none()
+        );
+
+        //    (b) Even when `<slug>.json` coexists with `.tombstones.json` (`tombstone_ts`),
+        //        any ledger with `updated_at <= tombstone_ts` stays suppressed while a fresh
+        //        post-recreate ledger (`updated_at > tombstone_ts`) works normally.
+        let mut pinned_tombstones = load_capsule_tombstones(&cap_root);
+        pinned_tombstones.insert("alpha-lab".to_owned(), alpha_tombstone.clone());
+        save_capsule_tombstones_unlocked(&cap_root, &pinned_tombstones).unwrap();
+        fs::write(
+            cap_root.join("ledgers/alpha-lab.json"),
+            &old_alpha_ledger_raw,
+        )
+        .unwrap();
+        assert!(
+            load_capsule_ledger(&cap_root, "alpha-lab")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!collect_local_capsule_ledgers(&cap_root).contains_key("alpha-lab.json"));
+
+        let fresh_ledger = upsert_capsule_ledger(
+            &cap_root,
+            CapsuleLedger {
+                capsule_id: "alpha-lab".to_owned(),
+                active_goal: "新目标：重建后全新台账".to_owned(),
+                verified_artifacts: vec!["new_artifact.rs".to_owned()],
+                open_blockers: Vec::new(),
+                next_step: Some("跑通 check.sh".to_owned()),
+                last_task_ref: Some("tsk_new".to_owned()),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(!is_timestamp_at_or_before(
+            &fresh_ledger.updated_at,
+            &alpha_tombstone
+        ));
+        let loaded_fresh = load_capsule_ledger(&cap_root, "alpha-lab")
+            .unwrap()
+            .expect("post-recreate ledger with updated_at > tombstone_ts must load");
+        assert_eq!(loaded_fresh.active_goal, "新目标：重建后全新台账");
+        assert!(loaded_fresh.open_blockers.is_empty());
+        assert!(collect_local_capsule_ledgers(&cap_root).contains_key("alpha-lab.json"));
+
+        // Stale remote sync (`updated_at <= tombstone_ts`) must NOT overwrite or drop the fresh ledger.
+        let mut stale_sync = BTreeMap::new();
+        stale_sync.insert("alpha-lab.json".to_owned(), old_alpha_ledger_raw);
+        let merged_after_recreate =
+            merge_capsule_ledger_map_locked(&cap_root, &stale_sync).unwrap();
+        assert!(merged_after_recreate.contains_key("alpha-lab.json"));
+        assert_eq!(
+            load_capsule_ledger(&cap_root, "alpha-lab")
+                .unwrap()
+                .unwrap()
+                .active_goal,
+            "新目标：重建后全新台账"
+        );
+    }
+
+    #[test]
+    fn delete_and_immediate_recreate_before_sync_blocks_hub_stale_ledger_backflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_a = dir.path().join("node_a/capsules");
+        let hub_b = dir.path().join("hub_b/capsules");
+        ensure_builtin_capsules(&node_a).unwrap();
+        ensure_builtin_capsules(&hub_b).unwrap();
+
+        let mk_capsule = |desc: &str| MemoryCapsule {
+            id: "quant-x".to_owned(),
+            name: "Quant X".to_owned(),
+            icon: "sparkles".to_owned(),
+            origin: CapsuleOrigin::Custom,
+            description: desc.to_owned(),
+            repos: Vec::new(),
+            memory_projects: vec!["quant-x".to_owned()],
+            mcps: Vec::new(),
+            skills_and_runbooks: Vec::new(),
+            routing_hint: String::new(),
+            keywords: Vec::new(),
+            use_count: 1,
+            updated_at: String::new(),
+            preference_signals: CapsulePreferences::default(),
+            external_sources: Vec::new(),
+            learned_skills: Vec::new(),
+        };
+
+        // Seed initial capsule X and ledger (T0) identically onto Node A (`imac`) and Hub B (`p620`).
+        let mut initial_cap = mk_capsule("T0 pre-delete capsule");
+        initial_cap.use_count = 42;
+        initial_cap.preference_signals.liked = vec!["stale pre-delete pref".to_owned()];
+        initial_cap.updated_at = "2026-12-20T00:00:00.000Z".to_owned();
+        save_capsule(&node_a, &initial_cap).unwrap();
+        save_capsule(&hub_b, &initial_cap).unwrap();
+
+        let stale_ledger = CapsuleLedger {
+            capsule_id: "quant-x".to_owned(),
+            active_goal: "旧 active_goal：T0 删除前遗留目标".to_owned(),
+            verified_artifacts: vec!["old_t0.rs".to_owned()],
+            open_blockers: vec!["tsk_t0: 旧阻塞".to_owned()],
+            next_step: Some("旧下一步".to_owned()),
+            last_task_ref: Some("tsk_t0".to_owned()),
+            updated_at: "2026-12-20T00:05:00.000Z".to_owned(),
+        };
+        let stale_ledger_json = serde_json::to_string_pretty(&stale_ledger).unwrap();
+        fs::create_dir_all(node_a.join("ledgers")).unwrap();
+        fs::create_dir_all(hub_b.join("ledgers")).unwrap();
+        fs::write(node_a.join("ledgers/quant-x.json"), &stale_ledger_json).unwrap();
+        fs::write(hub_b.join("ledgers/quant-x.json"), &stale_ledger_json).unwrap();
+
+        // Node A deletes X (recording tombstone T1 > T0) and IMMEDIATELY recreates X (T2 > T1)
+        // offline BEFORE any sync with Hub B has occurred.
+        delete_capsule(&node_a, "quant-x").unwrap();
+        let t1 = load_capsule_tombstones(&node_a)
+            .get("quant-x")
+            .expect("tombstone T1 must exist after delete")
+            .clone();
+        assert!(!is_timestamp_at_or_before(&t1, &stale_ledger.updated_at));
+
+        let recreated_on_a = upsert_capsule(&node_a, mk_capsule("T2 freshly recreated")).unwrap();
+        assert!(!is_timestamp_at_or_before(&recreated_on_a.updated_at, &t1));
+        assert_eq!(
+            load_capsule_tombstones(&node_a).get("quant-x"),
+            Some(&t1),
+            "recreating capsule must retain T1 tombstone watermark"
+        );
+        assert!(load_capsule_ledger(&node_a, "quant-x").unwrap().is_none());
+
+        // Even if Hub B's raw pre-sync ledger snapshot (T0 < T1) arrives at Node A first,
+        // Node A's retained T1 watermark suppresses T0 rather than accepting `None => true`.
+        let hub_b_pre_sync_ledgers = collect_local_capsule_ledgers(&hub_b);
+        assert!(hub_b_pre_sync_ledgers.contains_key("quant-x.json"));
+        let early_ledger_merge_on_a =
+            merge_capsule_ledger_map_locked(&node_a, &hub_b_pre_sync_ledgers).unwrap();
+        assert!(!early_ledger_merge_on_a.contains_key("quant-x.json"));
+        assert!(load_capsule_ledger(&node_a, "quant-x").unwrap().is_none());
+
+        // Execute full bidirectional capsule + tombstone + ledger sync between Node A and Hub B.
+        let a_caps = collect_local_capsules(&node_a);
+        let a_tombs = load_capsule_tombstones(&node_a);
+        let a_ledgers = collect_local_capsule_ledgers(&node_a);
+        assert!(a_caps.contains_key("quant-x.json"));
+        assert_eq!(a_tombs.get("quant-x"), Some(&t1));
+        assert!(!a_ledgers.contains_key("quant-x.json"));
+
+        let (hub_merged_caps, hub_merged_tombs) =
+            merge_capsule_map_with_tombstones_locked(&hub_b, &a_caps, &a_tombs).unwrap();
+        let hub_merged_ledgers = merge_capsule_ledger_map_locked(&hub_b, &a_ledgers).unwrap();
+
+        let (a_final_caps, a_final_tombs) =
+            merge_capsule_map_with_tombstones_locked(&node_a, &hub_merged_caps, &hub_merged_tombs)
+                .unwrap();
+        let a_final_ledgers =
+            merge_capsule_ledger_map_locked(&node_a, &hub_merged_ledgers).unwrap();
+
+        // Verify Hub B's stale T0 ledger was suppressed & purged on Hub B and NEVER flowed back to Node A.
+        assert!(!hub_merged_ledgers.contains_key("quant-x.json"));
+        assert!(!a_final_ledgers.contains_key("quant-x.json"));
+        assert!(!hub_b.join("ledgers/quant-x.json").exists());
+        assert!(!node_a.join("ledgers/quant-x.json").exists());
+        assert!(load_capsule_ledger(&hub_b, "quant-x").unwrap().is_none());
+        assert!(load_capsule_ledger(&node_a, "quant-x").unwrap().is_none());
+        assert_eq!(hub_merged_tombs.get("quant-x"), Some(&t1));
+        assert_eq!(a_final_tombs.get("quant-x"), Some(&t1));
+        assert!(a_final_caps.contains_key("quant-x.json"));
+
+        // Verify pre-deletion capsule attributes (old use_count=42 / liked preferences) did not leak into T2.
+        let hub_recreated = load_capsule(&hub_b, "quant-x").unwrap().unwrap();
+        assert_eq!(hub_recreated.description, "T2 freshly recreated");
+        assert_eq!(hub_recreated.use_count, 1);
+        assert!(hub_recreated.preference_signals.liked.is_empty());
+    }
+
+    #[test]
+    fn future_tombstone_clock_skew_preserves_recreated_capsule_and_ledger_across_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_a = dir.path().join("node_a/capsules");
+        let hub_b = dir.path().join("hub_b/capsules");
+        ensure_builtin_capsules(&node_a).unwrap();
+        ensure_builtin_capsules(&hub_b).unwrap();
+
+        // 1. If a capsule/ledger from a fast-clock peer has future `updated_at > Utc::now()`,
+        //    `delete_capsule` advances `deleted_at` strictly beyond both `existing.updated_at`
+        //    and `ledger.updated_at` so remote copies cannot resurrect.
+        let future_existing = MemoryCapsule {
+            id: "skew-cap".to_owned(),
+            name: "Skew Cap".to_owned(),
+            icon: "sparkles".to_owned(),
+            origin: CapsuleOrigin::Custom,
+            description: "Future peer copy".to_owned(),
+            repos: Vec::new(),
+            memory_projects: vec!["skew-cap".to_owned()],
+            mcps: Vec::new(),
+            skills_and_runbooks: Vec::new(),
+            routing_hint: String::new(),
+            keywords: Vec::new(),
+            use_count: 1,
+            updated_at: "2099-05-01T00:00:00.000Z".to_owned(),
+            preference_signals: CapsulePreferences::default(),
+            external_sources: Vec::new(),
+            learned_skills: Vec::new(),
+        };
+        save_capsule(&node_a, &future_existing).unwrap();
+        save_capsule(&hub_b, &future_existing).unwrap();
+        fs::create_dir_all(node_a.join("ledgers")).unwrap();
+        fs::write(
+            node_a.join("ledgers/skew-cap.json"),
+            serde_json::to_string(&CapsuleLedger {
+                capsule_id: "skew-cap".to_owned(),
+                active_goal: "远端快时钟旧台账".to_owned(),
+                verified_artifacts: Vec::new(),
+                open_blockers: Vec::new(),
+                next_step: None,
+                last_task_ref: None,
+                updated_at: "2099-05-01T00:00:00.500Z".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        delete_capsule(&node_a, "skew-cap").unwrap();
+        let del_ts = load_capsule_tombstones(&node_a)
+            .get("skew-cap")
+            .expect("tombstone must exist")
+            .clone();
+        assert!(!is_timestamp_at_or_before(
+            &del_ts,
+            "2099-05-01T00:00:00.500Z"
+        ));
+        let (post_del_hub_caps, _) = merge_capsule_map_with_tombstones_locked(
+            &hub_b,
+            &collect_local_capsules(&node_a),
+            &load_capsule_tombstones(&node_a),
+        )
+        .unwrap();
+        assert!(!post_del_hub_caps.contains_key("skew-cap.json"));
+        assert!(load_capsule(&hub_b, "skew-cap").unwrap().is_none());
+
+        // 2. Seed an even further-future tombstone (`tombstone_ts > Utc::now()`) on both nodes,
+        //    then recreate `skew-cap` and write a new ledger on Node A.
+        let future_tombstone = "2099-10-01T12:00:00.000Z".to_owned();
+        let mut seeded_tombs = BTreeMap::new();
+        seeded_tombs.insert("skew-cap".to_owned(), future_tombstone.clone());
+        save_capsule_tombstones_unlocked(&node_a, &seeded_tombs).unwrap();
+        save_capsule_tombstones_unlocked(&hub_b, &seeded_tombs).unwrap();
+
+        let recreated = upsert_capsule(
+            &node_a,
+            MemoryCapsule {
+                id: "skew-cap".to_owned(),
+                name: "Skew Cap Recreated".to_owned(),
+                icon: "sparkles".to_owned(),
+                origin: CapsuleOrigin::Custom,
+                description: "Recreated under clock skew".to_owned(),
+                repos: Vec::new(),
+                memory_projects: vec!["skew-cap".to_owned()],
+                mcps: Vec::new(),
+                skills_and_runbooks: Vec::new(),
+                routing_hint: String::new(),
+                keywords: Vec::new(),
+                use_count: 1,
+                updated_at: String::new(),
+                preference_signals: CapsulePreferences::default(),
+                external_sources: Vec::new(),
+                learned_skills: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(DateTime::parse_from_rfc3339(&recreated.updated_at).is_ok());
+        assert!(!is_timestamp_at_or_before(
+            &recreated.updated_at,
+            &future_tombstone
+        ));
+
+        let fresh_ledger = upsert_capsule_ledger(
+            &node_a,
+            CapsuleLedger {
+                capsule_id: "skew-cap".to_owned(),
+                active_goal: "时钟回拨/偏斜下新建的有效台账".to_owned(),
+                verified_artifacts: vec!["capsules.rs".to_owned()],
+                open_blockers: Vec::new(),
+                next_step: Some("跨节点同步保留".to_owned()),
+                last_task_ref: Some("tsk_skew_ok".to_owned()),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(DateTime::parse_from_rfc3339(&fresh_ledger.updated_at).is_ok());
+        assert!(!is_timestamp_at_or_before(
+            &fresh_ledger.updated_at,
+            &future_tombstone
+        ));
+        assert_eq!(
+            load_capsule_ledger(&node_a, "skew-cap")
+                .unwrap()
+                .expect("fresh ledger must not be suppressed by older future tombstone")
+                .active_goal,
+            "时钟回拨/偏斜下新建的有效台账"
+        );
+
+        // Bidirectional sync with Hub B (still holding `future_tombstone`) must preserve both
+        // the recreated capsule and its fresh ledger on both nodes.
+        let (hub_caps, hub_tombs) = merge_capsule_map_with_tombstones_locked(
+            &hub_b,
+            &collect_local_capsules(&node_a),
+            &load_capsule_tombstones(&node_a),
+        )
+        .unwrap();
+        let hub_ledgers =
+            merge_capsule_ledger_map_locked(&hub_b, &collect_local_capsule_ledgers(&node_a))
+                .unwrap();
+        let (a_caps, _) =
+            merge_capsule_map_with_tombstones_locked(&node_a, &hub_caps, &hub_tombs).unwrap();
+        let a_ledgers = merge_capsule_ledger_map_locked(&node_a, &hub_ledgers).unwrap();
+
+        assert!(a_caps.contains_key("skew-cap.json"));
+        assert!(a_ledgers.contains_key("skew-cap.json"));
+        assert_eq!(
+            load_capsule(&node_a, "skew-cap")
+                .unwrap()
+                .expect("Node A capsule must survive sync")
+                .description,
+            "Recreated under clock skew"
+        );
+        assert_eq!(
+            load_capsule(&hub_b, "skew-cap")
+                .unwrap()
+                .expect("Hub B must receive recreated capsule")
+                .description,
+            "Recreated under clock skew"
+        );
+        assert_eq!(
+            load_capsule_ledger(&node_a, "skew-cap")
+                .unwrap()
+                .expect("Node A fresh ledger must survive sync")
+                .active_goal,
+            "时钟回拨/偏斜下新建的有效台账"
+        );
+        assert_eq!(
+            load_capsule_ledger(&hub_b, "skew-cap")
+                .unwrap()
+                .expect("Hub B must receive fresh ledger")
+                .active_goal,
+            "时钟回拨/偏斜下新建的有效台账"
+        );
+
+        // Non-RFC3339 lexicographical floor fallback & >256 tombstone oldest-eviction bound.
+        for non_rfc_floor in ["2099-11-01", "2099-11-01 08:30:00", "2099-99-99"] {
+            let advanced = monotonic_now_after(Some(non_rfc_floor));
+            assert!(
+                DateTime::parse_from_rfc3339(&advanced).is_ok(),
+                "expected valid RFC3339 for floor {non_rfc_floor}, got {advanced}"
+            );
+            assert!(advanced.as_str() > non_rfc_floor);
+        }
+        let mut many_tombs = BTreeMap::new();
+        for idx in 0..(MAX_CAPSULE_TOMBSTONES + 10) {
+            many_tombs.insert(
+                format!("cap-{idx:04}"),
+                format!("2026-01-01T00:{:02}:{:02}.000Z", idx / 60, idx % 60),
+            );
+        }
+        let bounded = sanitize_tombstones_map(&many_tombs);
+        assert_eq!(bounded.len(), MAX_CAPSULE_TOMBSTONES);
+        assert!(!bounded.contains_key("cap-0000"));
+        assert!(!bounded.contains_key("cap-0009"));
+        assert!(bounded.contains_key("cap-0010"));
+        assert!(bounded.contains_key(&format!("cap-{:04}", MAX_CAPSULE_TOMBSTONES + 9)));
     }
 }

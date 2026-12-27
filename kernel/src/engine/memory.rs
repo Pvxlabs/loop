@@ -2608,6 +2608,53 @@ fn decode_capsule_sync_manifest(raw: &str) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+fn normalize_capsule_ledger_sync_filename(ledger_name: &str) -> Result<String> {
+    let trimmed = ledger_name.trim();
+    if trimmed.is_empty() {
+        return Err("CAPSULE_LEDGER_FILENAME_INVALID:empty".into());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let candidate = if lowered.ends_with(".json") {
+        lowered
+    } else {
+        format!("{lowered}.json")
+    };
+    if !crate::engine::capsules::is_safe_capsule_filename(&candidate) {
+        return Err(format!("CAPSULE_LEDGER_FILENAME_INVALID:{ledger_name}"));
+    }
+    let stem = candidate.trim_end_matches(".json");
+    let slug = crate::engine::capsules::sanitize_capsule_slug(stem);
+    if slug.is_empty() || slug == "none" || slug == "auto" {
+        return Err(format!("CAPSULE_LEDGER_ID_INVALID:{ledger_name}"));
+    }
+    Ok(format!("{slug}.json"))
+}
+
+fn insert_incoming_ledger_lww(
+    target: &mut BTreeMap<String, String>,
+    canonical_name: String,
+    raw: String,
+) -> Result<()> {
+    if let Some(existing_raw) = target.get(&canonical_name) {
+        let existing_ledger =
+            serde_json::from_str::<crate::engine::capsules::CapsuleLedger>(existing_raw)
+                .map_err(|e| format!("CAPSULE_LEDGER_DECODE:{canonical_name}:{e}"))?;
+        let incoming_ledger = serde_json::from_str::<crate::engine::capsules::CapsuleLedger>(&raw)
+            .map_err(|e| format!("CAPSULE_LEDGER_DECODE:{canonical_name}:{e}"))?;
+        let should_replace =
+            match compare_timestamps(&incoming_ledger.updated_at, &existing_ledger.updated_at) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => raw > *existing_raw,
+            };
+        if !should_replace {
+            return Ok(());
+        }
+    }
+    target.insert(canonical_name, raw);
+    Ok(())
+}
+
 /// Execute `memory-merge-stdin` semantics: decode JSON map from `stdin_raw`, atomically merge
 /// under `<root>/.sync.lock`, and encode the complete merged map as JSON.
 /// When `__capsules__/` keys are present, also bidirectionally merges sibling `capsules/*.json`
@@ -2633,9 +2680,8 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
             incoming_routing_policy = Some(value);
         } else if let Some(ledger_name) = key.strip_prefix("__capsule_ledger__/") {
             wants_ledgers = true;
-            if crate::engine::capsules::is_safe_capsule_filename(ledger_name) {
-                incoming_ledgers.insert(ledger_name.to_owned(), value);
-            }
+            let canonical_name = normalize_capsule_ledger_sync_filename(ledger_name)?;
+            insert_incoming_ledger_lww(&mut incoming_ledgers, canonical_name, value)?;
         } else if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
             wants_capsules = true;
             if cap_name == ".manifest" {
@@ -2667,12 +2713,10 @@ pub fn merge_markdown_stdin_json(root: &Path, stdin_raw: &str) -> Result<String>
     }
     if wants_capsules || wants_ledgers {
         let cap_root = crate::engine::capsules::capsules_root_for_memory_root(root);
-        if let Ok(merged_ledgers) =
-            crate::engine::capsules::merge_capsule_ledger_map_locked(&cap_root, &incoming_ledgers)
-        {
-            for (name, content) in merged_ledgers {
-                merged.insert(format!("__capsule_ledger__/{name}"), content);
-            }
+        let merged_ledgers =
+            crate::engine::capsules::merge_capsule_ledger_map_locked(&cap_root, &incoming_ledgers)?;
+        for (name, content) in merged_ledgers {
+            merged.insert(format!("__capsule_ledger__/{name}"), content);
         }
     }
     if let Some(ref raw_policy) = incoming_routing_policy {
@@ -4832,9 +4876,8 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
             if key == ROUTING_POLICY_SYNC_KEY {
                 remote_routing_policy = Some(value);
             } else if let Some(ledger_name) = key.strip_prefix("__capsule_ledger__/") {
-                if crate::engine::capsules::is_safe_capsule_filename(ledger_name) {
-                    remote_ledgers.insert(ledger_name.to_owned(), value);
-                }
+                let canonical_name = normalize_capsule_ledger_sync_filename(ledger_name)?;
+                insert_incoming_ledger_lww(&mut remote_ledgers, canonical_name, value)?;
             } else if let Some(cap_name) = key.strip_prefix(CAPSULE_SYNC_PREFIX) {
                 remote_supports_capsules = true;
                 if cap_name == ".manifest" {
@@ -4858,7 +4901,7 @@ pub fn sync_with_peer(root: &Path, peer_alias: &str) -> Result<SyncReport> {
             let _ = crate::engine::capsules::merge_capsule_ledger_map_locked(
                 &cap_root,
                 &remote_ledgers,
-            );
+            )?;
         }
         if let Some(ref raw_policy) = remote_routing_policy {
             let _ = crate::engine::routing_policy::merge_policy_lww_in_dir(&policy_dir, raw_policy);
@@ -8307,5 +8350,168 @@ mod tests {
             assert!(ids.contains(high_dur.id.as_str()));
             assert!(ids.contains(falsified.id.as_str()));
         }
+    }
+
+    #[test]
+    fn merge_markdown_stdin_json_propagates_capsule_ledger_errors_and_merges_valid_ledgers() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_mem = dir.path().join("hub/memory");
+        let hub_caps = crate::engine::capsules::capsules_root_for_memory_root(&hub_mem);
+
+        // 1. Empty incoming ledgers (when capsule sync is requested) succeeds without false error.
+        let mut empty_ledger_wire = BTreeMap::new();
+        empty_ledger_wire.insert(CAPSULE_SYNC_MANIFEST_KEY.to_owned(), "{}".to_owned());
+        let empty_resp: BTreeMap<String, String> = serde_json::from_str(
+            &merge_markdown_stdin_json(
+                &hub_mem,
+                &serde_json::to_string(&empty_ledger_wire).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            empty_resp
+                .keys()
+                .all(|k| !k.starts_with("__capsule_ledger__/"))
+        );
+
+        // 2. Corrupt `__capsule_ledger__/<slug>` and `__capsule_ledger__/<slug>.json` payloads fail fast with `Err`.
+        for bad_key in [
+            "__capsule_ledger__/loop-dev",
+            "__capsule_ledger__/loop-dev.json",
+        ] {
+            let mut corrupt_wire = BTreeMap::new();
+            corrupt_wire.insert(bad_key.to_owned(), "{corrupt-ledger-json".to_owned());
+            let err =
+                merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&corrupt_wire).unwrap())
+                    .expect_err(
+                        "corrupt capsule ledger JSON must return Err instead of silent drop",
+                    );
+            assert!(
+                err.contains("CAPSULE_LEDGER_DECODE"),
+                "unexpected error for {bad_key}: {err}"
+            );
+        }
+        assert!(!hub_caps.join("ledgers/loop-dev.json").exists());
+
+        // 3. Unsafe traversal key under `__capsule_ledger__/` also fails fast.
+        let mut traversal_wire = BTreeMap::new();
+        traversal_wire.insert(
+            "__capsule_ledger__/../escape.json".to_owned(),
+            r#"{"capsule_id":"escape"}"#.to_owned(),
+        );
+        let trav_err =
+            merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&traversal_wire).unwrap())
+                .expect_err("unsafe ledger filename must return Err");
+        assert!(trav_err.contains("CAPSULE_LEDGER_FILENAME_INVALID"));
+
+        // 4. Valid ledger payload merges and persists cleanly.
+        let valid_ledger = crate::engine::capsules::CapsuleLedger {
+            capsule_id: "loop-dev".to_owned(),
+            active_goal: "清零跨节点台账合并吞错".to_owned(),
+            verified_artifacts: vec!["memory.rs".to_owned()],
+            open_blockers: Vec::new(),
+            next_step: Some("运行 check.sh".to_owned()),
+            last_task_ref: Some("tsk_ledger_ok".to_owned()),
+            updated_at: "2026-12-24T00:00:00Z".to_owned(),
+        };
+        let mut valid_wire = BTreeMap::new();
+        valid_wire.insert(
+            "__capsule_ledger__/loop-dev.json".to_owned(),
+            serde_json::to_string(&valid_ledger).unwrap(),
+        );
+        let valid_resp: BTreeMap<String, String> = serde_json::from_str(
+            &merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&valid_wire).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(valid_resp.contains_key("__capsule_ledger__/loop-dev.json"));
+        let persisted = crate::engine::capsules::load_capsule_ledger(&hub_caps, "loop-dev")
+            .unwrap()
+            .expect("valid ledger persisted");
+        assert_eq!(persisted.active_goal, "清零跨节点台账合并吞错");
+
+        // 5. Write failure (e.g. `ledgers` path obstructed by a regular file) propagates `Err`.
+        let broken_mem = dir.path().join("broken/memory");
+        let broken_caps = crate::engine::capsules::capsules_root_for_memory_root(&broken_mem);
+        fs::create_dir_all(&broken_caps).unwrap();
+        fs::write(broken_caps.join("ledgers"), "not-a-directory").unwrap();
+        let write_err =
+            merge_markdown_stdin_json(&broken_mem, &serde_json::to_string(&valid_wire).unwrap())
+                .expect_err("ledger directory/write failure must propagate Err");
+        assert!(
+            write_err.contains("CAPSULE_LEDGER_DIR") || write_err.contains("CAPSULE_DIR_CREATE"),
+            "unexpected write failure error: {write_err}"
+        );
+    }
+
+    #[test]
+    fn merge_markdown_stdin_json_canonicalizes_case_keys_and_skips_local_invalid_ledgers() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_mem = dir.path().join("hub/memory");
+        let hub_caps = crate::engine::capsules::capsules_root_for_memory_root(&hub_mem);
+        let ledgers_dir = hub_caps.join("ledgers");
+        fs::create_dir_all(&ledgers_dir).unwrap();
+
+        // Seed stray local `auto.json` and non-canonical `Old-Mixed.json` on hub disk.
+        let stray_auto = crate::engine::capsules::CapsuleLedger {
+            capsule_id: "auto".to_owned(),
+            active_goal: "stray auto".to_owned(),
+            updated_at: "2026-12-20T00:00:00Z".to_owned(),
+            ..Default::default()
+        };
+        fs::write(
+            ledgers_dir.join("auto.json"),
+            serde_json::to_string(&stray_auto).unwrap(),
+        )
+        .unwrap();
+
+        // Incoming mixed-case keys converge to `<slug>.json` with LWW preserved across case collisions.
+        let newer_upper = crate::engine::capsules::CapsuleLedger {
+            capsule_id: "Loop-Dev".to_owned(),
+            active_goal: "大写键收敛为规范小写".to_owned(),
+            updated_at: "2026-12-25T00:00:00Z".to_owned(),
+            ..Default::default()
+        };
+        let older_lower = crate::engine::capsules::CapsuleLedger {
+            capsule_id: "loop-dev".to_owned(),
+            active_goal: "旧版本不应覆盖较新大写键".to_owned(),
+            updated_at: "2026-12-24T00:00:00Z".to_owned(),
+            ..Default::default()
+        };
+        let mut wire = BTreeMap::new();
+        wire.insert(CAPSULE_SYNC_MANIFEST_KEY.to_owned(), "{}".to_owned());
+        wire.insert(
+            "__capsule_ledger__/Loop-Dev.json".to_owned(),
+            serde_json::to_string(&newer_upper).unwrap(),
+        );
+        wire.insert(
+            "__capsule_ledger__/loop-dev.json".to_owned(),
+            serde_json::to_string(&older_lower).unwrap(),
+        );
+
+        let resp: BTreeMap<String, String> = serde_json::from_str(
+            &merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&wire).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(resp.contains_key("__capsule_ledger__/loop-dev.json"));
+        assert!(!resp.contains_key("__capsule_ledger__/Loop-Dev.json"));
+        assert!(!resp.contains_key("__capsule_ledger__/auto.json"));
+
+        let persisted = crate::engine::capsules::load_capsule_ledger(&hub_caps, "loop-dev")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.active_goal, "大写键收敛为规范小写");
+
+        // Reserved `Auto.json` is rejected with `CAPSULE_LEDGER_ID_INVALID`.
+        let mut reserved_wire = BTreeMap::new();
+        reserved_wire.insert(
+            "__capsule_ledger__/Auto.json".to_owned(),
+            serde_json::to_string(&stray_auto).unwrap(),
+        );
+        let reserved_err =
+            merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&reserved_wire).unwrap())
+                .expect_err("Auto.json must be rejected");
+        assert!(reserved_err.contains("CAPSULE_LEDGER_ID_INVALID"));
     }
 }

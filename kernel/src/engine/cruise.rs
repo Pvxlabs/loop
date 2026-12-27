@@ -37,14 +37,14 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const ALLOWED_FREQUENCIES: [&str; 4] = ["manual", "continuous", "hourly", "daily"];
 pub const ALLOWED_LANES: [&str; 5] = ["auto", "all", "hygiene", "rumination", "proposal"];
 pub const ALLOWED_IDLE_THRESHOLDS: [u32; 4] = [15, 30, 60, 120];
 pub const MAX_PROPOSALS_CAP: u8 = 2;
-pub const MAX_PENDING_PER_CAPSULE: usize = 15;
+pub const MAX_PENDING_PER_CAPSULE: usize = 6;
 pub const NO_HIGH_VALUE_SUMMARY: &str = "暂无高价值演进建议";
 const MAX_RECENT_GIT_COMMITS: usize = 10;
 const MAX_DECIDED_TITLES_IN_PROMPT: usize = 10;
@@ -61,6 +61,8 @@ const OPENCODE_PROBE_MAX_TOKENS: u32 = 1800;
 const REPO_PROBE_MIN_STEPS: usize = 1;
 const REPO_PROBE_MAX_STEPS: usize = 8;
 const REPO_PROBE_MAX_TOOL_CALLS_PER_STEP: usize = 4;
+const REPO_PROBE_MAX_TOTAL_CHARS: usize = 48_000;
+const REPO_PROBE_MAX_WALL_TIME: Duration = Duration::from_secs(120);
 const REPO_WALK_MAX_DEPTH: usize = 16;
 const REPO_LIST_MAX_FILES: usize = 80;
 const REPO_READ_MAX_LINES: usize = 160;
@@ -223,33 +225,113 @@ fn strip_leading_list_marker(text: &str) -> &str {
     s
 }
 
-fn is_negated_before(prefix: &str) -> bool {
-    const DIRECT_NEGATIONS: [&str; 9] = [
-        "不要", "禁止", "不得", "无需", "避免", "严禁", "切勿", "勿", "不",
+const NARROW_PROHIBITION_QUALIFIERS: [&str; 12] = [
+    "风格", "格式", "注释", "之外", "以外", "样式", "签名", "接口", "目录", "路径", "中的", "里的",
+];
+
+fn active_sub_clause(prefix: &str) -> &str {
+    const CONTRASTIVE_BREAKS: [&str; 6] = ["但是", "但", "而是", "转而", "然后", "接着"];
+    let trimmed = prefix.trim_end_matches([' ', '\t']);
+    let mut sub_clause = match trimmed.rfind(['。', '；', ';', '\n', '，', ',', '：', ':']) {
+        Some(idx) => &trimmed[idx + trimmed[idx..].chars().next().unwrap().len_utf8()..],
+        None => trimmed,
+    };
+    for brk in CONTRASTIVE_BREAKS {
+        if let Some(idx) = sub_clause.rfind(brk) {
+            sub_clause = &sub_clause[idx + brk.len()..];
+        }
+    }
+    sub_clause.trim()
+}
+
+fn is_negated_before_clause(prefix: &str, clause: &str) -> bool {
+    const DIRECT_NEGATIONS: [&str; 10] = [
+        "不要", "禁止", "不得", "无需", "避免", "严禁", "切勿", "请勿", "勿", "不",
     ];
     const DIRECTIVE_NEGATIONS: [&str; 8] = [
         "不要", "禁止", "不得", "无需", "避免", "严禁", "切勿", "请勿",
+    ];
+    const DESCRIPTIVE_BU_PREFIXES: [&str; 22] = [
+        "不足",
+        "不同",
+        "不一致",
+        "不变",
+        "不够",
+        "不当",
+        "不稳",
+        "不全",
+        "不明",
+        "不清",
+        "不符",
+        "不通",
+        "不准",
+        "不妥",
+        "不合理",
+        "不完整",
+        "不匹配",
+        "不兼容",
+        "不生效",
+        "不可用",
+        "不存在",
+        "不确定",
     ];
     let trimmed = prefix.trim_end_matches([' ', '\t']);
     if DIRECT_NEGATIONS.iter().any(|neg| trimmed.ends_with(neg)) {
         return true;
     }
     // Restrict coordinated directive negation ("不要修改文件并提交") to the active
-    // comma-free sub-clause and exclude bare single-char "不" so descriptive words
-    // such as "覆盖不足并修复" or "不重启服务并修改配置" never falsely negate the verb.
-    let sub_clause = match trimmed.rfind(['。', '；', ';', '\n', '，', ',']) {
-        Some(idx) => &trimmed[idx + trimmed[idx..].chars().next().unwrap().len_utf8()..],
-        None => trimmed,
-    };
-    let tail: String = sub_clause
-        .chars()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    DIRECTIVE_NEGATIONS.iter().any(|neg| tail.contains(neg))
+    // comma-free sub-clause, and allow single-char "不<verb>" distribution only across
+    // enumerative separators (`、` / `或` / `及`, e.g. "不提供、不执行任何写操作、清理或修改代码")
+    // so descriptive words ("覆盖不足并修复") and affirmative `并` transitions
+    // ("不重启服务并修改配置") never falsely negate the verb.
+    let sub_trimmed = active_sub_clause(trimmed);
+    if DIRECTIVE_NEGATIONS
+        .iter()
+        .any(|neg| sub_trimmed.contains(neg))
+    {
+        return true;
+    }
+    let has_enumerative_coord = (!clause.starts_with('并')
+        && (sub_trimmed.contains('、')
+            || clause.starts_with(['或', '及'])
+            || sub_trimmed.ends_with(['或', '及', '与', '和'])
+            || sub_trimmed.ends_with("或者")
+            || sub_trimmed.ends_with("以及")))
+        || (clause.starts_with('并')
+            && (sub_trimmed.contains('或') || sub_trimmed.ends_with('、')));
+    if has_enumerative_coord {
+        let starts_with_action_bu = |seg: &str| {
+            let seg = seg.trim_start();
+            seg.starts_with('不')
+                && seg.chars().count() >= 2
+                && !DESCRIPTIVE_BU_PREFIXES.iter().any(|d| seg.starts_with(d))
+        };
+        if sub_trimmed.split('、').any(starts_with_action_bu) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_negated_unqualified_code_mutation(action_prompt: &str) -> bool {
+    const MUTATION_TARGETS: [&str; 5] =
+        ["修改代码", "改代码", "修改文件", "改写文件", "修改任何文件"];
+    for target in MUTATION_TARGETS {
+        let mut search_from = 0;
+        while let Some(rel) = action_prompt[search_from..].find(target) {
+            let abs = search_from + rel;
+            let after = &action_prompt[abs + target.len()..];
+            let trimmed_after = after.trim_start_matches([' ', '\t']);
+            let is_narrowed = NARROW_PROHIBITION_QUALIFIERS
+                .iter()
+                .any(|q| trimmed_after.starts_with(q));
+            if !is_narrowed && is_negated_before_clause(&action_prompt[..abs], target) {
+                return true;
+            }
+            search_from = abs + target.len();
+        }
+    }
+    false
 }
 
 fn has_unnegated_mutation_intent(action_prompt: &str) -> bool {
@@ -281,17 +363,39 @@ fn has_unnegated_mutation_intent(action_prompt: &str) -> bool {
             }
         }
     }
-    const COMPOUND_MUTATIONS: [&str; 22] = [
+    const COMPOUND_MUTATIONS: [&str; 48] = [
         "并修改",
         "再修改",
         "然后修改",
         "后修改",
         "接着修改",
+        "后直接修改",
+        "直接修改",
         "并修复",
         "再修复",
         "然后修复",
         "后修复",
         "接着修复",
+        "后直接修复",
+        "直接修复",
+        "并删除",
+        "再删除",
+        "然后删除",
+        "后删除",
+        "接着删除",
+        "直接删除",
+        "并创建",
+        "再创建",
+        "然后创建",
+        "后创建",
+        "接着创建",
+        "直接创建",
+        "并写入",
+        "再写入",
+        "然后写入",
+        "后写入",
+        "接着写入",
+        "直接写入",
         "并实现",
         "后实现",
         "并重构",
@@ -304,6 +408,10 @@ fn has_unnegated_mutation_intent(action_prompt: &str) -> bool {
         "修复并提交",
         "执行 git commit",
         "执行git commit",
+        "清理或修改",
+        "或修改代码",
+        "或修复代码",
+        "或改写文件",
     ];
     const REPORT_OBJECTS: [&str; 8] = [
         "报告", "结论", "清单", "结果", "诊断", "审计", "摘要", "说明",
@@ -315,7 +423,17 @@ fn has_unnegated_mutation_intent(action_prompt: &str) -> bool {
             let after = action_prompt[abs + clause.len()..].trim_start_matches([' ', '\t']);
             let is_report_submit =
                 clause.ends_with("提交") && REPORT_OBJECTS.iter().any(|obj| after.starts_with(obj));
-            if !is_report_submit && !is_negated_before(&action_prompt[..abs]) {
+            let sub_before = active_sub_clause(&action_prompt[..abs]);
+            let is_interrogative_hypothetical = sub_before.contains("是否")
+                && !sub_before.contains('若')
+                && !sub_before.contains("如果");
+            let is_contrastive_negation =
+                sub_before.ends_with("而非") || sub_before.ends_with("不是");
+            if !is_report_submit
+                && !is_interrogative_hypothetical
+                && !is_contrastive_negation
+                && !is_negated_before_clause(&action_prompt[..abs], clause)
+            {
                 return true;
             }
             search_from = abs + clause.len();
@@ -325,21 +443,34 @@ fn has_unnegated_mutation_intent(action_prompt: &str) -> bool {
 }
 
 fn contains_unqualified_marker(action_prompt: &str, marker: &str) -> bool {
-    const NARROW_QUALIFIERS: [&str; 12] = [
-        "风格", "格式", "注释", "之外", "以外", "样式", "签名", "接口", "目录", "路径", "中的",
-        "里的",
-    ];
     let mut search_from = 0;
     while let Some(rel) = action_prompt[search_from..].find(marker) {
         let after = &action_prompt[search_from + rel + marker.len()..];
         let trimmed_after = after.trim_start_matches([' ', '\t']);
-        if !NARROW_QUALIFIERS
+        if !NARROW_PROHIBITION_QUALIFIERS
             .iter()
             .any(|q| trimmed_after.starts_with(q))
         {
             return true;
         }
         search_from += rel + marker.len();
+    }
+    false
+}
+
+fn contains_unqualified_readonly_action(action_prompt: &str, action: &str) -> bool {
+    const EXCLUSION_SUFFIXES: [&str; 2] = ["之外", "以外"];
+    let mut search_from = 0;
+    while let Some(rel) = action_prompt[search_from..].find(action) {
+        let after = &action_prompt[search_from + rel + action.len()..];
+        let trimmed_after = after.trim_start_matches([' ', '\t']);
+        if !EXCLUSION_SUFFIXES
+            .iter()
+            .any(|q| trimmed_after.starts_with(q))
+        {
+            return true;
+        }
+        search_from += rel + action.len();
     }
     false
 }
@@ -359,7 +490,7 @@ pub fn infer_proposal_read_only(proposal_type: Option<&str>, action_prompt: &str
     // mutation vetoes, while still running through `contains_unqualified_marker`
     // so scoped constraints like "禁止修改代码风格" or "禁止创建或修改 migrations/"
     // are never misclassified as read-only.
-    const STRICT_GLOBAL_MARKERS: [&str; 13] = [
+    const STRICT_GLOBAL_MARKERS: [&str; 16] = [
         "不要修改任何文件",
         "不修改任何文件",
         "禁止修改任何文件",
@@ -370,6 +501,9 @@ pub fn infer_proposal_read_only(proposal_type: Option<&str>, action_prompt: &str
         "全程只读",
         "不要执行写入",
         "不执行任何写入",
+        "不执行任何写操作",
+        "不要执行任何写操作",
+        "禁止任何写操作",
         "不执行任何变更",
         "不要改写文件",
         "不改写文件",
@@ -400,10 +534,11 @@ pub fn infer_proposal_read_only(proposal_type: Option<&str>, action_prompt: &str
     if BOUNDARY_MARKERS
         .iter()
         .any(|marker| contains_unqualified_marker(action_prompt, marker))
+        || has_negated_unqualified_code_mutation(action_prompt)
     {
         return true;
     }
-    const READ_ONLY_ACTIONS: [&str; 14] = [
+    const READ_ONLY_ACTIONS: [&str; 23] = [
         "只读核对",
         "只读分析",
         "只读检查",
@@ -418,11 +553,20 @@ pub fn infer_proposal_read_only(proposal_type: Option<&str>, action_prompt: &str
         "只读验证",
         "只读体检",
         "只读对比",
+        "只读枚举",
+        "只读扫描",
+        "只读盘点",
+        "只读核查",
+        "只读预检",
+        "只读取证",
+        "只读抽检",
+        "只读抽查",
+        "以只读方式",
     ];
     let body = strip_leading_list_marker(action_prompt);
     READ_ONLY_ACTIONS
         .iter()
-        .any(|action| contains_unqualified_marker(body, action))
+        .any(|action| contains_unqualified_readonly_action(body, action))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -814,18 +958,54 @@ impl CruiseLlm for OpenCodeCruiseLlm {
     }
 }
 
+fn extract_non_empty_probe_completion(completion: ChatCompletion) -> Result<String> {
+    match completion.content {
+        Some(text) if !text.trim().is_empty() => Ok(text),
+        _ => Err("CRUISE_PROBE_EMPTY_COMPLETION".into()),
+    }
+}
+
 fn run_repo_probe_chat_loop<F>(
     session_id: &str,
     system_prompt: &str,
     user_prompt: &str,
     repo_roots: &[(String, PathBuf)],
     max_steps: usize,
+    chat_fn: F,
+) -> Result<String>
+where
+    F: FnMut(&str, &[ChatMessage], &[ToolDef], Option<u32>) -> Result<ChatCompletion>,
+{
+    run_repo_probe_chat_loop_with_budget(
+        session_id,
+        system_prompt,
+        user_prompt,
+        repo_roots,
+        max_steps,
+        REPO_PROBE_MAX_TOTAL_CHARS,
+        REPO_PROBE_MAX_WALL_TIME,
+        chat_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_repo_probe_chat_loop_with_budget<F>(
+    session_id: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    repo_roots: &[(String, PathBuf)],
+    max_steps: usize,
+    max_total_chars: usize,
+    max_wall_time: Duration,
     mut chat_fn: F,
 ) -> Result<String>
 where
     F: FnMut(&str, &[ChatMessage], &[ToolDef], Option<u32>) -> Result<ChatCompletion>,
 {
     let bounded_steps = max_steps.clamp(REPO_PROBE_MIN_STEPS, REPO_PROBE_MAX_STEPS);
+    let started_at = Instant::now();
+    let mut total_tool_chars = 0usize;
+    let mut budget_exhausted = false;
     let mut messages = vec![
         ChatMessage::system(system_prompt),
         ChatMessage::user(user_prompt),
@@ -844,7 +1024,7 @@ where
             Some(OPENCODE_PROBE_MAX_TOKENS),
         )?;
         if completion.tool_calls.is_empty() {
-            return Ok(completion.content.unwrap_or_default());
+            return extract_non_empty_probe_completion(completion);
         }
         let capped_calls: Vec<_> = completion
             .tool_calls
@@ -856,18 +1036,45 @@ where
             Some(capped_calls.clone()),
         ));
         for tc in capped_calls {
-            let output =
-                execute_repo_probe_tool(&tc.function.name, &tc.function.arguments, repo_roots);
+            let output = if total_tool_chars >= max_total_chars {
+                budget_exhausted = true;
+                repo_tool_error_json(
+                    "PROBE_CHAR_BUDGET_EXHAUSTED",
+                    format!(
+                        "cumulative repository probe output reached {max_total_chars} character budget"
+                    ),
+                )
+            } else if started_at.elapsed() >= max_wall_time {
+                budget_exhausted = true;
+                repo_tool_error_json(
+                    "PROBE_WALL_TIME_EXCEEDED",
+                    format!("repository probe wall-clock budget ({max_wall_time:?}) exceeded"),
+                )
+            } else {
+                let res =
+                    execute_repo_probe_tool(&tc.function.name, &tc.function.arguments, repo_roots);
+                total_tool_chars = total_tool_chars.saturating_add(res.chars().count());
+                if total_tool_chars >= max_total_chars || started_at.elapsed() >= max_wall_time {
+                    budget_exhausted = true;
+                }
+                res
+            };
             messages.push(ChatMessage::tool_result(tc.id, output));
+        }
+        if budget_exhausted {
+            break;
         }
     }
 
-    // Converge to final JSON response without tools when `bounded_steps` ended with tool calls.
-    messages.push(ChatMessage::user(
-        "工具探针步数已达上限，请勿再请求工具调用，直接基于以上核实结果输出最终严格 JSON。",
-    ));
+    // Converge to final JSON response without tools when `bounded_steps` or probe budgets ended with tool calls.
+    let converge_prompt = if budget_exhausted {
+        "工具探针预算已达上限，请勿再请求工具调用，直接基于以上核实结果输出最终严格 JSON。"
+    } else {
+        "工具探针步数已达上限，请勿再请求工具调用，直接基于以上核实结果输出最终严格 JSON。"
+    };
+    messages.push(ChatMessage::user(converge_prompt));
     let final_completion = chat_fn(session_id, &messages, &[], Some(OPENCODE_PROBE_MAX_TOKENS))?;
-    Ok(final_completion.content.unwrap_or_default())
+    extract_non_empty_probe_completion(final_completion)
 }
 
 fn build_repo_probe_tool_defs(repo_roots: &[(String, PathBuf)]) -> Vec<ToolDef> {
@@ -1576,11 +1783,11 @@ pub(crate) fn execute_repo_probe_tool(
                     Ok(v) => v,
                     Err((code, msg)) => return repo_tool_error_json(code, msg),
                 };
-            let search_target = match args.path_prefix.as_deref() {
-                None => canon_root.clone(),
-                Some(raw_prefix) if raw_prefix.trim() == "." => canon_root.clone(),
+            let (search_target, search_rel_prefix) = match args.path_prefix.as_deref() {
+                None => (canon_root.clone(), String::new()),
+                Some(raw_prefix) if raw_prefix.trim() == "." => (canon_root.clone(), String::new()),
                 Some(raw_prefix) => match resolve_sandboxed_repo_path(&canon_root, raw_prefix) {
-                    Ok((target, _)) => target,
+                    Ok((target, rel)) => (target, rel),
                     Err((code, msg)) => return repo_tool_error_json(code, msg),
                 },
             };
@@ -1591,9 +1798,12 @@ pub(crate) fn execute_repo_probe_tool(
                 query.to_lowercase()
             };
             let mut scanned_files = 0usize;
+            let mut scanned_per_dir = BTreeMap::new();
             let mut matches = Vec::new();
             let mut used_chars = 0usize;
             let mut truncated = false;
+            let mut truncation_reason: Option<&'static str> = None;
+            let mut stopped_at_rel: Option<String> = None;
             let mut visited = BTreeSet::new();
 
             walk_sandboxed_repo_files(
@@ -1609,9 +1819,12 @@ pub(crate) fn execute_repo_probe_tool(
                     }
                     if scanned_files >= REPO_SEARCH_MAX_FILES {
                         truncated = true;
+                        truncation_reason = Some("files");
+                        stopped_at_rel = Some(rel_str.to_owned());
                         return false;
                     }
                     scanned_files += 1;
+                    record_scanned_ancestors(rel_str, &mut scanned_per_dir);
                     let Ok(bytes) = fs::read(canon_file) else {
                         return true;
                     };
@@ -1632,6 +1845,7 @@ pub(crate) fn execute_repo_probe_tool(
                         }
                         if matches.len() >= REPO_SEARCH_MAX_MATCHES {
                             truncated = true;
+                            truncation_reason = Some("matches");
                             return false;
                         }
                         let snippet = clip_chars(&collapse_ws(line), 200);
@@ -1640,6 +1854,7 @@ pub(crate) fn execute_repo_probe_tool(
                         let item_chars = formatted.chars().count();
                         if used_chars + sep + item_chars > REPO_SEARCH_MAX_CHARS {
                             truncated = true;
+                            truncation_reason = Some("chars");
                             return false;
                         }
                         used_chars += sep + item_chars;
@@ -1649,11 +1864,25 @@ pub(crate) fn execute_repo_probe_tool(
                 },
             );
 
+            let next_path_prefix = if truncation_reason == Some("files") {
+                suggest_next_search_path_prefix(
+                    &canon_root,
+                    &search_target,
+                    &search_rel_prefix,
+                    stopped_at_rel.as_deref(),
+                    &scanned_per_dir,
+                )
+            } else {
+                None
+            };
+
             json!({
                 "ok": true,
                 "repo": repo_label,
                 "scanned_files": scanned_files,
                 "truncated": truncated,
+                "truncation_reason": truncation_reason,
+                "next_path_prefix": next_path_prefix,
                 "matches": matches,
             })
             .to_string()
@@ -1663,6 +1892,111 @@ pub(crate) fn execute_repo_probe_tool(
             format!("unsupported repository probe tool '{other}'"),
         ),
     }
+}
+
+fn record_scanned_ancestors(rel_file: &str, scanned_per_dir: &mut BTreeMap<String, usize>) {
+    let mut cur = rel_file;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if parent.is_empty() {
+            break;
+        }
+        *scanned_per_dir.entry(parent.to_owned()).or_insert(0) += 1;
+        cur = parent;
+    }
+}
+
+fn first_unscanned_child_dir(
+    canon_root: &Path,
+    dir: &Path,
+    scanned_per_dir: &BTreeMap<String, usize>,
+) -> Option<String> {
+    if !dir.is_dir() || is_nested_git_checkout_dir(canon_root, dir) {
+        return None;
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store"
+            || is_skipped_repo_dir(&name_str)
+            || is_sensitive_filename(&name_str.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let Ok(canon_entry) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if !canon_entry.is_dir()
+            || !canon_entry.starts_with(canon_root)
+            || is_nested_git_checkout_dir(canon_root, &canon_entry)
+        {
+            continue;
+        }
+        let Ok(canon_rel) = canon_entry.strip_prefix(canon_root) else {
+            continue;
+        };
+        if is_sensitive_repo_path(canon_rel)
+            || check_walkable_canon_rel(canon_root, canon_rel, true).is_none()
+        {
+            continue;
+        }
+        let rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+        if scanned_per_dir.get(&rel_str).copied().unwrap_or(0) == 0 {
+            return Some(rel_str);
+        }
+    }
+    None
+}
+
+fn suggest_next_search_path_prefix(
+    canon_root: &Path,
+    search_target: &Path,
+    search_rel_prefix: &str,
+    stopped_at_rel: Option<&str>,
+    scanned_per_dir: &BTreeMap<String, usize>,
+) -> Option<String> {
+    let unscanned_rel = stopped_at_rel?.trim();
+    if unscanned_rel.is_empty() {
+        return None;
+    }
+    let mut deeper_ancestors = Vec::new();
+    let mut cur = unscanned_rel;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if parent.is_empty() || parent == search_rel_prefix {
+            break;
+        }
+        if !search_rel_prefix.is_empty() && !parent.starts_with(&format!("{search_rel_prefix}/")) {
+            break;
+        }
+        deeper_ancestors.push(parent.to_owned());
+        cur = parent;
+    }
+    deeper_ancestors.reverse();
+
+    for anc in &deeper_ancestors {
+        if scanned_per_dir.get(anc).copied().unwrap_or(0) == 0 {
+            return Some(anc.clone());
+        }
+    }
+    if let Some(deepest) = deeper_ancestors.last()
+        && scanned_per_dir.get(deepest).copied().unwrap_or(0) < REPO_SEARCH_MAX_FILES
+    {
+        return Some(deepest.clone());
+    }
+    for anc in deeper_ancestors.iter().rev() {
+        if let Ok((anc_path, _)) = resolve_sandboxed_repo_path(canon_root, anc)
+            && let Some(next_dir) =
+                first_unscanned_child_dir(canon_root, &anc_path, scanned_per_dir)
+        {
+            return Some(next_dir);
+        }
+    }
+    if let Some(next_dir) = first_unscanned_child_dir(canon_root, search_target, scanned_per_dir) {
+        return Some(next_dir);
+    }
+    Some(unscanned_rel.to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5459,10 +5793,14 @@ mod tests {
         let capsules_root = dir.path().join("capsules");
         let memory_root = dir.path().join("memory");
         capsules::ensure_builtin_capsules(&capsules_root).unwrap();
+        assert_eq!(MAX_PENDING_PER_CAPSULE, 6);
 
-        // Seed 17 pending proposals for loop-dev (01 oldest .. 17 newest) + 1 for strategy-dev.
+        // Seed `MAX_PENDING_PER_CAPSULE + 2` pending proposals for loop-dev (01 oldest .. newest)
+        // + 1 independent pending proposal for strategy-dev.
+        let seeded_count = MAX_PENDING_PER_CAPSULE + 2;
+        let new_idx = seeded_count + 1;
         let mut seeded = CruiseProposalsFile::default();
-        for idx in (1..=17).rev() {
+        for idx in (1..=seeded_count).rev() {
             seeded.proposals.push(CruiseProposal {
                 id: format!("crp_loop_{idx:02}"),
                 capsule_id: "loop-dev".into(),
@@ -5504,18 +5842,19 @@ mod tests {
 
         let llm = CapturingLlm {
             captured: Mutex::new(Vec::new()),
-            response: r#"{
-              "summary": "新增第 18 条提案",
+            response: format!(
+                r#"{{
+              "summary": "新增第 {new_idx:02} 条提案",
               "proposals": [
-                {
-                  "title": "全新提案 18",
+                {{
+                  "title": "全新提案 {new_idx:02}",
                   "why_now": "触发 pending 超限归档",
                   "action_prompt": "只读检查",
                   "demo_hint": null
-                }
+                }}
               ]
-            }"#
-            .into(),
+            }}"#
+            ),
         };
 
         let out = run_cruise_for_capsule_with_llm(
@@ -5529,7 +5868,8 @@ mod tests {
         .unwrap();
         assert_eq!(out.new_proposals.len(), 1);
 
-        // Prompt must inject at most 15 most-recent pending titles (17..=03), omitting 01 & 02.
+        // Prompt must inject at most `MAX_PENDING_PER_CAPSULE` most-recent pending titles
+        // (`seeded_count..=03`), omitting `01` & `02`.
         let captured = llm.captured.lock().unwrap();
         let user_prompt = &captured[0].1;
         let pending_section = user_prompt
@@ -5538,12 +5878,13 @@ mod tests {
             .unwrap();
         let prompt_lines: Vec<&str> = pending_section.lines().collect();
         assert_eq!(prompt_lines.len(), MAX_PENDING_PER_CAPSULE);
-        assert!(user_prompt.contains("- 历史待决提案 17"));
+        assert!(user_prompt.contains(&format!("- 历史待决提案 {seeded_count:02}")));
         assert!(user_prompt.contains("- 历史待决提案 03"));
         assert!(!user_prompt.contains("历史待决提案 02"));
         assert!(!user_prompt.contains("历史待决提案 01"));
 
-        // Disk must now hold at most 15 Pending for loop-dev; 01..=03 superseded as Dismissed.
+        // Disk must now hold at most `MAX_PENDING_PER_CAPSULE` Pending for loop-dev;
+        // `01..=03` superseded as Dismissed while `04..=seeded_count` + the new proposal stay Pending.
         let after_run = load_proposals_file(cruise_root).unwrap();
         let loop_pending: Vec<&CruiseProposal> = after_run
             .proposals
@@ -5561,6 +5902,14 @@ mod tests {
             assert_eq!(old.status, CruiseProposalStatus::Dismissed);
             assert!(old.decided_at.is_some());
             assert_eq!(old.dismiss_reason.as_deref(), Some("superseded"));
+        }
+        for kept_idx in 4..=seeded_count {
+            let kept = after_run
+                .proposals
+                .iter()
+                .find(|p| p.id == format!("crp_loop_{kept_idx:02}"))
+                .unwrap();
+            assert_eq!(kept.status, CruiseProposalStatus::Pending);
         }
 
         // Unrelated capsule pending proposal remains untouched.
@@ -7906,5 +8255,504 @@ mod tests {
             memory::read_entries(&mem_root, Some("proj-gamma"), Some("research"), None, 20);
         assert_eq!(gamma_research_after.len(), 1);
         assert_eq!(gamma_research_after[0].text, novel_gamma_text);
+    }
+
+    #[test]
+    fn infer_proposal_read_only_covers_online_readonly_phrasings_and_coordinated_negations() {
+        // 1. Two real online misclassified read-only prompts under `Some("缺陷修复")`.
+        let online_1 = "以只读方式分析 orion-mkt-recorder：结论只做事实陈述与风险评级，不提供、不执行任何写操作、清理或修改代码。";
+        let online_2 = "只读枚举 kernel/src/engine/cruise.rs 中所有 CruiseLlm 实现及巡航调用入口，给出是否记录降级观测或显式拒绝的建议。";
+        assert!(infer_proposal_read_only(Some("缺陷修复"), online_1));
+        assert!(infer_proposal_read_only(Some("缺陷修复"), online_2));
+        assert!(
+            !has_unnegated_mutation_intent(online_1),
+            "coordinated negation across 顿号/或 must not trigger unnegated mutation intent"
+        );
+
+        // 2. Coordinated negation without global strict marker (must rely on `has_unnegated_mutation_intent` == false).
+        assert!(infer_proposal_read_only(
+            Some("缺陷修复"),
+            "以只读方式分析 orion-mkt-recorder：结论只做事实陈述与风险评级，不提供补丁、不执行编译、清理或修改代码。"
+        ));
+        assert!(infer_proposal_read_only(
+            Some("缺陷修复"),
+            "排查 store.rs 锁顺序，不提供补丁、清理或修改代码。"
+        ));
+
+        // 3. Newly added STRICT_GLOBAL_MARKERS (with narrow-qualifier safeguard) and READ_ONLY_ACTIONS.
+        for global_marker_prompt in [
+            "核对 WAL 状态，不执行任何写操作",
+            "核对 WAL 状态，不要执行任何写操作",
+            "核对 WAL 状态，禁止任何写操作",
+        ] {
+            assert!(
+                infer_proposal_read_only(Some("缺陷修复"), global_marker_prompt),
+                "expected read_only=true for {global_marker_prompt}"
+            );
+        }
+        assert!(
+            !infer_proposal_read_only(Some("缺陷修复"), "修复 X，禁止任何写操作之外的临时改动"),
+            "narrow-qualified prohibition must not override leading mutation verb"
+        );
+
+        for ro_action_prompt in [
+            "只读枚举 router.rs 所有升级分支并输出清单",
+            "只读扫描 MonitorApp 目录下的死代码",
+            "只读盘点当前活跃胶囊的外部信号源配置",
+            "只读核查 SQLite WAL checkpoint 触发条件",
+            "只读预检 P620 构建目录挂载权限",
+            "只读取证最近三次任务超时日志",
+            "只读抽检 memory 归档条目的时间戳格式",
+            "只读抽查 dataprep 落盘索引一致性",
+            "以只读方式核实跨节点同步回执语义",
+        ] {
+            assert!(
+                infer_proposal_read_only(Some("缺陷修复"), ro_action_prompt),
+                "expected read_only=true for {ro_action_prompt}"
+            );
+        }
+
+        // 4. Genuine mutation intents must continue to return `false`.
+        for mutating_prompt in [
+            "只读排查后直接修改代码并提交",
+            "只读排查后直接修改代码",
+            "以只读方式定位根因，发现异常后清理或修改代码",
+            "只读枚举所有入口并修复漏判分支",
+            "不重启服务并修改配置",
+            "只读核对单测覆盖不足并修复缺口",
+        ] {
+            assert!(
+                !infer_proposal_read_only(Some("缺陷修复"), mutating_prompt),
+                "expected read_only=false for {mutating_prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn infer_proposal_read_only_detects_compound_delete_create_write_mutations() {
+        assert!(!infer_proposal_read_only(
+            Some("缺陷修复"),
+            "不修改代码，直接删除旧文件"
+        ));
+        for mutating_prompt in [
+            "不修改代码，直接删除 B",
+            "不修改现有逻辑，核对引用并删除废弃模块",
+            "不改代码，归档备份后删除遗留快照",
+            "不修改源码，检查目录并创建占位配置",
+            "不修改代码，汇总指标并写入本地文件",
+        ] {
+            assert!(
+                !infer_proposal_read_only(Some("缺陷修复"), mutating_prompt),
+                "expected read_only=false for {mutating_prompt}"
+            );
+        }
+
+        for readonly_prompt in [
+            "禁止创建或修改目录，不执行任何删除",
+            "只读核对 prune 的保留与删除",
+            "只读分析过期记忆条目并给出刷新建议，而非直接删除",
+            "全程只读，不要修改代码或直接删除旧文件",
+        ] {
+            assert!(
+                infer_proposal_read_only(Some("缺陷修复"), readonly_prompt),
+                "expected read_only=true for {readonly_prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_search_code_reports_truncation_reason_and_convergent_next_path_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Untruncated search: `truncated == false`, `truncation_reason == null`, `next_path_prefix == null`.
+        let small_repo = dir.path().join("small-repo");
+        fs::create_dir_all(small_repo.join("src")).unwrap();
+        fs::write(
+            small_repo.join("src/lib.rs"),
+            "pub const EXACT_NEEDLE: usize = 42;\n",
+        )
+        .unwrap();
+        let small_roots = vec![("small".to_owned(), small_repo)];
+        let ok_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"small","query":"EXACT_NEEDLE"}"#,
+            &small_roots,
+        ))
+        .unwrap();
+        assert_eq!(ok_val["ok"], json!(true));
+        assert_eq!(ok_val["truncated"], json!(false));
+        assert_eq!(ok_val["truncation_reason"], Value::Null);
+        assert_eq!(ok_val["next_path_prefix"], Value::Null);
+        assert_eq!(ok_val["matches"].as_array().unwrap().len(), 1);
+
+        // 2. `files` truncation: 400 files in `alpha/` + 1 target file in `beta/target.rs`.
+        let files_repo = dir.path().join("files-cap-repo");
+        fs::create_dir_all(files_repo.join("alpha")).unwrap();
+        fs::create_dir_all(files_repo.join("beta")).unwrap();
+        for idx in 0..REPO_SEARCH_MAX_FILES {
+            fs::write(
+                files_repo.join(format!("alpha/f_{idx:03}.rs")),
+                "// filler without needle\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            files_repo.join("beta/target.rs"),
+            "pub const LATE_DIR_NEEDLE: bool = true;\n",
+        )
+        .unwrap();
+        let files_roots = vec![("filescap".to_owned(), files_repo)];
+        let files_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"filescap","query":"LATE_DIR_NEEDLE"}"#,
+            &files_roots,
+        ))
+        .unwrap();
+        assert_eq!(files_val["truncated"], json!(true));
+        assert_eq!(files_val["scanned_files"], json!(REPO_SEARCH_MAX_FILES));
+        assert_eq!(files_val["truncation_reason"], json!("files"));
+        let next_prefix = files_val["next_path_prefix"]
+            .as_str()
+            .expect("next_path_prefix must be non-null when truncation_reason == files");
+        assert!(!next_prefix.is_empty());
+        assert_eq!(next_prefix, "beta");
+
+        // Follow-up search using `next_path_prefix` converges directly to `beta/target.rs` without truncation.
+        let narrowed_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_search_code",
+            &json!({
+                "repo": "filescap",
+                "query": "LATE_DIR_NEEDLE",
+                "path_prefix": next_prefix
+            })
+            .to_string(),
+            &files_roots,
+        ))
+        .unwrap();
+        assert_eq!(narrowed_val["truncated"], json!(false));
+        assert_eq!(narrowed_val["truncation_reason"], Value::Null);
+        assert_eq!(narrowed_val["next_path_prefix"], Value::Null);
+        assert_eq!(narrowed_val["matches"].as_array().unwrap().len(), 1);
+
+        // 3. `matches` truncation (> 30 short matches, well below 6000 chars).
+        let matches_repo = dir.path().join("matches-cap-repo");
+        fs::create_dir_all(&matches_repo).unwrap();
+        let many_short_lines: String = (0..36).map(|i| format!("SHORT_HIT_{i}\n")).collect();
+        fs::write(matches_repo.join("hits.rs"), many_short_lines).unwrap();
+        let matches_roots = vec![("matchescap".to_owned(), matches_repo)];
+        let matches_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"matchescap","query":"SHORT_HIT_"}"#,
+            &matches_roots,
+        ))
+        .unwrap();
+        assert_eq!(matches_val["truncated"], json!(true));
+        assert_eq!(matches_val["truncation_reason"], json!("matches"));
+        assert_eq!(matches_val["next_path_prefix"], Value::Null);
+        assert_eq!(
+            matches_val["matches"].as_array().unwrap().len(),
+            REPO_SEARCH_MAX_MATCHES
+        );
+
+        // 4. `chars` truncation (< 30 long matches whose cumulative formatted chars exceed 6000).
+        let chars_repo = dir.path().join("chars-cap-repo");
+        let deep_sub = chars_repo.join("long_module_directory/nested_component");
+        fs::create_dir_all(&deep_sub).unwrap();
+        let long_payload = "x".repeat(210);
+        let long_lines: String = (0..28)
+            .map(|i| format!("CHAR_BUDGET_HIT_{i:02}_{long_payload}\n"))
+            .collect();
+        fs::write(deep_sub.join("verbose_source_file.rs"), long_lines).unwrap();
+        let chars_roots = vec![("charscap".to_owned(), chars_repo)];
+        let chars_val: Value = serde_json::from_str(&execute_repo_probe_tool(
+            "repo_search_code",
+            r#"{"repo":"charscap","query":"CHAR_BUDGET_HIT_"}"#,
+            &chars_roots,
+        ))
+        .unwrap();
+        assert_eq!(chars_val["truncated"], json!(true));
+        assert_eq!(chars_val["truncation_reason"], json!("chars"));
+        assert_eq!(chars_val["next_path_prefix"], Value::Null);
+        assert!(
+            chars_val["matches"].as_array().unwrap().len() < REPO_SEARCH_MAX_MATCHES,
+            "chars cap must fire before 30-match cap"
+        );
+    }
+
+    #[test]
+    fn repo_probe_chat_loop_enforces_char_and_wall_budgets_with_strict_tool_pairing_and_rejects_empty_completion()
+     {
+        use crate::engine::supervisor::opencode_go::{ToolCall, ToolCallFunction};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("budget-repo");
+        fs::create_dir_all(repo_root.join("src")).unwrap();
+        fs::write(
+            repo_root.join("src/a.rs"),
+            "pub const ALPHA_PAYLOAD: &str = \"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\";\n",
+        )
+        .unwrap();
+        fs::write(repo_root.join("src/b.rs"), "pub const BETA: usize = 2;\n").unwrap();
+        let roots = vec![("budget".to_owned(), repo_root)];
+
+        // 1. Cumulative character budget (`max_total_chars = 80`, `max_steps = 5`):
+        //    Step 0 emits 3 tool calls; `tc_1` executes and exceeds 80 chars, `tc_2` and `tc_3`
+        //    get structured `PROBE_CHAR_BUDGET_EXHAUSTED` tool_results (1:1 paired!), and loop
+        //    immediately converges on turn 2 (`tools.is_empty()`).
+        let mut char_turns = 0usize;
+        let char_out = run_repo_probe_chat_loop_with_budget(
+            "sess-char-cap",
+            "sys",
+            "probe with tight char budget",
+            &roots,
+            5,
+            80,
+            Duration::from_secs(30),
+            |_sid, msgs, tools, _max_tok| {
+                char_turns += 1;
+                if char_turns == 1 {
+                    assert_eq!(tools.len(), 3);
+                    Ok(ChatCompletion {
+                        id: "c_step1".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "tool_calls".into(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "char_tc_1".into(),
+                                kind: "function".into(),
+                                function: ToolCallFunction {
+                                    name: "repo_read_slice".into(),
+                                    arguments: r#"{"repo":"budget","path":"src/a.rs"}"#.into(),
+                                },
+                            },
+                            ToolCall {
+                                id: "char_tc_2".into(),
+                                kind: "function".into(),
+                                function: ToolCallFunction {
+                                    name: "repo_read_slice".into(),
+                                    arguments: r#"{"repo":"budget","path":"src/b.rs"}"#.into(),
+                                },
+                            },
+                            ToolCall {
+                                id: "char_tc_3".into(),
+                                kind: "function".into(),
+                                function: ToolCallFunction {
+                                    name: "repo_list_files".into(),
+                                    arguments: r#"{"repo":"budget"}"#.into(),
+                                },
+                            },
+                        ],
+                        usage: Value::Null,
+                        elapsed_ms: 2,
+                    })
+                } else {
+                    assert!(
+                        tools.is_empty(),
+                        "must break early into tool-free converge turn once char budget is exhausted"
+                    );
+                    let assistant = msgs
+                        .iter()
+                        .find(|m| m.role == "assistant")
+                        .expect("assistant message present");
+                    let assistant_ids: Vec<&str> = assistant
+                        .tool_calls
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|tc| tc.id.as_str())
+                        .collect();
+                    let tool_msgs: Vec<&ChatMessage> =
+                        msgs.iter().filter(|m| m.role == "tool").collect();
+                    let result_ids: Vec<&str> = tool_msgs
+                        .iter()
+                        .map(|m| m.tool_call_id.as_deref().unwrap())
+                        .collect();
+                    assert_eq!(
+                        assistant_ids,
+                        vec!["char_tc_1", "char_tc_2", "char_tc_3"]
+                    );
+                    assert_eq!(
+                        assistant_ids, result_ids,
+                        "every assistant tool_call must have a 1:1 matching tool_result"
+                    );
+                    let first_json: Value =
+                        serde_json::from_str(tool_msgs[0].content.as_deref().unwrap()).unwrap();
+                    assert_eq!(first_json["ok"], json!(true));
+                    for skipped in &tool_msgs[1..] {
+                        let err_json: Value =
+                            serde_json::from_str(skipped.content.as_deref().unwrap()).unwrap();
+                        assert_eq!(err_json["ok"], json!(false));
+                        assert_eq!(err_json["error"], json!("PROBE_CHAR_BUDGET_EXHAUSTED"));
+                    }
+                    assert_eq!(msgs.last().unwrap().role, "user");
+                    Ok(ChatCompletion {
+                        id: "c_converge".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "stop".into(),
+                        content: Some(r#"{"converged":"chars"}"#.into()),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: Value::Null,
+                        elapsed_ms: 2,
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(char_turns, 2);
+        assert_eq!(char_out, r#"{"converged":"chars"}"#);
+
+        // 2. Wall-clock deadline (`max_wall_time = Duration::ZERO`, zero `sleep` needed!):
+        //    Step 0 emits 2 tool calls with `max_steps = 5`; both get paired `PROBE_WALL_TIME_EXCEEDED`
+        //    results and loop immediately enters tool-free convergence on turn 2.
+        let mut wall_turns = 0usize;
+        let wall_out = run_repo_probe_chat_loop_with_budget(
+            "sess-wall-cap",
+            "sys",
+            "probe with zero wall budget",
+            &roots,
+            5,
+            REPO_PROBE_MAX_TOTAL_CHARS,
+            Duration::ZERO,
+            |_sid, msgs, tools, _max_tok| {
+                wall_turns += 1;
+                if wall_turns == 1 {
+                    Ok(ChatCompletion {
+                        id: "w_step1".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "tool_calls".into(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "wall_tc_1".into(),
+                                kind: "function".into(),
+                                function: ToolCallFunction {
+                                    name: "repo_list_files".into(),
+                                    arguments: r#"{"repo":"budget"}"#.into(),
+                                },
+                            },
+                            ToolCall {
+                                id: "wall_tc_2".into(),
+                                kind: "function".into(),
+                                function: ToolCallFunction {
+                                    name: "repo_read_slice".into(),
+                                    arguments: r#"{"repo":"budget","path":"src/b.rs"}"#.into(),
+                                },
+                            },
+                        ],
+                        usage: Value::Null,
+                        elapsed_ms: 1,
+                    })
+                } else {
+                    assert!(tools.is_empty());
+                    let assistant = msgs.iter().find(|m| m.role == "assistant").unwrap();
+                    let assistant_ids: Vec<&str> = assistant
+                        .tool_calls
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|tc| tc.id.as_str())
+                        .collect();
+                    let tool_msgs: Vec<&ChatMessage> =
+                        msgs.iter().filter(|m| m.role == "tool").collect();
+                    let result_ids: Vec<&str> = tool_msgs
+                        .iter()
+                        .map(|m| m.tool_call_id.as_deref().unwrap())
+                        .collect();
+                    assert_eq!(assistant_ids, vec!["wall_tc_1", "wall_tc_2"]);
+                    assert_eq!(assistant_ids, result_ids);
+                    for tm in &tool_msgs {
+                        let err_json: Value =
+                            serde_json::from_str(tm.content.as_deref().unwrap()).unwrap();
+                        assert_eq!(err_json["ok"], json!(false));
+                        assert_eq!(err_json["error"], json!("PROBE_WALL_TIME_EXCEEDED"));
+                    }
+                    Ok(ChatCompletion {
+                        id: "w_converge".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "stop".into(),
+                        content: Some(r#"{"converged":"wall"}"#.into()),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: Value::Null,
+                        elapsed_ms: 1,
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(wall_turns, 2);
+        assert_eq!(wall_out, r#"{"converged":"wall"}"#);
+
+        // 3. Empty or whitespace-only completions (both direct turn and post-tool convergence turn)
+        //    must return `Err("CRUISE_PROBE_EMPTY_COMPLETION")`.
+        for empty_content in [None, Some("   \n\t  ".to_owned())] {
+            let err = run_repo_probe_chat_loop(
+                "sess-empty-direct",
+                "sys",
+                "direct empty",
+                &roots,
+                2,
+                |_sid, _msgs, _tools, _max_tok| {
+                    Ok(ChatCompletion {
+                        id: "empty1".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "stop".into(),
+                        content: empty_content.clone(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: Value::Null,
+                        elapsed_ms: 1,
+                    })
+                },
+            )
+            .expect_err("empty direct completion must fail");
+            assert_eq!(err, "CRUISE_PROBE_EMPTY_COMPLETION");
+        }
+
+        let converge_empty_err = run_repo_probe_chat_loop(
+            "sess-empty-converge",
+            "sys",
+            "converge empty",
+            &roots,
+            1,
+            |_sid, _msgs, tools, _max_tok| {
+                if !tools.is_empty() {
+                    Ok(ChatCompletion {
+                        id: "step_tc".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "tool_calls".into(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "tc_once".into(),
+                            kind: "function".into(),
+                            function: ToolCallFunction {
+                                name: "repo_list_files".into(),
+                                arguments: r#"{"repo":"budget"}"#.into(),
+                            },
+                        }],
+                        usage: Value::Null,
+                        elapsed_ms: 1,
+                    })
+                } else {
+                    Ok(ChatCompletion {
+                        id: "final_empty".into(),
+                        model: "deepseek-v4.1-flash".into(),
+                        finish_reason: "length".into(),
+                        content: Some("  ".into()),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: Value::Null,
+                        elapsed_ms: 1,
+                    })
+                }
+            },
+        )
+        .expect_err("empty convergence completion must fail");
+        assert_eq!(converge_empty_err, "CRUISE_PROBE_EMPTY_COMPLETION");
     }
 }
