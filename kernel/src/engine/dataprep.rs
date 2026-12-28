@@ -3059,8 +3059,7 @@ mod tests {
         let stage = hot.join("tmp/_stage_pins_v2");
 
         // 1. Stream + layer filtering on 2026-12-10 (`raw` only, `okx/perp/trade` only):
-        let keep_raw_stream =
-            canonical.join("raw/v2-multi-venue/okx/perp/trade/BTC/2026-12-10/00");
+        let keep_raw_stream = canonical.join("raw/v2-multi-venue/okx/perp/trade/BTC/2026-12-10/00");
         let drop_raw_other_stream =
             canonical.join("raw/v2-multi-venue/binance/perp/bbo/BTC/2026-12-10/00");
         let drop_tape_unpinned_layer = canonical.join("tape/okx/perp/trade/BTC/2026-12-10/00");
@@ -3074,8 +3073,8 @@ mod tests {
         }
 
         // 2. Parquet `venue=.../market=.../stream=.../symbol=.../date=...` stream matching on 2026-12-11:
-        let keep_pq_stream = canonical
-            .join("parquet/venue=okx/market=perp/stream=trade/symbol=BTC/date=2026-12-11");
+        let keep_pq_stream =
+            canonical.join("parquet/venue=okx/market=perp/stream=trade/symbol=BTC/date=2026-12-11");
         let drop_pq_other_stream = canonical
             .join("parquet/venue=binance/market=perp/stream=bbo/symbol=BTC/date=2026-12-11");
         for d in [&keep_pq_stream, &drop_pq_other_stream] {
@@ -3201,9 +3200,7 @@ mod tests {
             "pinned okx/perp/trade raw stream must be retained"
         );
         assert!(
-            !canonical
-                .join("raw/v2-multi-venue/binance")
-                .exists(),
+            !canonical.join("raw/v2-multi-venue/binance").exists(),
             "unpinned binance/perp/bbo stream and empty parent dirs must be pruned"
         );
         assert!(
@@ -3535,8 +3532,8 @@ mod tests {
         let stage = hot.join("tmp/_stage_pins_v2_failclosed");
 
         let expired_raw = canonical.join("raw/v2-multi-venue/okx/perp/trade/BTC/2026-11-01/00");
-        let expired_pq = canonical
-            .join("parquet/venue=okx/market=perp/stream=trade/symbol=BTC/date=2026-11-01");
+        let expired_pq =
+            canonical.join("parquet/venue=okx/market=perp/stream=trade/symbol=BTC/date=2026-11-01");
         let expired_tape = canonical.join("tape/okx/perp/trade/BTC/2026-11-01/00");
         for d in [&expired_raw, &expired_pq, &expired_tape] {
             fs::create_dir_all(d).unwrap();

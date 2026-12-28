@@ -29,6 +29,7 @@ fn run() -> Result<()> {
     let mut print_token = false;
     let mut check = false;
     let mut ingest_federated = false;
+    let mut relay_callback = false;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -44,8 +45,12 @@ fn run() -> Result<()> {
             "--print-token" => print_token = true,
             "--check-providers" => check = true,
             "--ingest-federated" => ingest_federated = true,
+            "--relay-callback" => relay_callback = true,
             _ => return Err("ENGINE_ARGUMENT_INVALID".into()),
         }
+    }
+    if relay_callback {
+        return loop_decision_kernel::engine::callback_notify::relay_callback_from_stdin();
     }
     let mut config = EngineConfig::from_env()?;
     if let Some(path) = database {
@@ -88,11 +93,9 @@ fn run() -> Result<()> {
     let reaped_sidecars = job_watcher::purge_adopted_sidecar_rows(&store).unwrap_or(0);
     let recovered = store.recover_interrupted_with_tmux(&config.tmux_bin)?;
     let pruned = store.prune_managed_events().unwrap_or(0);
-    let discovered = workspace_memory::discover_and_sync(
-        &store,
-        &workspace_memory::default_scan_roots(),
-    )
-    .unwrap_or(0);
+    let discovered =
+        workspace_memory::discover_and_sync(&store, &workspace_memory::default_scan_roots())
+            .unwrap_or(0);
     eprintln!(
         "loop-engine: db={} schema={} recovered={} reaped_sidecars={} pruned_events={} workspaces={}",
         config.db_path.display(),

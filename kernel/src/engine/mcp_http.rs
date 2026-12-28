@@ -1474,12 +1474,16 @@ fn route_request(req: HttpRequest, state: &AppState) -> HttpResponse {
 
     if req.method == "OPTIONS" {
         return match path {
-            "/" | "/robots.txt" | "/google5a9fbe004c858c50.html" | "/favicon.ico" | "/favicon.png" | "/icon.png" | "/apple-touch-icon.png" => {
-                HttpResponse::empty(204)
-                    .with_header("Allow", "GET, HEAD, OPTIONS")
-                    .with_header("Access-Control-Allow-Origin", "*")
-                    .with_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-            }
+            "/"
+            | "/robots.txt"
+            | "/google5a9fbe004c858c50.html"
+            | "/favicon.ico"
+            | "/favicon.png"
+            | "/icon.png"
+            | "/apple-touch-icon.png" => HttpResponse::empty(204)
+                .with_header("Allow", "GET, HEAD, OPTIONS")
+                .with_header("Access-Control-Allow-Origin", "*")
+                .with_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
             "/.well-known/oauth-protected-resource"
             | "/.well-known/oauth-protected-resource/mcp"
             | "/mcp/.well-known/oauth-protected-resource"
@@ -1583,7 +1587,11 @@ fn route_request(req: HttpRequest, state: &AppState) -> HttpResponse {
                 return HttpResponse::json(405, &json!({"error": "method_not_allowed"}))
                     .with_header("Allow", "GET, HEAD, OPTIONS");
             }
-            HttpResponse::bytes(200, "text/plain; charset=utf-8", b"User-agent: *\nAllow: /\n")
+            HttpResponse::bytes(
+                200,
+                "text/plain; charset=utf-8",
+                b"User-agent: *\nAllow: /\n",
+            )
         }
         "/favicon.ico" => {
             if !matches!(req.method.as_str(), "GET" | "HEAD") {

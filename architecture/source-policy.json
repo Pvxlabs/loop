@@ -1567,6 +1567,12 @@
     "kernel/src/engine/mod.rs"
    ]
   },
+  "kernel/src/engine/callback_notify.rs": {
+   "role": "runtime",
+   "dependencies": [
+    "kernel/src/engine/mod.rs"
+   ]
+  },
   "kernel/src/engine/campaigns.rs": {
    "role": "runtime",
    "dependencies": [
@@ -1607,6 +1613,7 @@
    "role": "runtime",
    "dependencies": [
     "kernel/src/engine/agy_hooks.rs",
+    "kernel/src/engine/callback_notify.rs",
     "kernel/src/engine/campaigns.rs",
     "kernel/src/engine/capsules.rs",
     "kernel/src/engine/config.rs",

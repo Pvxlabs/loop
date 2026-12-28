@@ -3075,6 +3075,14 @@ impl Store {
             )?;
         }
         db(transaction.commit())?;
+        drop(connection);
+        if changed > 0 {
+            crate::engine::callback_notify::spawn_task_callback(
+                self,
+                task_ref,
+                model::STAGE_WAITING_INPUT,
+            );
+        }
         Ok(changed > 0)
     }
 
@@ -3368,6 +3376,7 @@ impl Store {
             finish.state,
             finish.result_text.as_deref(),
         );
+        crate::engine::callback_notify::spawn_task_callback(self, task_ref, finish_state);
         if finish.state == model::TASK_COMPLETED
             && let Some(result_text) = finish
                 .result_text
