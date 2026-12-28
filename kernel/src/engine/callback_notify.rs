@@ -40,6 +40,7 @@ pub struct CallbackConfig {
     pub to: String,
     pub app_password: Zeroizing<String>,
     pub all_tasks: bool,
+    pub proxy: Option<String>,
     pub relay_ssh: Option<String>,
     pub relay_bin: String,
 }
@@ -52,6 +53,7 @@ impl std::fmt::Debug for CallbackConfig {
             .field("to", &self.to)
             .field("app_password", &"<redacted>")
             .field("all_tasks", &self.all_tasks)
+            .field("proxy", &self.proxy)
             .field("relay_ssh", &self.relay_ssh)
             .field("relay_bin", &self.relay_bin)
             .finish()
@@ -146,6 +148,10 @@ pub fn parse_config(raw: &str) -> CallbackConfig {
             .collect(),
     );
     let all_tasks = pick("LOOP_CALLBACK_ALL_TASKS") == Some("1");
+    let proxy = pick("LOOP_CALLBACK_PROXY")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     let relay_ssh = pick("LOOP_CALLBACK_RELAY_SSH")
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -161,6 +167,7 @@ pub fn parse_config(raw: &str) -> CallbackConfig {
         to,
         app_password,
         all_tasks,
+        proxy,
         relay_ssh,
         relay_bin,
     }
@@ -529,16 +536,35 @@ pub fn relay_callback_from_stdin() -> Result<()> {
     send_notice_direct(&notice, &config)
 }
 
+fn effective_proxy(config: &CallbackConfig) -> Option<String> {
+    if let Some(proxy) = config.proxy.as_deref() {
+        return Some(proxy.to_owned());
+    }
+    for key in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn run_curl(message: &[u8], config: &CallbackConfig, netrc_path: &Path) -> Result<()> {
-    let mut child = Command::new("curl")
-        .arg("--silent")
+    let mut cmd = Command::new("curl");
+    cmd.arg("--silent")
         .arg("--show-error")
         .arg("--fail")
         .arg("--connect-timeout")
         .arg("8")
         .arg("--max-time")
         .arg("15")
-        .arg("--ssl-reqd")
+        .arg("--ssl-reqd");
+    if let Some(proxy) = effective_proxy(config) {
+        cmd.arg("--proxy").arg(proxy);
+    }
+    let mut child = cmd
         .arg("--url")
         .arg(&config.smtp_url)
         .arg("--mail-from")
@@ -882,11 +908,13 @@ mod tests {
 
     #[test]
     fn relay_ssh_config_and_notice_json_roundtrip() {
-        let cfg = parse_config("LOOP_CALLBACK_RELAY_SSH=p620\n");
+        let cfg =
+            parse_config("LOOP_CALLBACK_RELAY_SSH=p620\nLOOP_CALLBACK_PROXY=proxy.local:7893\n");
         assert!(cfg.is_complete());
         assert!(!cfg.has_direct_smtp());
         assert_eq!(cfg.relay_ssh.as_deref(), Some("p620"));
         assert_eq!(cfg.relay_bin, DEFAULT_RELAY_BIN);
+        assert_eq!(cfg.proxy.as_deref(), Some("proxy.local:7893"));
 
         let notice = CallbackNotice {
             task_ref: "tsk_imac_1".into(),
