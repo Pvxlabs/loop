@@ -40,8 +40,8 @@ use zeroize::Zeroizing;
 pub const DEFAULT_MCP_HTTP_PORT: u16 = 18_790;
 /// Short-lived one-time OAuth 2.0 authorization code lifetime (5 minutes).
 pub const AUTH_CODE_TTL_SECS: u64 = 300;
-/// Short-lived OAuth 2.0 Bearer access token lifetime (1 hour).
-pub const ACCESS_TOKEN_TTL_SECS: u64 = 3_600;
+/// OAuth 2.0 Bearer access token lifetime (7 days) for single-owner remote MCP.
+pub const ACCESS_TOKEN_TTL_SECS: u64 = 7 * 86_400;
 /// Long-lived non-rotating OAuth 2.0 refresh token lifetime (180 days).
 pub const REFRESH_TOKEN_TTL_SECS: u64 = 180 * 86_400;
 
@@ -633,7 +633,7 @@ impl OAuthStore {
         })
     }
 
-    /// Issue a fresh 1-hour `access_token` from a valid 180-day `refresh_token`
+    /// Issue a fresh 7-day `access_token` from a valid 180-day `refresh_token`
     /// without rotating or invalidating the `refresh_token`.
     pub fn refresh_access_token(
         &self,
@@ -2802,7 +2802,7 @@ mod tests {
         let access_1 = tok_json["access_token"].as_str().unwrap().to_owned();
         let refresh_1 = tok_json["refresh_token"].as_str().unwrap().to_owned();
         assert_eq!(tok_json["token_type"], "Bearer");
-        assert_eq!(tok_json["expires_in"], 3600);
+        assert_eq!(tok_json["expires_in"], ACCESS_TOKEN_TTL_SECS);
 
         // Replaying the same authorization_code must fail.
         let replay_resp = send_http(
