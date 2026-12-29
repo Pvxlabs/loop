@@ -30,6 +30,10 @@ pub const DEFAULT_RELAY_BIN: &str = "/home/pvxlabs/.local/bin/loop-engine";
 pub const SUMMARY_LIMIT: usize = 400;
 const CURL_ERROR_LIMIT: usize = 200;
 const MAX_RELAY_STDIN_BYTES: usize = 32 * 1024;
+/// Backoff delays (seconds) between transient SMTP curl retries (4 attempts total).
+const DIRECT_RETRY_DELAYS_SECS: &[u64] = &[2, 5, 10];
+/// Backoff delays (seconds) between transient SSH relay transport retries (3 attempts total).
+const RELAY_RETRY_DELAYS_SECS: &[u64] = &[2, 5];
 
 /// Parsed `~/.config/loop/callback.env` settings. The app password is held in
 /// a `Zeroizing<String>` and redacted from `Debug` output.
@@ -428,6 +432,43 @@ pub fn smtp_host_from_url(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+/// Transient curl exit codes caused by proxy/network/TLS handshake hiccups.
+/// Auth failures (67), bad URLs (3), and cert errors (60) fail fast.
+fn is_retryable_curl_code(code: Option<i32>) -> bool {
+    matches!(code, None | Some(5 | 6 | 7 | 28 | 35 | 52 | 55 | 56))
+}
+
+fn run_with_retry<F, S>(delays_secs: &[u64], mut attempt_fn: F, mut sleep_fn: S) -> Result<()>
+where
+    F: FnMut() -> std::result::Result<(), AttemptError>,
+    S: FnMut(u64),
+{
+    let total_attempts = delays_secs.len() + 1;
+    for attempt in 1..=total_attempts {
+        match attempt_fn() {
+            Ok(()) => return Ok(()),
+            Err(AttemptError::Fatal(msg)) => return Err(msg),
+            Err(AttemptError::Retryable(msg)) => {
+                if let Some(&delay) = delays_secs.get(attempt - 1) {
+                    eprintln!(
+                        "loop-callback: attempt {attempt}/{total_attempts} transient failure ({msg}); retrying in {delay}s"
+                    );
+                    sleep_fn(delay);
+                } else {
+                    return Err(msg);
+                }
+            }
+        }
+    }
+    Err("callback retry loop exhausted".to_owned())
+}
+
 fn send_notice_direct(notice: &CallbackNotice, config: &CallbackConfig) -> Result<()> {
     if cfg!(test) {
         return Ok(());
@@ -454,19 +495,19 @@ fn send_notice_direct(notice: &CallbackNotice, config: &CallbackConfig) -> Resul
     temp.as_file_mut()
         .flush()
         .map_err(|err| format!("temp netrc flush failed: {err}"))?;
-    run_curl(message.as_bytes(), config, temp.path())
+    let netrc_path = temp.path();
+    run_with_retry(
+        DIRECT_RETRY_DELAYS_SECS,
+        || run_curl_once(message.as_bytes(), config, netrc_path),
+        |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+    )
 }
 
-fn send_notice_via_ssh_relay(
-    notice: &CallbackNotice,
+fn run_ssh_relay_once(
+    payload: &[u8],
     relay_host: &str,
     relay_bin: &str,
-) -> Result<()> {
-    if cfg!(test) {
-        return Ok(());
-    }
-    let payload =
-        serde_json::to_vec(notice).map_err(|err| format!("callback relay json failed: {err}"))?;
+) -> std::result::Result<(), AttemptError> {
     let mut child = Command::new("ssh")
         .arg("-o")
         .arg("BatchMode=yes")
@@ -479,28 +520,55 @@ fn send_notice_via_ssh_relay(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("callback relay ssh spawn failed: {err}"))?;
+        .map_err(|err| {
+            AttemptError::Retryable(format!("callback relay ssh spawn failed: {err}"))
+        })?;
     if let Some(mut stdin) = child.stdin.take()
-        && let Err(err) = stdin.write_all(&payload)
+        && let Err(err) = stdin.write_all(payload)
     {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("callback relay stdin failed: {err}"));
+        return Err(AttemptError::Retryable(format!(
+            "callback relay stdin failed: {err}"
+        )));
     }
     let output = child
         .wait_with_output()
-        .map_err(|err| format!("callback relay ssh wait failed: {err}"))?;
+        .map_err(|err| AttemptError::Retryable(format!("callback relay ssh wait failed: {err}")))?;
     if !output.status.success() {
         let detail = sanitize_single_line(&String::from_utf8_lossy(&output.stderr));
         let detail = truncate_chars(&detail, CURL_ERROR_LIMIT);
-        let code = output
-            .status
-            .code()
+        let raw_code = output.status.code();
+        let code = raw_code
             .map(|code| code.to_string())
             .unwrap_or_else(|| "signal".to_owned());
-        return Err(format!("callback relay failed ({code}): {detail}"));
+        let msg = format!("callback relay failed ({code}): {detail}");
+        // Exit 255 or signal indicates SSH transport failure; non-255 means the
+        // remote --relay-callback already ran its own SMTP retry loop.
+        return if matches!(raw_code, None | Some(255)) {
+            Err(AttemptError::Retryable(msg))
+        } else {
+            Err(AttemptError::Fatal(msg))
+        };
     }
     Ok(())
+}
+
+fn send_notice_via_ssh_relay(
+    notice: &CallbackNotice,
+    relay_host: &str,
+    relay_bin: &str,
+) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let payload =
+        serde_json::to_vec(notice).map_err(|err| format!("callback relay json failed: {err}"))?;
+    run_with_retry(
+        RELAY_RETRY_DELAYS_SECS,
+        || run_ssh_relay_once(&payload, relay_host, relay_bin),
+        |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+    )
 }
 
 fn send_task_callback(task: &model::TaskRow, event: &str, config: &CallbackConfig) -> Result<()> {
@@ -551,7 +619,11 @@ fn effective_proxy(config: &CallbackConfig) -> Option<String> {
     None
 }
 
-fn run_curl(message: &[u8], config: &CallbackConfig, netrc_path: &Path) -> Result<()> {
+fn run_curl_once(
+    message: &[u8],
+    config: &CallbackConfig,
+    netrc_path: &Path,
+) -> std::result::Result<(), AttemptError> {
     let mut cmd = Command::new("curl");
     cmd.arg("--silent")
         .arg("--show-error")
@@ -579,26 +651,30 @@ fn run_curl(message: &[u8], config: &CallbackConfig, netrc_path: &Path) -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("curl spawn failed: {err}"))?;
+        .map_err(|err| AttemptError::Retryable(format!("curl spawn failed: {err}")))?;
     if let Some(mut stdin) = child.stdin.take()
         && let Err(err) = stdin.write_all(message)
     {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("curl stdin failed: {err}"));
+        return Err(AttemptError::Retryable(format!("curl stdin failed: {err}")));
     }
     let output = child
         .wait_with_output()
-        .map_err(|err| format!("curl wait failed: {err}"))?;
+        .map_err(|err| AttemptError::Retryable(format!("curl wait failed: {err}")))?;
     if !output.status.success() {
         let detail = sanitize_single_line(&String::from_utf8_lossy(&output.stderr));
         let detail = truncate_chars(&detail, CURL_ERROR_LIMIT);
-        let code = output
-            .status
-            .code()
+        let raw_code = output.status.code();
+        let code = raw_code
             .map(|code| code.to_string())
             .unwrap_or_else(|| "signal".to_owned());
-        return Err(format!("curl failed ({code}): {detail}"));
+        let msg = format!("curl failed ({code}): {detail}");
+        return if is_retryable_curl_code(raw_code) {
+            Err(AttemptError::Retryable(msg))
+        } else {
+            Err(AttemptError::Fatal(msg))
+        };
     }
     Ok(())
 }
@@ -929,5 +1005,76 @@ mod tests {
         let encoded = serde_json::to_vec(&notice).unwrap();
         let decoded: CallbackNotice = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, notice);
+    }
+
+    #[test]
+    fn retryable_curl_codes_cover_tls_and_network_but_fail_fast_on_auth() {
+        for code in [
+            None,
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(28),
+            Some(35),
+            Some(52),
+            Some(55),
+            Some(56),
+        ] {
+            assert!(is_retryable_curl_code(code), "expected retryable: {code:?}");
+        }
+        for code in [Some(3), Some(22), Some(60), Some(67)] {
+            assert!(!is_retryable_curl_code(code), "expected fatal: {code:?}");
+        }
+    }
+
+    #[test]
+    fn run_with_retry_recovers_after_transient_failures_and_stops_on_fatal() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let res = run_with_retry(
+            DIRECT_RETRY_DELAYS_SECS,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(AttemptError::Retryable(
+                        "curl failed (35): SSL_ERROR_SYSCALL".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |secs| sleeps.push(secs),
+        );
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, vec![2, 5]);
+
+        let mut fatal_attempts = 0usize;
+        let mut fatal_sleeps = Vec::new();
+        let fatal = run_with_retry(
+            DIRECT_RETRY_DELAYS_SECS,
+            || {
+                fatal_attempts += 1;
+                Err(AttemptError::Fatal("curl failed (67): Login denied".into()))
+            },
+            |secs| fatal_sleeps.push(secs),
+        );
+        assert_eq!(fatal.unwrap_err(), "curl failed (67): Login denied");
+        assert_eq!(fatal_attempts, 1);
+        assert!(fatal_sleeps.is_empty());
+
+        let mut exhausted_attempts = 0usize;
+        let mut exhausted_sleeps = Vec::new();
+        let exhausted = run_with_retry(
+            DIRECT_RETRY_DELAYS_SECS,
+            || {
+                exhausted_attempts += 1;
+                Err(AttemptError::Retryable("curl failed (35): tls drop".into()))
+            },
+            |secs| exhausted_sleeps.push(secs),
+        );
+        assert_eq!(exhausted.unwrap_err(), "curl failed (35): tls drop");
+        assert_eq!(exhausted_attempts, 4);
+        assert_eq!(exhausted_sleeps, vec![2, 5, 10]);
     }
 }
