@@ -720,33 +720,33 @@ struct WorkspacePaneView: View {
                 handoffFlash = false
             }
         } label: {
-            let baseLabel = HStack(spacing: 4) {
-                Image(systemName: handoffFlash ? "checkmark" : "sparkles")
-                    .font(.system(size: 10, weight: .regular))
-                Text(handoffFlash ? "已发回" : "回 Gemini")
-                    .font(DS.Font.micro)
-            }
-            .foregroundStyle(handoffFlash ? DS.Palette.success : (geminiHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary))
-            .padding(.horizontal, embedded ? 8 : 11)
-            .frame(height: embedded ? 26 : 32)
-            .background(
-                Capsule().fill(Color.primary.opacity(geminiHovering ? 0.08 : 0))
-            )
-            .contentShape(Capsule())
+            let size: CGFloat = embedded ? 26 : 32
+            let baseLabel = Image(systemName: handoffFlash ? "checkmark" : "sparkles")
+                .font(.system(size: embedded ? 11.5 : 12.5, weight: .medium))
+                .foregroundStyle(handoffFlash ? DS.Palette.success : DS.Palette.accent)
+                .shadow(color: (handoffFlash ? DS.Palette.success : DS.Palette.accent).opacity(0.4), radius: 4, y: 0)
+                .frame(width: size, height: size)
+                .background(
+                    Circle().fill(
+                        (handoffFlash ? DS.Palette.success : DS.Palette.accent)
+                            .opacity(geminiHovering ? 0.22 : 0.14)
+                    )
+                )
+                .contentShape(Circle())
 
             if embedded {
                 baseLabel
             } else {
                 baseLabel
-                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffect(.regular.interactive(), in: .circle)
             }
         }
         .buttonStyle(.plain)
         .focusable(false)
         .fixedSize()
         .onHover { geminiHovering = $0 }
-        .help("回 Gemini · 源头：\(originTitle)")
-        .accessibilityLabel("回 Gemini")
+        .help("自动回推已就绪 · 源头：\(originTitle)（点击可手动回推）")
+        .accessibilityLabel("自动回推已就绪")
     }
 
     // MARK: Content
