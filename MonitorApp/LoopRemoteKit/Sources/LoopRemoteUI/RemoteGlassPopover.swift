@@ -12,41 +12,66 @@ enum RemoteMotion {
     static let rowAction: Animation = .snappy(duration: 0.26, extraBounce: 0.0)
 }
 
-/// Lightweight native haptic helpers for explicit actions where SwiftUI system
-/// controls do not already emit built-in feedback.
+/// Lightweight native haptic helpers reusing warm static generators so rapid navigation taps
+/// never pay synchronous Taptic Engine generator instantiation latency on the main thread.
 enum RemoteHaptics {
+    #if os(iOS)
+    @MainActor private static let lightGenerator: UIImpactFeedbackGenerator = {
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.prepare()
+        return gen
+    }()
+
+    @MainActor private static let mediumGenerator: UIImpactFeedbackGenerator = {
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.prepare()
+        return gen
+    }()
+
+    @MainActor private static let notificationGenerator: UINotificationFeedbackGenerator = {
+        let gen = UINotificationFeedbackGenerator()
+        gen.prepare()
+        return gen
+    }()
+    #endif
+
     @MainActor
     static func lightImpact() {
         #if os(iOS)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        lightGenerator.impactOccurred()
+        lightGenerator.prepare()
         #endif
     }
 
     @MainActor
     static func mediumImpact() {
         #if os(iOS)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        mediumGenerator.impactOccurred()
+        mediumGenerator.prepare()
         #endif
     }
 
     @MainActor
     static func success() {
         #if os(iOS)
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        notificationGenerator.notificationOccurred(.success)
+        notificationGenerator.prepare()
         #endif
     }
 
     @MainActor
     static func warning() {
         #if os(iOS)
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        notificationGenerator.notificationOccurred(.warning)
+        notificationGenerator.prepare()
         #endif
     }
 
     @MainActor
     static func error() {
         #if os(iOS)
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        notificationGenerator.notificationOccurred(.error)
+        notificationGenerator.prepare()
         #endif
     }
 }

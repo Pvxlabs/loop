@@ -585,4 +585,36 @@ final class LoopCoreTests: XCTestCase {
         let decoded = try decoder.decode(CruiseProposal.self, from: payload)
         XCTAssertTrue(decoded.readOnly)
     }
+
+    func testStructuredOptionParserCachesPositiveAndNegativeResultsDeterministically() {
+        let choiceMarkdown = """
+        请确认发布方案：
+        - A (推荐): 仅更新 iOS 客户端连接与缓存层
+        - B: 同步重启全部节点守护进程
+        """
+        let first = StructuredOptionParser.parse(choiceMarkdown)
+        let second = StructuredOptionParser.parse(choiceMarkdown)
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first?.options.count, 2)
+
+        let plainSummary = "已完成 42 项单元测试回归验证，所有指标符合门禁要求。"
+        XCTAssertNil(StructuredOptionParser.parse(plainSummary))
+        XCTAssertNil(StructuredOptionParser.parse(plainSummary))
+    }
+
+    func testRemoteHubClientIdentifierFastPathRejectsInvalidCharacters() async throws {
+        let hubURL = makeURL(scheme: "https", host: "hub.local.ts.net", port: 18789)
+        let session = makeMockSession()
+        let client = try RemoteHubClient(baseURL: hubURL, bearerToken: fixtureValue, session: session)
+
+        for bad in ["", "../etc/passwd", "tsk space", "tsk/1", String(repeating: "x", count: 129)] {
+            do {
+                _ = try await client.task(bad)
+                XCTFail("Expected badRequest for \(bad)")
+            } catch let err as RemoteClientError {
+                XCTAssertEqual(err, .badRequest("INVALID_IDENTIFIER"))
+            }
+        }
+    }
 }

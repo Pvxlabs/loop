@@ -17,8 +17,10 @@ public struct RemoteTaskDetailView: View {
     @State private var task: ObservedTask
     @State private var priorTurns: [ObservedTask] = []
     @State private var priorTurnActivities: [String: [RemoteActivityMessage]] = [:]
+    @State private var priorTurnTranscripts: [String: RemoteTranscriptSnapshot] = [:]
     @State private var expandedPriorPrompts: Set<String> = []
     @State private var activityMessages: [RemoteActivityMessage] = []
+    @State private var cachedTranscript = RemoteTranscriptSnapshot()
     @State private var activityCursor: String? = nil
     @State private var activityUnavailableOnHub = false
     @State private var expandPrompt = false
@@ -67,14 +69,6 @@ public struct RemoteTaskDetailView: View {
         priorTurns.first?.remoteDisplayTitle ?? store.threadTitle(for: task)
     }
 
-    private var transcript: RemoteTranscriptSnapshot {
-        RemoteTranscriptBuilder.build(
-            from: activityMessages,
-            isTerminal: !task.remoteStatus.isLive,
-            hasBlocker: task.blocker != nil
-        )
-    }
-
     private var canSendReply: Bool {
         task.readOnly != true && task.observationId == nil
     }
@@ -89,8 +83,30 @@ public struct RemoteTaskDetailView: View {
         return "继续追问或发送新指令…"
     }
 
+    private func rebuildCachedTranscript(for targetTask: ObservedTask, messages: [RemoteActivityMessage]) {
+        let next = RemoteTranscriptBuilder.build(
+            from: messages,
+            isTerminal: !targetTask.remoteStatus.isLive,
+            hasBlocker: targetTask.blocker != nil
+        )
+        if next != cachedTranscript {
+            cachedTranscript = next
+        }
+    }
+
+    private func applyTaskUpdate(_ next: ObservedTask) {
+        let prevTerminal = !task.remoteStatus.isLive
+        let prevHasBlocker = task.blocker != nil
+        task = next
+        let nextTerminal = !next.remoteStatus.isLive
+        let nextHasBlocker = next.blocker != nil
+        if (prevTerminal != nextTerminal || prevHasBlocker != nextHasBlocker) && !activityMessages.isEmpty {
+            rebuildCachedTranscript(for: next, messages: activityMessages)
+        }
+    }
+
     public var body: some View {
-        let snap = transcript
+        let snap = cachedTranscript
 
         ZStack(alignment: .top) {
             RemoteSemanticSurface.canvas.ignoresSafeArea()
@@ -178,6 +194,7 @@ public struct RemoteTaskDetailView: View {
                                 .foregroundStyle(.secondary)
                                 .tracking(0.4)
                             RemoteMarkdownView(markdown: outputMarkdown)
+                                .equatable()
                         }
                     }
 
@@ -320,7 +337,7 @@ public struct RemoteTaskDetailView: View {
             Button {
                 Task {
                     if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-                        withAnimation(RemoteMotion.rowAction) { task = fresh }
+                        withAnimation(RemoteMotion.rowAction) { applyTaskUpdate(fresh) }
                     }
                     if let execRef = task.executionRef, !execRef.isEmpty,
                        let page = try? await store.fetchActivity(taskRef: task.taskRef, executionRef: execRef, after: activityCursor) {
@@ -448,12 +465,7 @@ public struct RemoteTaskDetailView: View {
 
     @ViewBuilder
     private func priorTurnSection(_ prior: ObservedTask, turnNumber: Int) -> some View {
-        let priorMsgs = priorTurnActivities[prior.taskRef] ?? []
-        let priorSnap = RemoteTranscriptBuilder.build(
-            from: priorMsgs,
-            isTerminal: true,
-            hasBlocker: prior.blocker != nil
-        )
+        let priorSnap = priorTurnTranscripts[prior.taskRef] ?? RemoteTranscriptSnapshot()
         let priorOutput: String? = {
             if !priorSnap.assistantEntries.isEmpty {
                 return priorSnap.assistantEntries.map(\.markdown).joined(separator: "\n\n")
@@ -481,6 +493,7 @@ public struct RemoteTaskDetailView: View {
                         .foregroundStyle(.secondary)
                         .tracking(0.4)
                     RemoteMarkdownView(markdown: priorOutput)
+                        .equatable()
                 }
             } else if let blocker = prior.blocker {
                 blockerCard(code: blocker.code, message: blocker.message)
@@ -791,8 +804,9 @@ public struct RemoteTaskDetailView: View {
 
     private func mergeSnapshotFromStore(_ fresh: ObservedTask) {
         let preservedJobs = fresh.jobs.isEmpty && !task.jobs.isEmpty ? task.jobs : fresh.jobs
+        let merged: ObservedTask
         if preservedJobs != fresh.jobs {
-            task = ObservedTask(
+            merged = ObservedTask(
                 schemaVersion: fresh.schemaVersion,
                 taskRef: fresh.taskRef,
                 executionRef: fresh.executionRef ?? task.executionRef,
@@ -842,8 +856,9 @@ public struct RemoteTaskDetailView: View {
                 readOnly: fresh.readOnly
             )
         } else {
-            task = fresh
+            merged = fresh
         }
+        applyTaskUpdate(merged)
     }
 
     private func acceptActivityPage(_ page: RemoteActivityPage) {
@@ -857,9 +872,10 @@ public struct RemoteTaskDetailView: View {
             for item in page.items where item.revision >= (byID[item.id]?.revision ?? -1) {
                 byID[item.id] = item
             }
-            let merged = byID.values.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+            let merged = Array(byID.values.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }.suffix(400))
             if merged != activityMessages {
-                activityMessages = Array(merged.suffix(400))
+                activityMessages = merged
+                rebuildCachedTranscript(for: task, messages: merged)
             }
         }
         if let next = page.nextCursor, !next.isEmpty {
@@ -875,7 +891,7 @@ public struct RemoteTaskDetailView: View {
             chain.append(task)
         }
 
-        // Walk up `parentTaskId` even if the ancestor aged out of the 50-row recent cache.
+        // Walk up `parentTaskId` even if the ancestor aged out of the recent cache.
         var seenRefs = Set(chain.map(\.taskRef))
         for _ in 0..<8 {
             guard let parentRef = chain.first?.parentTaskId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -896,41 +912,91 @@ public struct RemoteTaskDetailView: View {
             if !priorTurns.isEmpty { priorTurns = [] }
             return
         }
-        priorTurns = earlier
 
-        for idx in earlier.indices {
-            guard !Task.isCancelled else { return }
-            var turn = earlier[idx]
-            if turn.executionRef == nil || turn.finalResult == nil {
-                if let detailed = try? await store.fetchTaskDetail(turn.taskRef) {
-                    turn = detailed
-                    if let pos = priorTurns.firstIndex(where: { $0.taskRef == detailed.taskRef }) {
-                        priorTurns[pos] = detailed
+        // Fetch details & activities for all prior turns concurrently and commit once to avoid N layout jumps.
+        let storeRef = store
+        let hydrated = await withTaskGroup(
+            of: (Int, ObservedTask, [RemoteActivityMessage], RemoteTranscriptSnapshot).self
+        ) { group in
+            for (idx, initialTurn) in earlier.enumerated() {
+                group.addTask {
+                    var turn = initialTurn
+                    if turn.executionRef == nil || turn.finalResult == nil {
+                        if let detailed = try? await storeRef.fetchTaskDetail(turn.taskRef) {
+                            turn = detailed
+                        }
                     }
+                    var sortedMsgs: [RemoteActivityMessage] = []
+                    if let execRef = turn.executionRef, !execRef.isEmpty,
+                       let page = try? await storeRef.fetchActivity(taskRef: turn.taskRef, executionRef: execRef, after: nil, limit: 240),
+                       !page.items.isEmpty {
+                        sortedMsgs = page.items.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+                    }
+                    let snap = RemoteTranscriptBuilder.build(
+                        from: sortedMsgs,
+                        isTerminal: true,
+                        hasBlocker: turn.blocker != nil
+                    )
+                    return (idx, turn, sortedMsgs, snap)
                 }
             }
-            if let execRef = turn.executionRef, !execRef.isEmpty,
-               let page = try? await store.fetchActivity(taskRef: turn.taskRef, executionRef: execRef, after: nil, limit: 240),
-               !page.items.isEmpty {
-                priorTurnActivities[turn.taskRef] = page.items.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+
+            var results: [(Int, ObservedTask, [RemoteActivityMessage], RemoteTranscriptSnapshot)] = []
+            results.reserveCapacity(earlier.count)
+            for await item in group {
+                results.append(item)
             }
+            return results.sorted { $0.0 < $1.0 }
         }
+
+        guard !Task.isCancelled else { return }
+        var finalTurns: [ObservedTask] = []
+        finalTurns.reserveCapacity(hydrated.count)
+        var nextActivities = priorTurnActivities
+        var nextTranscripts = priorTurnTranscripts
+        for (_, turn, msgs, snap) in hydrated {
+            finalTurns.append(turn)
+            if !msgs.isEmpty {
+                nextActivities[turn.taskRef] = msgs
+            }
+            nextTranscripts[turn.taskRef] = snap
+        }
+        priorTurns = finalTurns
+        priorTurnActivities = nextActivities
+        priorTurnTranscripts = nextTranscripts
     }
 
     private func runLiveDetailAndActivityLoop() async {
+        // Yield once so UINavigationController commits its first 120Hz push animation frame cleanly.
+        await Task.yield()
+
         // Optimistic pending dispatch hasn't received its real Hub taskRef yet; wait for promotion.
         if task.taskRef.hasPrefix("tsk_pending_") {
             await loadPriorConversationTurns()
             return
         }
 
-        if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-            task = fresh
+        let currentRef = task.taskRef
+        let initialExecRef = task.executionRef
+
+        // Fetch task detail, initial activity (when executionRef is already known), and prior turns in parallel!
+        async let freshDetailReq: ObservedTask? = try? await store.fetchTaskDetail(currentRef)
+        async let initialActivityReq: RemoteActivityPage? = {
+            guard let execRef = initialExecRef, !execRef.isEmpty else { return nil }
+            return try? await store.fetchActivity(taskRef: currentRef, executionRef: execRef, after: nil, limit: 240)
+        }()
+        async let priorTurnsWork: Void = loadPriorConversationTurns()
+
+        let (freshDetail, initialActivity, _) = await (freshDetailReq, initialActivityReq, priorTurnsWork)
+        guard !Task.isCancelled else { return }
+
+        if let freshDetail {
+            applyTaskUpdate(freshDetail)
         }
 
-        await loadPriorConversationTurns()
-
-        if let execRef = task.executionRef, !execRef.isEmpty {
+        if let initialActivity {
+            acceptActivityPage(initialActivity)
+        } else if let execRef = task.executionRef, !execRef.isEmpty {
             if let page = try? await store.fetchActivity(taskRef: task.taskRef, executionRef: execRef, after: nil, limit: 240) {
                 acceptActivityPage(page)
             }
@@ -946,7 +1012,7 @@ public struct RemoteTaskDetailView: View {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     guard !Task.isCancelled else { break }
                     if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
-                        task = fresh
+                        applyTaskUpdate(fresh)
                     }
                 }
             }
@@ -1099,7 +1165,7 @@ public struct RemoteTaskDetailView: View {
                 }
                 if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
                     withAnimation(RemoteMotion.snappy) {
-                        task = fresh
+                        applyTaskUpdate(fresh)
                     }
                 }
             } catch {
@@ -1116,6 +1182,7 @@ public struct RemoteTaskDetailView: View {
         // Terminal task (completed / failed / cancelled): start a 0ms optimistic follow-up turn.
         let previousTask = task
         let previousMessages = activityMessages
+        let previousTranscript = cachedTranscript
         let previousCursor = activityCursor
         let title = threadTitle
 
@@ -1125,6 +1192,23 @@ public struct RemoteTaskDetailView: View {
             threadTitle: title
         )
 
+        let optimisticMessages = [
+            RemoteActivityMessage(
+                id: "optimistic_user_\(optimisticChild.taskRef)",
+                ordinal: 1,
+                timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
+                kind: "user",
+                text: text,
+                role: "user",
+                itemType: "message"
+            )
+        ]
+        let optimisticTranscript = RemoteTranscriptBuilder.build(
+            from: optimisticMessages,
+            isTerminal: false,
+            hasBlocker: false
+        )
+
         withAnimation(RemoteMotion.snappy) {
             if !priorTurns.contains(where: { $0.taskRef == previousTask.taskRef }) {
                 priorTurns.append(previousTask)
@@ -1132,18 +1216,14 @@ public struct RemoteTaskDetailView: View {
             if !previousMessages.isEmpty {
                 priorTurnActivities[previousTask.taskRef] = previousMessages
             }
+            priorTurnTranscripts[previousTask.taskRef] = RemoteTranscriptBuilder.build(
+                from: previousMessages,
+                isTerminal: true,
+                hasBlocker: previousTask.blocker != nil
+            )
             task = optimisticChild
-            activityMessages = [
-                RemoteActivityMessage(
-                    id: "optimistic_user_\(optimisticChild.taskRef)",
-                    ordinal: 1,
-                    timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
-                    kind: "user",
-                    text: text,
-                    role: "user",
-                    itemType: "message"
-                )
-            ]
+            activityMessages = optimisticMessages
+            cachedTranscript = optimisticTranscript
             activityCursor = nil
             activityUnavailableOnHub = false
             actionFeedback = nil
@@ -1163,7 +1243,7 @@ public struct RemoteTaskDetailView: View {
                     readOnly: false
                 )
             withAnimation(RemoteMotion.snappy) {
-                task = promoted
+                applyTaskUpdate(promoted)
             }
         case .failure(let error):
             RemoteHaptics.error()
@@ -1171,6 +1251,7 @@ public struct RemoteTaskDetailView: View {
                 priorTurns.removeAll { $0.taskRef == previousTask.taskRef }
                 task = previousTask
                 activityMessages = previousMessages
+                cachedTranscript = previousTranscript
                 activityCursor = previousCursor
                 if customReply.isEmpty { customReply = text }
                 actionFeedback = error.localizedDescription
@@ -1189,7 +1270,7 @@ public struct RemoteTaskDetailView: View {
             }
             if let fresh = try? await store.fetchTaskDetail(task.taskRef) {
                 withAnimation(RemoteMotion.snappy) {
-                    task = fresh
+                    applyTaskUpdate(fresh)
                 }
             }
         } catch {

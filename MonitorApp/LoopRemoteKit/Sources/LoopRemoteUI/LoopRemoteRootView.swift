@@ -80,9 +80,11 @@ public struct LoopRemoteRootView: View {
     }
 
     private var cruiseTabRole: TabRole {
-        if #available(iOS 27.0, macOS 27.0, *) {
+        #if os(iOS)
+        if #available(iOS 27.0, *) {
             return .prominent
         }
+        #endif
         return .search
     }
 
@@ -225,7 +227,7 @@ public struct LoopRemoteRootView: View {
         .task {
             store.notifications.start()
             if store.isPaired && !store.isDemoMode {
-                store.startPolling()
+                store.startPolling(forceFullFirstTick: true)
             }
         }
     }
@@ -398,12 +400,27 @@ public struct LoopRemoteRootView: View {
                     ForEach(items) { task in
                         let unread = store.isInboxUnread(task)
                         let canArchive = task.canRemoteArchive
+                        let status = task.remoteStatus
+                        let subtitle: String = {
+                            if status == .running, let pct = task.progressPercent, pct > 0 {
+                                return "\(status.label) · \(Int(pct.rounded()))%"
+                            }
+                            return status.label
+                        }()
 
                         Button {
                             store.markInboxRead(task)
                             inboxPath.append(NavigatedRemoteTask(task: task))
                         } label: {
-                            NativeInboxRowView(task: task, title: store.threadTitle(for: task), isUnread: unread)
+                            NativeInboxRowView(
+                                status: status,
+                                title: store.threadTitle(for: task),
+                                nodeID: task.normalizedNodeID,
+                                subtitle: subtitle,
+                                updatedAgo: RelativeTime.ago(since: task.remoteUpdatedDate),
+                                isUnread: unread
+                            )
+                            .equatable()
                         }
                         .tint(.primary)
                         .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
@@ -705,7 +722,13 @@ public struct LoopRemoteRootView: View {
             store.markInboxRead(task)
             tasksPath.append(.task(NavigatedRemoteTask(task: task)))
         } label: {
-            LinearTaskRow(task: task, title: store.threadTitle(for: task), isArchived: isArchived)
+            LinearTaskRow(
+                status: task.remoteStatus,
+                title: store.threadTitle(for: task),
+                nodeID: task.normalizedNodeID,
+                isArchived: isArchived
+            )
+            .equatable()
         }
         .tint(.primary)
         .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
@@ -1034,10 +1057,12 @@ private struct RemoteArchivedTasksView: View {
                     onSelectTask(task)
                 } label: {
                     LinearTaskRow(
-                        task: task,
+                        status: task.remoteStatus,
                         title: store.threadTitle(for: task),
+                        nodeID: task.normalizedNodeID,
                         isArchived: true
                     )
+                    .equatable()
                 }
                 .tint(.primary)
                 .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
@@ -1092,10 +1117,10 @@ private struct RemoteArchivedTasksView: View {
     }
 }
 
-// MARK: - Linear Row Views & Status Glyph
+// MARK: - Equatable Linear Row Views & Status Glyph
 
 /// Crisp Linear-style status glyph.
-struct LinearStatusGlyph: View {
+struct LinearStatusGlyph: View, Equatable {
     let status: RemoteTaskStatus
     var size: CGFloat = 15
 
@@ -1141,15 +1166,17 @@ struct LinearStatusGlyph: View {
     }
 }
 
-/// Original clean 1-line Linear task row (`[StatusGlyph]  Title...          node`).
-private struct LinearTaskRow: View {
-    let task: ObservedTask
+/// Original clean 1-line Linear task row (`[StatusGlyph]  Title...          node`),
+/// carrying only lightweight scalar fields so SwiftUI diffs 40+ list rows in `O(1)`.
+private struct LinearTaskRow: View, Equatable {
+    let status: RemoteTaskStatus
     let title: String
+    let nodeID: String
     var isArchived: Bool = false
 
     var body: some View {
         HStack(spacing: 10) {
-            LinearStatusGlyph(status: task.remoteStatus, size: 16)
+            LinearStatusGlyph(status: status, size: 16)
 
             Text(title)
                 .font(.system(size: 16, weight: .regular))
@@ -1159,7 +1186,7 @@ private struct LinearTaskRow: View {
 
             Spacer(minLength: 6)
 
-            Text(task.normalizedNodeID)
+            Text(nodeID)
                 .font(.system(size: 12, weight: .regular, design: .monospaced))
                 .foregroundStyle(.tertiary)
         }
@@ -1168,28 +1195,24 @@ private struct LinearTaskRow: View {
     }
 }
 
-/// Clean Linear `Inbox` row inside `.plain` `List` (no disclosure chevron).
-private struct NativeInboxRowView: View {
-    let task: ObservedTask
+/// Clean Linear `Inbox` row inside `.plain` `List` (no disclosure chevron),
+/// carrying only scalar presentation fields for `O(1)` Equatable diffing.
+private struct NativeInboxRowView: View, Equatable {
+    let status: RemoteTaskStatus
     let title: String
+    let nodeID: String
+    let subtitle: String
+    let updatedAgo: String
     let isUnread: Bool
 
     var body: some View {
-        let status = task.remoteStatus
-        let subtitle: String = {
-            if status == .running, let pct = task.progressPercent, pct > 0 {
-                return "\(status.label) · \(Int(pct.rounded()))%"
-            }
-            return status.label
-        }()
-
         HStack(alignment: .center, spacing: 14) {
             ZStack(alignment: .bottomTrailing) {
                 Circle()
                     .fill(isUnread ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.primary.opacity(0.08))
                     .frame(width: 38, height: 38)
                     .overlay(
-                        Text(nodeMonogram(task.normalizedNodeID))
+                        Text(nodeMonogram(nodeID))
                             .font(.system(size: 12, weight: .bold, design: .monospaced))
                             .foregroundStyle(isUnread ? Color.white : Color.primary.opacity(0.72))
                     )
@@ -1212,7 +1235,7 @@ private struct NativeInboxRowView: View {
                         .monospacedDigit()
                         .lineLimit(1)
                     Text("·")
-                    Text(RelativeTime.ago(since: task.remoteUpdatedDate))
+                    Text(updatedAgo)
                         .monospacedDigit()
                 }
                 .font(.system(size: 13.5))
@@ -1276,13 +1299,113 @@ struct LoopRemoteMark: View {
 }
 
 #if os(iOS)
-// MARK: - Native iOS 27 TabBar Cruise Bridge (Long-Press Settings + Rotating Gradient Icon)
+// MARK: - Native iOS 27 TabBar Cruise Bridge (Shared Coordinator, Zero Per-Frame Task Allocation)
 
 private final class CruiseLongPressGestureRecognizer: UILongPressGestureRecognizer {}
 
-/// Attaches to the enclosing native `UITabBarController` without altering its Liquid Glass layout:
-/// 1. Adds a targeted long-press recognizer on the rightmost prominent Cruise button to open Cruise settings.
-/// 2. Smoothly rotates the Cruise tab's gradient-orange `UIImage` frames while Proactive Cruise is active.
+/// Single shared coordinator per `UITabBarController` so switching between `Inbox` and `Tasks`
+/// tabs never tears down or restarts the Cruise rotation timer or re-attaches gesture recognizers.
+@MainActor
+private final class CruiseTabBarCoordinator: NSObject, UIGestureRecognizerDelegate {
+    static let shared = CruiseTabBarCoordinator()
+
+    private weak var tabBarController: UITabBarController?
+    private var isActive: Bool = false
+    private var onLongPressCruise: (() -> Void)?
+    private var rotationTimer: Timer?
+    private var frameIndex: Int = 0
+    private weak var lastAppliedImage: UIImage?
+
+    func attach(
+        to tbc: UITabBarController,
+        isActive: Bool,
+        onLongPress: (() -> Void)?
+    ) {
+        self.tabBarController = tbc
+        self.onLongPressCruise = onLongPress
+
+        let tabBar = tbc.tabBar
+        let alreadyInstalled = (tabBar.gestureRecognizers ?? []).contains {
+            $0 is CruiseLongPressGestureRecognizer
+        }
+        if !alreadyInstalled {
+            let lp = CruiseLongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            lp.minimumPressDuration = 0.42
+            lp.cancelsTouchesInView = true
+            lp.delegate = self
+            tabBar.addGestureRecognizer(lp)
+        }
+
+        if self.isActive != isActive || lastAppliedImage == nil {
+            self.isActive = isActive
+            syncRotation()
+        } else if isActive && rotationTimer == nil {
+            startTimerIfNeeded()
+        }
+    }
+
+    @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began else { return }
+        onLongPressCruise?()
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let tabBar = gestureRecognizer.view else { return false }
+        let location = gestureRecognizer.location(in: tabBar)
+        let isRTL = tabBar.effectiveUserInterfaceLayoutDirection == .rightToLeft
+        if isRTL {
+            return location.x <= 84
+        }
+        return location.x >= tabBar.bounds.width - 84
+    }
+
+    private func syncRotation() {
+        if isActive {
+            applyCruiseImage(LoopRemoteRootView.orangeCruiseFrames[frameIndex])
+            startTimerIfNeeded()
+        } else {
+            stopTimer()
+            applyCruiseImage(LoopRemoteRootView.loopTabRingImage)
+        }
+    }
+
+    private func startTimerIfNeeded() {
+        guard rotationTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isActive else { return }
+                guard let tbc = self.tabBarController, tbc.viewIfLoaded?.window != nil else {
+                    return
+                }
+                let frames = LoopRemoteRootView.orangeCruiseFrames
+                self.frameIndex = (self.frameIndex + 1) % frames.count
+                self.applyCruiseImage(frames[self.frameIndex])
+            }
+        }
+        timer.tolerance = 0.008
+        RunLoop.main.add(timer, forMode: .common)
+        rotationTimer = timer
+    }
+
+    private func stopTimer() {
+        rotationTimer?.invalidate()
+        rotationTimer = nil
+    }
+
+    private func applyCruiseImage(_ image: UIImage) {
+        guard lastAppliedImage !== image, let tbc = tabBarController else { return }
+        lastAppliedImage = image
+        if #available(iOS 18.0, *), let lastTab = tbc.tabs.last {
+            lastTab.image = image
+        }
+        if let lastItem = tbc.tabBar.items?.last {
+            lastItem.image = image
+            lastItem.selectedImage = image
+        }
+    }
+}
+
+/// Lightweight hierarchy probe forwarding tab-bar attachment to `CruiseTabBarCoordinator.shared`.
 private struct CruiseTabBarBridge: UIViewControllerRepresentable {
     let isActive: Bool
     let onLongPressCruise: () -> Void
@@ -1295,60 +1418,33 @@ private struct CruiseTabBarBridge: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: BridgeViewController, context: Context) {
+        uiViewController.isActive = isActive
         uiViewController.onLongPressCruise = onLongPressCruise
-        uiViewController.setCruiseActive(isActive)
+        uiViewController.syncCoordinator()
     }
 
     @MainActor
-    final class BridgeViewController: UIViewController, UIGestureRecognizerDelegate {
+    final class BridgeViewController: UIViewController {
         var isActive: Bool = false
         var onLongPressCruise: (() -> Void)?
 
-        private weak var attachedTabBarController: UITabBarController?
-        private var rotationTimer: Timer?
-        private var frameIndex: Int = 0
-
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            attachIfNeeded()
-            syncRotation()
+            syncCoordinator()
         }
 
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            attachIfNeeded()
-            syncRotation()
+            syncCoordinator()
         }
 
-        override func viewWillDisappear(_ animated: Bool) {
-            super.viewWillDisappear(animated)
-            stopTimer()
-        }
-
-        deinit {
-            rotationTimer?.invalidate()
-        }
-
-        func setCruiseActive(_ active: Bool) {
-            isActive = active
-            attachIfNeeded()
-            syncRotation()
-        }
-
-        private func attachIfNeeded() {
+        func syncCoordinator() {
             guard let tbc = findTabBarController() else { return }
-            attachedTabBarController = tbc
-            let tabBar = tbc.tabBar
-            let alreadyInstalled = (tabBar.gestureRecognizers ?? []).contains {
-                $0 is CruiseLongPressGestureRecognizer
-            }
-            if !alreadyInstalled {
-                let lp = CruiseLongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-                lp.minimumPressDuration = 0.42
-                lp.cancelsTouchesInView = true
-                lp.delegate = self
-                tabBar.addGestureRecognizer(lp)
-            }
+            CruiseTabBarCoordinator.shared.attach(
+                to: tbc,
+                isActive: isActive,
+                onLongPress: onLongPressCruise
+            )
         }
 
         private func findTabBarController() -> UITabBarController? {
@@ -1363,61 +1459,6 @@ private struct CruiseTabBarBridge: UIViewControllerRepresentable {
                 cursor = p.parent
             }
             return nil
-        }
-
-        @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-            guard recognizer.state == .began else { return }
-            onLongPressCruise?()
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let tabBar = gestureRecognizer.view else { return false }
-            let location = gestureRecognizer.location(in: tabBar)
-            let isRTL = tabBar.effectiveUserInterfaceLayoutDirection == .rightToLeft
-            if isRTL {
-                return location.x <= 84
-            }
-            return location.x >= tabBar.bounds.width - 84
-        }
-
-        private func syncRotation() {
-            if isActive {
-                applyCruiseImage(LoopRemoteRootView.orangeCruiseFrames[frameIndex])
-                startTimerIfNeeded()
-            } else {
-                stopTimer()
-                applyCruiseImage(LoopRemoteRootView.loopTabRingImage)
-            }
-        }
-
-        private func startTimerIfNeeded() {
-            guard rotationTimer == nil else { return }
-            let timer = Timer(timeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isActive else { return }
-                    let frames = LoopRemoteRootView.orangeCruiseFrames
-                    self.frameIndex = (self.frameIndex + 1) % frames.count
-                    self.applyCruiseImage(frames[self.frameIndex])
-                }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            rotationTimer = timer
-        }
-
-        private func stopTimer() {
-            rotationTimer?.invalidate()
-            rotationTimer = nil
-        }
-
-        private func applyCruiseImage(_ image: UIImage) {
-            guard let tbc = attachedTabBarController ?? findTabBarController() else { return }
-            if #available(iOS 18.0, *), let lastTab = tbc.tabs.last {
-                lastTab.image = image
-            }
-            if let lastItem = tbc.tabBar.items?.last {
-                lastItem.image = image
-                lastItem.selectedImage = image
-            }
         }
     }
 }

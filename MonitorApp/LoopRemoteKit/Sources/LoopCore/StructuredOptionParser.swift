@@ -27,9 +27,33 @@ public enum StructuredOptionParser {
         let surroundingContext: String
     }
 
+    private final class CachedParseBox: NSObject {
+        let value: PendingQuestion?
+        init(_ value: PendingQuestion?) {
+            self.value = value
+        }
+    }
+
+    private nonisolated(unsafe) static let parseCache: NSCache<NSString, CachedParseBox> = {
+        let cache = NSCache<NSString, CachedParseBox>()
+        cache.countLimit = 512
+        return cache
+    }()
+
     /// Parses structured lettered choice groups (`A`, `B`, `C`...) from an assistant reply.
     /// Returns `nil` for ordinary technical summaries, changelogs, or code blocks.
     public static func parse(_ markdown: String) -> PendingQuestion? {
+        guard !markdown.isEmpty else { return nil }
+        let cacheKey = markdown as NSString
+        if let cached = parseCache.object(forKey: cacheKey) {
+            return cached.value
+        }
+        let parsed = parseUncached(markdown)
+        parseCache.setObject(CachedParseBox(parsed), forKey: cacheKey)
+        return parsed
+    }
+
+    private static func parseUncached(_ markdown: String) -> PendingQuestion? {
         let cleaned = stripFencedCodeBlocks(markdown)
         let lines = cleaned
             .replacingOccurrences(of: "\r\n", with: "\n")

@@ -52,10 +52,10 @@ public actor RemoteHubClient {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 25
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
         config.waitsForConnectivity = false
-        config.httpMaximumConnectionsPerHost = 4
+        config.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: config, delegate: RemoteNoRedirects(), delegateQueue: nil)
     }
 
@@ -74,22 +74,27 @@ public actor RemoteHubClient {
     // MARK: - Read Endpoints
 
     public func health() async throws -> ObserverHealth {
-        let value: ObserverHealth = try await send("GET", "v1/health")
+        let value: ObserverHealth = try await send("GET", "v1/health", timeout: 6)
         guard value.schemaVersion == "1" else { throw RemoteClientError.incompatibleSchema }
         return value
     }
 
     public func nodes(node: String = "all") async throws -> RemoteNodesSnapshot {
         let clean = try checkedIdentifier(node)
-        return try await send("GET", "v1/nodes", query: [URLQueryItem(name: "node", value: clean)])
+        return try await send("GET", "v1/nodes", query: [URLQueryItem(name: "node", value: clean)], timeout: 10)
     }
 
     public func tasks(active: Bool, offset: Int = 0) async throws -> TaskPage {
         guard (0...100_000).contains(offset) else { throw RemoteClientError.invalidEndpoint }
-        let page: TaskPage = try await send("GET", "v1/tasks", query: [
-            URLQueryItem(name: "state", value: active ? "active" : "recent"),
-            URLQueryItem(name: "offset", value: String(offset))
-        ])
+        let page: TaskPage = try await send(
+            "GET",
+            "v1/tasks",
+            query: [
+                URLQueryItem(name: "state", value: active ? "active" : "recent"),
+                URLQueryItem(name: "offset", value: String(offset))
+            ],
+            timeout: 7
+        )
         guard page.schemaVersion == "1" else { throw RemoteClientError.incompatibleSchema }
         return page
     }
@@ -341,7 +346,14 @@ public actor RemoteHubClient {
 
     private func checkedIdentifier(_ raw: String) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) != nil else {
+        guard (1...128).contains(trimmed.utf8.count),
+              trimmed.utf8.allSatisfy({ byte in
+                  (byte >= 0x30 && byte <= 0x39)
+                      || (byte >= 0x41 && byte <= 0x5A)
+                      || (byte >= 0x61 && byte <= 0x7A)
+                      || byte == 0x5F
+                      || byte == 0x2D
+              }) else {
             throw RemoteClientError.badRequest("INVALID_IDENTIFIER")
         }
         return trimmed
@@ -367,7 +379,8 @@ public actor RemoteHubClient {
         _ method: String,
         _ path: String,
         query: [URLQueryItem] = [],
-        body: Data? = nil
+        body: Data? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> T {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw RemoteClientError.invalidEndpoint
@@ -381,6 +394,9 @@ public actor RemoteHubClient {
         let token = try tokenProvider()
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
