@@ -361,6 +361,7 @@ pub struct Tailer {
     last_event_unix: Option<u64>,
     last_text: Option<String>,
     pending_question: Option<Value>,
+    pending_tool_calls: HashMap<u64, (String, String)>,
     receipt: u64,
     last_message: Option<PathBuf>,
     last_message_mtime: u64,
@@ -385,6 +386,7 @@ impl Tailer {
             last_event_unix: None,
             last_text: None,
             pending_question: None,
+            pending_tool_calls: HashMap::new(),
             receipt: 0,
             last_message: None,
             last_message_mtime: 0,
@@ -493,6 +495,8 @@ impl Tailer {
             self.activity = Activity::None;
             self.last_event_unix = None;
             self.last_text = None;
+            self.pending_question = None;
+            self.pending_tool_calls.clear();
         }
         if len == self.offset {
             batch.offset = self.offset;
@@ -625,6 +629,7 @@ impl Tailer {
                 self.activity = Activity::UserInput;
                 self.last_event_unix = created;
                 self.pending_question = None;
+                self.pending_tool_calls.clear();
                 let text = bounded(record["content"].as_str().unwrap_or(""));
                 self.push(
                     events,
@@ -639,6 +644,7 @@ impl Tailer {
             }
             "PLANNER_RESPONSE" => {
                 self.last_event_unix = created;
+                self.pending_tool_calls.clear();
                 if let Some(thinking) = record["thinking"].as_str() {
                     self.push(
                         events,
@@ -668,20 +674,23 @@ impl Tailer {
                 }
                 let mut tools = 0usize;
                 let mut saw_question = false;
+                let base_step = record["step_index"].as_u64();
                 if let Some(calls) = record["tool_calls"].as_array() {
                     for (index, call) in calls.iter().enumerate() {
                         tools += 1;
                         let tool_name = call["name"].as_str().unwrap_or("");
-                        if crate::engine::transcript::is_question_tool(tool_name) {
-                            let fallback_id = format!(
-                                "agy_step_{}_{}",
-                                record["step_index"].as_u64().unwrap_or(0),
-                                index
+                        let fallback_id = format!("agy_step_{}_{}", base_step.unwrap_or(0), index);
+                        let id = call["id"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or(fallback_id.as_str());
+                        if let Some(step) = base_step {
+                            self.pending_tool_calls.insert(
+                                step + 1 + index as u64,
+                                (id.to_owned(), tool_name.to_owned()),
                             );
-                            let id = call["id"]
-                                .as_str()
-                                .filter(|id| !id.is_empty())
-                                .unwrap_or(fallback_id.as_str());
+                        }
+                        if crate::engine::transcript::is_question_tool(tool_name) {
                             let args = call
                                 .get("args")
                                 .or_else(|| call.get("input"))
@@ -703,6 +712,7 @@ impl Tailer {
                             json!({
                                 "source": "agy",
                                 "type": "tool_use",
+                                "id": id,
                                 "name": call["name"],
                                 "input": call["args"],
                                 "step_index": record["step_index"],
@@ -723,16 +733,35 @@ impl Tailer {
                 self.activity = Activity::Output;
                 self.last_event_unix = created;
                 self.pending_question = None;
-                self.push(
-                    events,
-                    "user.tool_result",
-                    json!({
-                        "source": "agy",
-                        "type": "tool_result",
-                        "content": bounded(record["content"].as_str().unwrap_or("")),
-                        "step_index": record["step_index"],
-                    }),
-                );
+                let raw_content = record["content"].as_str().unwrap_or("");
+                let (is_error, exit_code) = parse_tool_result_outcome(record, raw_content);
+                let matched_tool = record["step_index"]
+                    .as_u64()
+                    .and_then(|step| self.pending_tool_calls.remove(&step));
+                let mut payload = json!({
+                    "source": "agy",
+                    "type": "tool_result",
+                    "content": bounded(raw_content),
+                    "is_error": is_error,
+                    "step_index": record["step_index"],
+                });
+                if let Some(code) = exit_code {
+                    payload["exit_code"] = json!(code);
+                }
+                if let Some(status) = record
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    payload["status"] = json!(status);
+                }
+                if let Some((tool_id, tool_name)) = matched_tool {
+                    payload["tool_use_id"] = json!(tool_id);
+                    if !tool_name.is_empty() {
+                        payload["name"] = json!(tool_name);
+                    }
+                }
+                self.push(events, "user.tool_result", payload);
             }
             "SYSTEM_MESSAGE" => {
                 self.activity = Activity::System;
@@ -750,6 +779,137 @@ impl Tailer {
             }
             _ => {}
         }
+    }
+}
+
+fn parse_signed_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num
+            .as_i64()
+            .or_else(|| num.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn is_agy_envelope_noise_line(line: &str) -> bool {
+    line.is_empty()
+        || line.starts_with("Created At:")
+        || line.starts_with("Completed At:")
+        || line.starts_with("The tool's output was truncated due to being too long.")
+        || line.starts_with("Here is a preview with the middle of the output truncated:")
+}
+
+fn parse_header_exit_code(line: &str) -> Option<i64> {
+    let rest = line.strip_prefix("Command exited with code ")?;
+    let digits = rest.trim().trim_end_matches('.');
+    digits.parse::<i64>().ok()
+}
+
+/// Extract `(is_error, exit_code)` from an `agy` `GENERIC` transcript record
+/// or a persisted `provider.user.tool_result` payload (`source == "agy"`).
+///
+/// Only leading `agy` step metadata headers are inspected when `exit_code` is
+/// absent from the JSON object, so arbitrary file contents or stdout lines
+/// under `Command output:` / `Showing lines ` never trigger false positives.
+pub(crate) fn parse_tool_result_outcome(record: &Value, content: &str) -> (bool, Option<i64>) {
+    let mut exit_code = record.get("exit_code").and_then(parse_signed_int);
+    let mut header_error = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if is_agy_envelope_noise_line(line) {
+            continue;
+        }
+        if let Some(code) = parse_header_exit_code(line) {
+            if exit_code.is_none() {
+                exit_code = Some(code);
+            }
+            break;
+        }
+        if line.starts_with("Encountered error in step execution:")
+            || line.starts_with("Command failed to run:")
+            || line.starts_with("Tool execution failed:")
+        {
+            header_error = true;
+            break;
+        }
+        break;
+    }
+    let explicit_error = record
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status_error = record
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| {
+            matches!(
+                status.trim().to_ascii_uppercase().as_str(),
+                "ERROR" | "FAILED"
+            )
+        });
+    let field_error = record.get("error").is_some_and(|val| match val {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Bool(flag) => *flag,
+        _ => true,
+    });
+    let is_error = explicit_error
+        || status_error
+        || field_error
+        || header_error
+        || exit_code.is_some_and(|code| code != 0);
+    (is_error, exit_code)
+}
+
+/// Strip `agy`'s leading `Created At:` / `Completed At:` / `Command exited with code N.`
+/// / `Command output:` wrapper from error tool outputs so `projection::tool_error_text`
+/// surfaces the actual diagnostic line in MonitorApp's collapsed `Error` preview.
+pub(crate) fn strip_tool_result_envelope(content: &str) -> String {
+    let mut exit_line: Option<String> = None;
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut in_body = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if !in_body {
+            if is_agy_envelope_noise_line(trimmed) {
+                continue;
+            }
+            if parse_header_exit_code(trimmed).is_some() {
+                exit_line = Some(trimmed.to_owned());
+                continue;
+            }
+            if trimmed == "Command output:" {
+                in_body = true;
+                continue;
+            }
+            in_body = true;
+        }
+        body_lines.push(raw_line.trim_end_matches('\r'));
+    }
+    while body_lines
+        .first()
+        .is_some_and(|line| line.trim().is_empty())
+    {
+        body_lines.remove(0);
+    }
+    while body_lines.last().is_some_and(|line| line.trim().is_empty()) {
+        body_lines.pop();
+    }
+    if body_lines.is_empty()
+        || (body_lines.len() == 1 && body_lines[0].trim() == "No output from the command.")
+    {
+        if let Some(exit) = exit_line {
+            if body_lines.len() == 1 {
+                return format!("{exit} (No output from the command.)");
+            }
+            return exit;
+        }
+    }
+    if body_lines.is_empty() {
+        content.trim().to_owned()
+    } else {
+        body_lines.join("\n")
     }
 }
 
@@ -892,5 +1052,78 @@ mod tests {
             &mut events,
         );
         assert!(tailer.pending_question().is_none());
+    }
+
+    #[test]
+    fn generic_tool_results_propagate_nonzero_exit_code_and_step_errors() {
+        let mut tailer = Tailer::open(Path::new("/nonexistent"), "conv-err", 0);
+        let mut events = Vec::new();
+        tailer.map_record(
+            &json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 10,
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "cargo test"}},
+                    {"name": "run_command", "args": {"CommandLine": "missing_bin"}},
+                    {"name": "replace_file_content", "args": {"TargetFile": "/tmp/a.rs"}}
+                ]
+            }),
+            &mut events,
+        );
+        tailer.map_record(
+            &json!({
+                "type": "GENERIC",
+                "step_index": 11,
+                "status": "DONE",
+                "exit_code": 0,
+                "content": "Created At: 2026-12-30T10:00:00Z\nCompleted At: 2026-12-30T10:00:01Z\nCommand exited with code 0.\n\nCommand output:\nCommand exited with code 1. (inside log stdout, not an error)"
+            }),
+            &mut events,
+        );
+        tailer.map_record(
+            &json!({
+                "type": "GENERIC",
+                "step_index": 12,
+                "status": "DONE",
+                "exit_code": 127,
+                "content": "Created At: 2026-12-30T10:00:02Z\nCompleted At: 2026-12-30T10:00:02Z\nCommand exited with code 127.\n\nCommand output:\nbash: line 1: missing_bin: command not found\r\n"
+            }),
+            &mut events,
+        );
+        tailer.map_record(
+            &json!({
+                "type": "GENERIC",
+                "step_index": 13,
+                "status": "ERROR",
+                "error": "target content not found in the file",
+                "content": "Created At: 2026-12-30T10:00:03Z\nCompleted At: 2026-12-30T10:00:03Z\nEncountered error in step execution: target content not found in the file"
+            }),
+            &mut events,
+        );
+
+        let results: Vec<&NormalizedEvent> = events
+            .iter()
+            .filter(|ev| ev.kind == "user.tool_result")
+            .collect();
+        assert_eq!(results.len(), 3);
+
+        assert_eq!(results[0].payload["is_error"], false);
+        assert_eq!(results[0].payload["exit_code"], 0);
+        assert_eq!(results[0].payload["name"], "run_command");
+        assert_eq!(results[0].payload["tool_use_id"], "agy_step_10_0");
+
+        assert_eq!(results[1].payload["is_error"], true);
+        assert_eq!(results[1].payload["exit_code"], 127);
+        assert_eq!(results[1].payload["name"], "run_command");
+        assert_eq!(results[1].payload["tool_use_id"], "agy_step_10_1");
+        assert_eq!(
+            strip_tool_result_envelope(results[1].payload["content"].as_str().unwrap()),
+            "bash: line 1: missing_bin: command not found"
+        );
+
+        assert_eq!(results[2].payload["is_error"], true);
+        assert!(results[2].payload.get("exit_code").is_none());
+        assert_eq!(results[2].payload["name"], "replace_file_content");
+        assert_eq!(results[2].payload["tool_use_id"], "agy_step_10_2");
     }
 }

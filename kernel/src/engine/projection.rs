@@ -700,16 +700,31 @@ fn extract_tool_use_id(payload: &Value) -> Option<String> {
     tool_use_id(block).or_else(|| tool_use_id(payload))
 }
 
-fn tool_result_is_error(payload: &Value) -> bool {
+fn resolve_tool_result_error(payload: &Value) -> (bool, Option<i64>, bool) {
     let block = payload.get("block").unwrap_or(payload);
-    let exit_code =
-        number_field(block, &["exit_code"]).or_else(|| number_field(payload, &["exit_code"]));
-    block
+    let is_agy = block
+        .get("source")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("source").and_then(Value::as_str))
+        == Some("agy");
+    let exit_code = signed_number_field(block, &["exit_code"])
+        .or_else(|| signed_number_field(payload, &["exit_code"]));
+    let explicit_err = block
         .get("is_error")
         .and_then(Value::as_bool)
-        .or_else(|| payload.get("is_error").and_then(Value::as_bool))
-        .unwrap_or(false)
-        || exit_code.is_some_and(|code| code != 0)
+        .or_else(|| payload.get("is_error").and_then(Value::as_bool));
+    if is_agy && explicit_err.is_none() && exit_code.is_none() {
+        let body = result_body(block);
+        let (inferred_err, inferred_exit) =
+            crate::engine::external::agy::parse_tool_result_outcome(block, &body);
+        return (inferred_err, inferred_exit, true);
+    }
+    let is_error = explicit_err.unwrap_or(false) || exit_code.is_some_and(|code| code != 0);
+    (is_error, exit_code, is_agy)
+}
+
+pub(crate) fn tool_result_is_error(payload: &Value) -> bool {
+    resolve_tool_result_error(payload).0
 }
 
 fn activity_item_opts(
@@ -1476,6 +1491,18 @@ fn number_field(value: &Value, keys: &[&str]) -> Option<u64> {
         })
 }
 
+fn signed_number_field(value: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter()
+        .find_map(|key| value.get(*key))
+        .and_then(|value| match value {
+            Value::Number(number) => number
+                .as_i64()
+                .or_else(|| number.as_u64().and_then(|u| i64::try_from(u).ok())),
+            Value::String(text) => text.trim().parse().ok(),
+            _ => None,
+        })
+}
+
 fn command_text(input: &Value, block: &Value) -> Option<String> {
     for source in [input, block] {
         if let Some(command) = text_field(
@@ -1746,17 +1773,15 @@ fn tool_result_text(payload: &Value, tool: Option<&str>) -> String {
         .and_then(Value::as_str)
         .or_else(|| payload.get("name").and_then(Value::as_str))
         .or(tool);
-    let exit_code =
-        number_field(block, &["exit_code"]).or_else(|| number_field(payload, &["exit_code"]));
-    let is_error = block
-        .get("is_error")
-        .and_then(Value::as_bool)
-        .or_else(|| payload.get("is_error").and_then(Value::as_bool))
-        .unwrap_or(false)
-        || exit_code.is_some_and(|code| code != 0);
+    let (is_error, exit_code, is_agy) = resolve_tool_result_error(payload);
     let body = result_body(block);
     if is_error {
-        tool_error_text(&body, exit_code)
+        let clean_body = if is_agy {
+            crate::engine::external::agy::strip_tool_result_envelope(&body)
+        } else {
+            body
+        };
+        tool_error_text(&clean_body, exit_code)
     } else {
         tool_result_summary(&body, tool)
     }
@@ -1774,7 +1799,7 @@ fn result_body(value: &Value) -> String {
     String::new()
 }
 
-fn tool_error_text(body: &str, exit_code: Option<u64>) -> String {
+fn tool_error_text(body: &str, exit_code: Option<i64>) -> String {
     let suffix = exit_code
         .filter(|code| *code != 0)
         .map(|code| format!(" · exit {code}"))
@@ -2821,5 +2846,59 @@ mod tests {
             user_text_for_task(&followup, Some(full_prompt)),
             "继续推进 Stage 2 并附对比表"
         );
+    }
+
+    #[test]
+    fn agy_tool_results_project_is_error_and_clean_preview_for_new_and_legacy_events() {
+        let legacy_nonzero = EventRow {
+            seq: 1,
+            task_ref: "tsk_agy_proj".into(),
+            execution_ref: Some("exe_1".into()),
+            kind: "provider.user.tool_result".into(),
+            correlation: "exact".into(),
+            occurred_at: None,
+            recorded_at: "2026-12-30T10:00:00Z".into(),
+            payload: json!({
+                "source": "agy",
+                "type": "tool_result",
+                "step_index": 42,
+                "content": "Created At: 2026-12-30T10:00:00Z\nCompleted At: 2026-12-30T10:00:01Z\nCommand exited with code 127.\n\nCommand output:\nbash: line 1: cargo: command not found\r\n"
+            })
+            .to_string(),
+            payload_bytes: 200,
+        };
+        let item = activity_item_opts(&legacy_nonzero, &ToolIndex::default(), None, None, false)
+            .expect("projected activity item");
+        assert_eq!(item["is_error"], true);
+        assert_eq!(item["ephemeral"], false);
+        let text = item["text"].as_str().unwrap();
+        assert!(text.starts_with("**Tool error** · exit 127"), "got: {text}");
+        assert!(
+            text.contains("bash: line 1: cargo: command not found"),
+            "got: {text}"
+        );
+        assert!(
+            !text.contains("Created At:"),
+            "envelope should be stripped: {text}"
+        );
+
+        let legacy_ok = EventRow {
+            seq: 2,
+            ..legacy_nonzero.clone()
+        };
+        let ok_event = EventRow {
+            payload: json!({
+                "source": "agy",
+                "type": "tool_result",
+                "step_index": 43,
+                "content": "Created At: 2026-12-30T10:00:02Z\nCompleted At: 2026-12-30T10:00:03Z\nCommand exited with code 0.\n\nCommand output:\nall good"
+            })
+            .to_string(),
+            ..legacy_ok
+        };
+        let ok_item = activity_item_opts(&ok_event, &ToolIndex::default(), None, None, false)
+            .expect("projected ok item");
+        assert_eq!(ok_item["is_error"], false);
+        assert_eq!(ok_item["ephemeral"], true);
     }
 }

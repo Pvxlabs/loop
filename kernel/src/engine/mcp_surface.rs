@@ -2140,8 +2140,16 @@ fn compact_payload(kind: &str, payload: Value) -> Value {
             {
                 compact["tool_use_id"] = id.clone();
             }
-            if let Some(error) = block.get("is_error").or_else(|| payload.get("is_error")) {
-                compact["is_error"] = error.clone();
+            if let Some(error) = block
+                .get("is_error")
+                .or_else(|| payload.get("is_error"))
+                .cloned()
+                .or_else(|| projection::tool_result_is_error(&payload).then(|| json!(true)))
+            {
+                compact["is_error"] = error;
+            }
+            if let Some(code) = block.get("exit_code").or_else(|| payload.get("exit_code")) {
+                compact["exit_code"] = code.clone();
             }
             compact
         }
