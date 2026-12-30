@@ -806,35 +806,87 @@ fn parse_header_exit_code(line: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
-/// Extract `(is_error, exit_code)` from an `agy` `GENERIC` transcript record
-/// or a persisted `provider.user.tool_result` payload (`source == "agy"`).
+fn is_no_output_placeholder(line: &str) -> bool {
+    matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "no output from the command."
+            | "no output"
+            | "no output."
+            | "(no output)"
+            | "[no output]"
+            | "(no content)"
+            | "[no content]"
+    )
+}
+
+/// Analyze an `agy` `GENERIC` transcript record or persisted `provider.user.tool_result`
+/// payload (`source == "agy"`), returning `(is_error, exit_code, has_structural_error, clean_body)`.
 ///
-/// Only leading `agy` step metadata headers are inspected when `exit_code` is
-/// absent from the JSON object, so arbitrary file contents or stdout lines
-/// under `Command output:` / `Showing lines ` never trigger false positives.
-pub(crate) fn parse_tool_result_outcome(record: &Value, content: &str) -> (bool, Option<i64>) {
+/// An empty-output `exit 1` command (`rg`/`grep` zero matches, `git diff --quiet`,
+/// `test -f`, `pgrep`, etc.) with no step-level `ERROR` status or `error` field
+/// is a normal shell probe outcome rather than a tool failure, so `is_error` is `false`
+/// while `exit_code == Some(1)` is preserved.
+pub(crate) fn analyze_tool_result(
+    record: &Value,
+    content: &str,
+) -> (bool, Option<i64>, bool, String) {
     let mut exit_code = record.get("exit_code").and_then(parse_signed_int);
     let mut header_error = false;
+    let mut saw_envelope = false;
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut in_body = false;
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if is_agy_envelope_noise_line(line) {
-            continue;
-        }
-        if let Some(code) = parse_header_exit_code(line) {
-            if exit_code.is_none() {
-                exit_code = Some(code);
+        let trimmed = raw_line.trim();
+        if !in_body {
+            if is_agy_envelope_noise_line(trimmed) {
+                if !trimmed.is_empty() {
+                    saw_envelope = true;
+                }
+                continue;
             }
-            break;
+            if let Some(code) = parse_header_exit_code(trimmed) {
+                saw_envelope = true;
+                if exit_code.is_none() {
+                    exit_code = Some(code);
+                }
+                continue;
+            }
+            if trimmed == "Command output:" {
+                saw_envelope = true;
+                in_body = true;
+                continue;
+            }
+            if trimmed.starts_with("Encountered error in step execution:")
+                || trimmed.starts_with("Command failed to run:")
+                || trimmed.starts_with("Tool execution failed:")
+            {
+                header_error = true;
+            }
+            in_body = true;
         }
-        if line.starts_with("Encountered error in step execution:")
-            || line.starts_with("Command failed to run:")
-            || line.starts_with("Tool execution failed:")
-        {
-            header_error = true;
-            break;
-        }
-        break;
+        body_lines.push(raw_line.trim_end_matches('\r'));
     }
+    while body_lines
+        .first()
+        .is_some_and(|line| line.trim().is_empty())
+    {
+        body_lines.remove(0);
+    }
+    while body_lines.last().is_some_and(|line| line.trim().is_empty()) {
+        body_lines.pop();
+    }
+    let clean_body = if body_lines.is_empty()
+        || (body_lines.len() == 1 && is_no_output_placeholder(body_lines[0]))
+    {
+        if saw_envelope || exit_code.is_some() {
+            String::new()
+        } else {
+            content.trim().to_owned()
+        }
+    } else {
+        body_lines.join("\n")
+    };
+
     let explicit_error = record
         .get("is_error")
         .and_then(Value::as_bool)
@@ -854,63 +906,26 @@ pub(crate) fn parse_tool_result_outcome(record: &Value, content: &str) -> (bool,
         Value::Bool(flag) => *flag,
         _ => true,
     });
-    let is_error = explicit_error
-        || status_error
-        || field_error
-        || header_error
-        || exit_code.is_some_and(|code| code != 0);
+    let has_structural_error = status_error || field_error || header_error;
+    let benign_empty_exit_one =
+        !has_structural_error && exit_code == Some(1) && clean_body.trim().is_empty();
+    let is_error =
+        (explicit_error || has_structural_error || exit_code.is_some_and(|code| code != 0))
+            && !benign_empty_exit_one;
+    (is_error, exit_code, has_structural_error, clean_body)
+}
+
+/// Extract `(is_error, exit_code)` from an `agy` `GENERIC` transcript record
+/// or a persisted `provider.user.tool_result` payload (`source == "agy"`).
+pub(crate) fn parse_tool_result_outcome(record: &Value, content: &str) -> (bool, Option<i64>) {
+    let (is_error, exit_code, _, _) = analyze_tool_result(record, content);
     (is_error, exit_code)
 }
 
-/// Strip `agy`'s leading `Created At:` / `Completed At:` / `Command exited with code N.`
-/// / `Command output:` wrapper from error tool outputs so `projection::tool_error_text`
-/// surfaces the actual diagnostic line in MonitorApp's collapsed `Error` preview.
-pub(crate) fn strip_tool_result_envelope(content: &str) -> String {
-    let mut exit_line: Option<String> = None;
-    let mut body_lines: Vec<&str> = Vec::new();
-    let mut in_body = false;
-    for raw_line in content.lines() {
-        let trimmed = raw_line.trim();
-        if !in_body {
-            if is_agy_envelope_noise_line(trimmed) {
-                continue;
-            }
-            if parse_header_exit_code(trimmed).is_some() {
-                exit_line = Some(trimmed.to_owned());
-                continue;
-            }
-            if trimmed == "Command output:" {
-                in_body = true;
-                continue;
-            }
-            in_body = true;
-        }
-        body_lines.push(raw_line.trim_end_matches('\r'));
-    }
-    while body_lines
-        .first()
-        .is_some_and(|line| line.trim().is_empty())
-    {
-        body_lines.remove(0);
-    }
-    while body_lines.last().is_some_and(|line| line.trim().is_empty()) {
-        body_lines.pop();
-    }
-    if body_lines.is_empty()
-        || (body_lines.len() == 1 && body_lines[0].trim() == "No output from the command.")
-    {
-        if let Some(exit) = exit_line {
-            if body_lines.len() == 1 {
-                return format!("{exit} (No output from the command.)");
-            }
-            return exit;
-        }
-    }
-    if body_lines.is_empty() {
-        content.trim().to_owned()
-    } else {
-        body_lines.join("\n")
-    }
+#[cfg(test)]
+fn strip_tool_result_envelope(content: &str) -> String {
+    let (_, _, _, clean_body) = analyze_tool_result(&Value::Null, content);
+    clean_body
 }
 
 fn parse_unix(value: &str) -> Option<u64> {
@@ -1065,7 +1080,10 @@ mod tests {
                 "tool_calls": [
                     {"name": "run_command", "args": {"CommandLine": "cargo test"}},
                     {"name": "run_command", "args": {"CommandLine": "missing_bin"}},
-                    {"name": "replace_file_content", "args": {"TargetFile": "/tmp/a.rs"}}
+                    {"name": "replace_file_content", "args": {"TargetFile": "/tmp/a.rs"}},
+                    {"name": "run_command", "args": {"CommandLine": "rg needle src/"}},
+                    {"name": "run_command", "args": {"CommandLine": "cargo check"}},
+                    {"name": "run_command", "args": {"CommandLine": "rg '(' src/ 2>/dev/null"}}
                 ]
             }),
             &mut events,
@@ -1100,12 +1118,45 @@ mod tests {
             }),
             &mut events,
         );
+        // Empty-output `exit 1` probe (`No output from the command.`) stays `is_error = false`.
+        tailer.map_record(
+            &json!({
+                "type": "GENERIC",
+                "step_index": 14,
+                "status": "DONE",
+                "exit_code": 1,
+                "content": "Created At: 2026-12-30T10:00:04Z\nCompleted At: 2026-12-30T10:00:04Z\nCommand exited with code 1.\nNo output from the command."
+            }),
+            &mut events,
+        );
+        // Non-empty `exit 1` command failure remains `is_error = true`.
+        tailer.map_record(
+            &json!({
+                "type": "GENERIC",
+                "step_index": 15,
+                "status": "DONE",
+                "exit_code": 1,
+                "content": "Created At: 2026-12-30T10:00:05Z\nCompleted At: 2026-12-30T10:00:06Z\nCommand exited with code 1.\n\nCommand output:\nerror[E0308]: mismatched types"
+            }),
+            &mut events,
+        );
+        // Empty-output `exit 2` (syntax/usage error) remains `is_error = true`.
+        tailer.map_record(
+            &json!({
+                "type": "GENERIC",
+                "step_index": 16,
+                "status": "DONE",
+                "exit_code": 2,
+                "content": "Created At: 2026-12-30T10:00:07Z\nCompleted At: 2026-12-30T10:00:07Z\nCommand exited with code 2.\nNo output from the command."
+            }),
+            &mut events,
+        );
 
         let results: Vec<&NormalizedEvent> = events
             .iter()
             .filter(|ev| ev.kind == "user.tool_result")
             .collect();
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 6);
 
         assert_eq!(results[0].payload["is_error"], false);
         assert_eq!(results[0].payload["exit_code"], 0);
@@ -1125,5 +1176,23 @@ mod tests {
         assert!(results[2].payload.get("exit_code").is_none());
         assert_eq!(results[2].payload["name"], "replace_file_content");
         assert_eq!(results[2].payload["tool_use_id"], "agy_step_10_2");
+
+        assert_eq!(results[3].payload["is_error"], false);
+        assert_eq!(results[3].payload["exit_code"], 1);
+        assert_eq!(results[3].payload["name"], "run_command");
+        assert_eq!(
+            strip_tool_result_envelope(results[3].payload["content"].as_str().unwrap()),
+            ""
+        );
+
+        assert_eq!(results[4].payload["is_error"], true);
+        assert_eq!(results[4].payload["exit_code"], 1);
+        assert_eq!(
+            strip_tool_result_envelope(results[4].payload["content"].as_str().unwrap()),
+            "error[E0308]: mismatched types"
+        );
+
+        assert_eq!(results[5].payload["is_error"], true);
+        assert_eq!(results[5].payload["exit_code"], 2);
     }
 }

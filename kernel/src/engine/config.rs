@@ -63,6 +63,9 @@ pub struct EngineConfig {
     pub agy_hooks_config_path: Option<PathBuf>,
     /// Stability window (ms) the `agy` main view must hold before prompt paste.
     pub agy_ready_stable_ms: u64,
+    /// Bounded readiness probe window (ms) when reusing a live `agy` parent
+    /// pane (`FastPath`) before falling back to an isolated fresh session.
+    pub agy_fast_path_ready_timeout_ms: u64,
     /// Delays (ms) after prompt injection at which to resend `Enter` if `agy`
     /// remains on its idle banner without firing `SessionStart`.
     pub agy_submit_retry_delays_ms: [u64; 2],
@@ -211,6 +214,12 @@ impl EngineConfig {
             agy_hook_root,
             agy_hooks_config_path,
             agy_ready_stable_ms: number("LOOP_ENGINE_AGY_READY_STABLE_MS", 1_500, 0, 30_000)?,
+            agy_fast_path_ready_timeout_ms: number(
+                "LOOP_ENGINE_AGY_FAST_PATH_READY_TIMEOUT_MS",
+                6_000,
+                100,
+                120_000,
+            )?,
             agy_submit_retry_delays_ms: [5_000, 12_000],
             external_observer: boolean("LOOP_ENGINE_EXTERNAL_OBSERVER", true),
             external_scan_ms: number("LOOP_ENGINE_EXTERNAL_SCAN_MS", 2_000, 100, 60_000)?,
@@ -259,6 +268,7 @@ impl EngineConfig {
             agy_hook_root: home.join(".local/share/loop/runs"),
             agy_hooks_config_path: None,
             agy_ready_stable_ms: 1_500,
+            agy_fast_path_ready_timeout_ms: 6_000,
             agy_submit_retry_delays_ms: [5_000, 12_000],
             // Tests must never adopt the developer's live CLI sessions.
             external_observer: false,
@@ -355,6 +365,11 @@ impl EngineConfig {
 
     pub fn with_agy_ready_stable_ms(mut self, ms: u64) -> Self {
         self.agy_ready_stable_ms = ms;
+        self
+    }
+
+    pub fn with_agy_fast_path_ready_timeout_ms(mut self, ms: u64) -> Self {
+        self.agy_fast_path_ready_timeout_ms = ms;
         self
     }
 

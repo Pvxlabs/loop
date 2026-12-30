@@ -52,9 +52,9 @@ pub struct Tailer {
     /// Newest meaningful record overall, not just within the current poll.
     /// Metadata (system/meta/sidechain) records never flip this.
     last_end_turn: bool,
-    /// Tool calls still waiting for their `tool_result`. A turn cannot be idle
-    /// while a tool call is outstanding.
-    pending_tools: HashSet<String>,
+    /// Tool calls still waiting for their `tool_result` (`tool_use_id -> tool_name`).
+    /// A turn cannot be idle while a tool call is outstanding.
+    pending_tools: HashMap<String, String>,
     /// Claude Code `Bash(run_in_background: true)` tasks whose completion
     /// notification (`<task-notification><task-id>…`) has not arrived yet.
     /// `end_turn` is *not* the end of the task while this set is non-empty:
@@ -80,7 +80,7 @@ impl Tailer {
             receipt: 0,
             last_text: None,
             last_end_turn: false,
-            pending_tools: HashSet::new(),
+            pending_tools: HashMap::new(),
             pending_bg_tasks: HashSet::new(),
             pending_bg_tool_calls: HashMap::new(),
             pending_question: None,
@@ -319,7 +319,8 @@ impl Tailer {
                             "tool_use" => {
                                 let tool_name = block["name"].as_str().unwrap_or("");
                                 if let Some(id) = block["id"].as_str() {
-                                    self.pending_tools.insert(id.to_owned());
+                                    self.pending_tools
+                                        .insert(id.to_owned(), tool_name.to_owned());
                                     if let Some(is_stop_tool) = bg_control_tool(tool_name)
                                         && let Some(target_bg_id) =
                                             bg_target_id(block.get("input").unwrap_or(&Value::Null))
@@ -409,18 +410,19 @@ impl Tailer {
                                     // task notification or TaskOutput/TaskStop
                                     // tool result clears it.
                                     let result_text = content_text(&block["content"]);
-                                    let is_error = block["is_error"].as_bool().unwrap_or(false);
+                                    let raw_is_error = block["is_error"].as_bool().unwrap_or(false);
                                     if let Some(id) = background_task_id(&result_text) {
                                         self.pending_bg_tasks.insert(id);
                                     }
+                                    let mut matched_tool_name: Option<String> = None;
                                     if let Some(id) = block["tool_use_id"].as_str() {
-                                        self.pending_tools.remove(id);
+                                        matched_tool_name = self.pending_tools.remove(id);
                                         if let Some((target_bg_id, is_stop_tool)) =
                                             self.pending_bg_tool_calls.remove(id)
                                             && (is_stop_tool
                                                 || bg_tool_result_is_terminal(
                                                     &result_text,
-                                                    is_error,
+                                                    raw_is_error,
                                                 ))
                                         {
                                             self.pending_bg_tasks.remove(&target_bg_id);
@@ -434,16 +436,28 @@ impl Tailer {
                                             self.pending_question = None;
                                         }
                                     }
-                                    let event = self.event(
-                                        "user.tool_result",
-                                        json!({
-                                            "source": SOURCE,
-                                            "type": "tool_result",
-                                            "tool_use_id": block["tool_use_id"],
-                                            "is_error": block["is_error"],
-                                            "content": block["content"],
-                                        }),
+                                    let mut payload = json!({
+                                        "source": SOURCE,
+                                        "type": "tool_result",
+                                        "tool_use_id": block["tool_use_id"],
+                                        "is_error": block["is_error"],
+                                        "content": block["content"],
+                                    });
+                                    if let Some(name) =
+                                        matched_tool_name.filter(|name| !name.is_empty())
+                                    {
+                                        payload["name"] = json!(name);
+                                    }
+                                    let outcome = crate::engine::projection::classify_tool_result(
+                                        &payload, None,
                                     );
+                                    if block.get("is_error").is_some() || outcome.is_error {
+                                        payload["is_error"] = json!(outcome.is_error);
+                                    }
+                                    if let Some(code) = outcome.exit_code {
+                                        payload["exit_code"] = json!(code);
+                                    }
+                                    let event = self.event("user.tool_result", payload);
                                     batch.events.push(event);
                                 }
                                 "text" => {

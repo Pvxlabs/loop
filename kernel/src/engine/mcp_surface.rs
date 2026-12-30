@@ -828,7 +828,15 @@ impl Surface {
                     == Some(current.as_str());
             if reuse_candidate {
                 let inspection = self.tmux.inspect(&current);
-                let alive = inspection["alive"] == true && inspection["pane_dead"] == false;
+                let cmd = inspection["current_command"].as_str().unwrap_or_default();
+                let provider_live = if task.provider == "agy" {
+                    !tmux_runner::is_shell_command(cmd)
+                } else {
+                    true
+                };
+                let alive = inspection["alive"] == true
+                    && inspection["pane_dead"] == false
+                    && provider_live;
                 if alive {
                     // The parent pane is still in its TUI: paste into it.
                     session_reused = true;
@@ -2113,14 +2121,24 @@ fn is_executable(path: &Path) -> bool {
 /// Compact projection for `loop_get_events`. Thinking bodies are internal
 /// monologue; a tool result above the threshold collapses to a short text
 /// preview plus its original byte count. Everything else is unchanged.
-fn compact_payload(kind: &str, payload: Value) -> Value {
+fn compact_payload(kind: &str, mut payload: Value) -> Value {
     match kind {
         "provider.assistant.thinking" => {
             json!({"omitted": true, "reason": "COMPACT_THINKING"})
         }
         "provider.user.tool_result" => {
+            let outcome = projection::classify_tool_result(&payload, None);
             let encoded = serde_json::to_string(&payload).unwrap_or_default();
             if encoded.len() <= COMPACT_TOOL_RESULT_BYTES {
+                if let Some(obj) = payload.as_object_mut() {
+                    if obj.contains_key("is_error") || outcome.is_error {
+                        obj.insert("is_error".into(), json!(outcome.is_error));
+                    }
+                    if let Some(code) = outcome.exit_code {
+                        obj.entry("exit_code".to_owned())
+                            .or_insert_with(|| json!(code));
+                    }
+                }
                 return payload;
             }
             let block = payload.get("block").unwrap_or(&payload);
@@ -2140,16 +2158,14 @@ fn compact_payload(kind: &str, payload: Value) -> Value {
             {
                 compact["tool_use_id"] = id.clone();
             }
-            if let Some(error) = block
-                .get("is_error")
-                .or_else(|| payload.get("is_error"))
-                .cloned()
-                .or_else(|| projection::tool_result_is_error(&payload).then(|| json!(true)))
+            if block.get("is_error").is_some()
+                || payload.get("is_error").is_some()
+                || outcome.is_error
             {
-                compact["is_error"] = error;
+                compact["is_error"] = json!(outcome.is_error);
             }
-            if let Some(code) = block.get("exit_code").or_else(|| payload.get("exit_code")) {
-                compact["exit_code"] = code.clone();
+            if let Some(code) = outcome.exit_code {
+                compact["exit_code"] = json!(code);
             }
             compact
         }

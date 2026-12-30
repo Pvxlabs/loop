@@ -16,12 +16,12 @@
 //!   mapped to dedicated engine error codes below.
 
 use crate::{
-    engine::{Result, transcript},
+    engine::{Result, projection, transcript},
     provider_adapter::{Correlation, NormalizedEvent},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -132,7 +132,7 @@ pub struct Tailer {
     last_text: Option<String>,
     last_error_id: Option<String>,
     in_progress: bool,
-    pending_tools: HashSet<String>,
+    pending_tools: HashMap<String, String>,
     pending_question: Option<Value>,
     last_modified_unix: Option<u64>,
 }
@@ -156,7 +156,7 @@ impl Tailer {
             last_text: None,
             last_error_id: None,
             in_progress: false,
-            pending_tools: HashSet::new(),
+            pending_tools: HashMap::new(),
             pending_question: None,
             last_modified_unix: None,
         }
@@ -397,8 +397,9 @@ impl Tailer {
                     .get("toolCallId")
                     .or_else(|| message.get("tool_use_id"))
                     .and_then(Value::as_str);
+                let mut matched_name: Option<String> = None;
                 if let Some(id) = call_id {
-                    self.pending_tools.remove(id);
+                    matched_name = self.pending_tools.remove(id);
                     if self
                         .pending_question
                         .as_ref()
@@ -408,22 +409,38 @@ impl Tailer {
                         self.pending_question = None;
                     }
                 }
-                let is_error = message
+                let raw_is_error = message
                     .get("isError")
                     .or_else(|| message.get("is_error"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let ev = self.event(
-                    "user.tool_result",
-                    json!({
-                        "source": SOURCE,
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "name": message.get("toolName").or_else(|| message.get("name")),
-                        "is_error": is_error,
-                        "content": message.get("content").cloned().unwrap_or(Value::Null),
-                    }),
-                );
+                let tool_name = message
+                    .get("toolName")
+                    .or_else(|| message.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| matched_name.filter(|s| !s.is_empty()));
+                let mut payload = json!({
+                    "source": SOURCE,
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "name": tool_name,
+                    "is_error": raw_is_error,
+                    "content": message.get("content").cloned().unwrap_or(Value::Null),
+                });
+                if let Some(details) = message.get("details")
+                    && let Some(code) = details.get("exitCode").or_else(|| details.get("exit_code"))
+                    && !code.is_null()
+                {
+                    payload["exit_code"] = code.clone();
+                }
+                let outcome = projection::classify_tool_result(&payload, None);
+                payload["is_error"] = json!(outcome.is_error);
+                if let Some(code) = outcome.exit_code {
+                    payload["exit_code"] = json!(code);
+                }
+                let ev = self.event("user.tool_result", payload);
                 batch.events.push(ev);
             }
             Some("assistant") => {
@@ -473,7 +490,8 @@ impl Tailer {
                                     block.get("name").and_then(Value::as_str).unwrap_or("");
                                 let tool_id = block.get("id").and_then(Value::as_str);
                                 if let Some(id) = tool_id {
-                                    self.pending_tools.insert(id.to_owned());
+                                    self.pending_tools
+                                        .insert(id.to_owned(), tool_name.to_owned());
                                 }
                                 let input = block
                                     .get("arguments")
@@ -1183,5 +1201,86 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn empty_exit_one_bash_probes_normalize_to_non_error_while_real_failures_stay_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let lines = vec![
+            session_line(
+                "assistant",
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "toolCall", "id": "c_probe", "name": "bash", "arguments": {"command": "rg needle src/"}},
+                        {"type": "toolCall", "id": "c_real", "name": "bash", "arguments": {"command": "cargo check"}},
+                        {"type": "toolCall", "id": "c_exit2", "name": "bash", "arguments": {"command": "rg '(' src/ 2>/dev/null"}},
+                        {"type": "toolCall", "id": "c_edit", "name": "edit", "arguments": {"path": "a.rs"}}
+                    ],
+                    "stopReason": "toolUse",
+                }),
+                "2026-12-30T11:00:01.000Z",
+            ),
+            session_line(
+                "toolResult",
+                json!({
+                    "role": "toolResult",
+                    "toolCallId": "c_probe",
+                    "toolName": "bash",
+                    "isError": true,
+                    "content": [{"type": "text", "text": "Command exited with code 1"}],
+                }),
+                "2026-12-30T11:00:02.000Z",
+            ),
+            session_line(
+                "toolResult",
+                json!({
+                    "role": "toolResult",
+                    "toolCallId": "c_real",
+                    "toolName": "bash",
+                    "isError": true,
+                    "content": [{"type": "text", "text": "error: could not compile\n\nCommand exited with code 1"}],
+                }),
+                "2026-12-30T11:00:03.000Z",
+            ),
+            session_line(
+                "toolResult",
+                json!({
+                    "role": "toolResult",
+                    "toolCallId": "c_exit2",
+                    "toolName": "bash",
+                    "isError": true,
+                    "content": [{"type": "text", "text": "Command exited with code 2"}],
+                }),
+                "2026-12-30T11:00:04.000Z",
+            ),
+            session_line(
+                "toolResult",
+                json!({
+                    "role": "toolResult",
+                    "toolCallId": "c_edit",
+                    "toolName": "edit",
+                    "isError": true,
+                    "content": [{"type": "text", "text": "Could not find exact text"}],
+                }),
+                "2026-12-30T11:00:05.000Z",
+            ),
+        ];
+        write_session(root.path(), "s_probe", &lines);
+        let mut tailer = Tailer::new("s_probe");
+        let batch = tailer.poll(root.path()).unwrap();
+        let results: Vec<&NormalizedEvent> = batch
+            .events
+            .iter()
+            .filter(|e| e.kind == "user.tool_result")
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].payload["is_error"], false);
+        assert_eq!(results[0].payload["exit_code"], 1);
+        assert_eq!(results[1].payload["is_error"], true);
+        assert_eq!(results[1].payload["exit_code"], 1);
+        assert_eq!(results[2].payload["is_error"], true);
+        assert_eq!(results[2].payload["exit_code"], 2);
+        assert_eq!(results[3].payload["is_error"], true);
     }
 }

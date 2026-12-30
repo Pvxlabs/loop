@@ -266,9 +266,18 @@ const READY_MARKERS: [&str; 5] = [
     "← for agents",
 ];
 const TRUST_DIALOG_MARKERS: [&str; 2] = ["Quick safety check", "Yes, I trust this folder"];
-/// `agy` main view. Require at least two markers simultaneously so a partial
-/// first-frame paint never triggers prompt injection before stdin is attached.
+/// `agy` main view. Require at least two legacy/stacked markers simultaneously
+/// or a complete 1.6.x framed prompt + mode footer so a partial first-frame
+/// paint never triggers prompt injection before stdin is attached.
 const AGY_READY_MARKERS: [&str; 3] = ["? for shortcuts", "CTX:", "Auto mode:"];
+const AGY_MODE_BADGES: [&str; 3] = ["auto · ", "accept-edits · ", "plan · "];
+const AGY_BUSY_MARKERS: [&str; 5] = [
+    "esc to cancel",
+    "esc to interrupt",
+    "ctrl+c to interrupt",
+    "to cancel)",
+    "to interrupt)",
+];
 const AGY_TRUST_DIALOG_MARKERS: [&str; 2] = [
     "Do you trust the contents of this project?",
     "Yes, I trust this folder",
@@ -618,10 +627,11 @@ pub fn is_bare_capsule_task(task: &TaskRow) -> bool {
 }
 
 /// Build the fresh wire prompt written to `<task_ref>.prompt`.
-/// True bare mode (`capsule_id == "none"` on a fresh task) skips both `FACTS.md`
-/// and `[Loop Runtime Capabilities]` so precision slice audits stay zero-overhead.
+/// True bare mode (`capsule_id == "none"`) skips both `FACTS.md` and
+/// `[Loop Runtime Capabilities]`—including when a bare slice audit falls back
+/// to a fresh session—so precision slice audits stay zero-overhead.
 pub fn build_fresh_wire_prompt(task: &TaskRow, prompt_text: &str) -> String {
-    if !task.continue_session && is_bare_capsule_task(task) {
+    if is_bare_capsule_task(task) {
         return prompt_text.to_owned();
     }
     crate::engine::memory::with_runtime_capabilities_for_provider(
@@ -706,19 +716,35 @@ pub fn help_supports_resume(help: &str) -> bool {
     help.contains("--conversation") || help.contains("--resume")
 }
 
-/// Probe `agy --help` once per follow-up. A missing binary or an older CLI
-/// without the switch makes the runner fall back to a fresh conversation with
-/// the upstream summary.
+/// Probe `agy --help` once per follow-up. Go's `flag` package writes `--help`
+/// usage to `stderr` (with exit 0 or 2), so inspect both streams. A missing
+/// binary or an older CLI without the switch falls back to a fresh session.
 pub fn agy_supports_resume(bin: &str) -> bool {
     std::process::Command::new(bin)
         .arg("--help")
         .stdin(Stdio::null())
         .output()
         .map(|output| {
-            output.status.success()
-                && help_supports_resume(&String::from_utf8_lossy(&output.stdout))
+            (output.status.success() || output.status.code() == Some(2))
+                && (help_supports_resume(&String::from_utf8_lossy(&output.stdout))
+                    || help_supports_resume(&String::from_utf8_lossy(&output.stderr)))
         })
         .unwrap_or(false)
+}
+
+/// True when `pane_current_command` is an interactive login/placeholder shell
+/// rather than a running provider process.
+pub fn is_shell_command(command: &str) -> bool {
+    let base = command
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-');
+    matches!(
+        base,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh"
+    )
 }
 
 fn pane_alive(bin: &str, session: &str) -> bool {
@@ -726,6 +752,21 @@ fn pane_alive(bin: &str, session: &str) -> bool {
         && !tmux::pane_state(bin, session)
             .map(|state| state.pane_dead)
             .unwrap_or(true)
+}
+
+fn agy_pane_reusable(bin: &str, session: &str) -> bool {
+    if !tmux::has_session(bin, session).unwrap_or(false) {
+        return false;
+    }
+    tmux::pane_state(bin, session)
+        .map(|state| {
+            !state.pane_dead
+                && !state
+                    .current_command
+                    .as_deref()
+                    .is_some_and(is_shell_command)
+        })
+        .unwrap_or(false)
 }
 
 fn parent_task(store: &Store, task: &TaskRow) -> Result<Option<TaskRow>> {
@@ -1913,6 +1954,10 @@ fn run_pi(
 enum AgyAttemptOutcome {
     Finished(Terminal),
     RetrySessionStartTimeout,
+    FallbackToFresh {
+        reason: &'static str,
+        preserve_parent_task_ref: Option<String>,
+    },
 }
 
 fn run_agy(
@@ -1950,7 +1995,9 @@ fn run_agy(
         );
     }
 
+    let mut current_session = session.to_owned();
     let mut current_exec_ref = execution_ref.to_owned();
+    let mut force_fresh_fallback: Option<&'static str> = None;
     let mut attempt = store
         .latest_execution(&task.task_ref)?
         .map(|exec| exec.attempt)
@@ -1962,20 +2009,21 @@ fn run_agy(
             task,
             &current_exec_ref,
             effective_prompt,
-            session,
+            &current_session,
             attempt,
+            force_fresh_fallback,
         )? {
             AgyAttemptOutcome::Finished(terminal) => {
                 let _ = tmux::set_option(
                     &config.tmux_bin,
-                    session,
+                    &current_session,
                     tmux::OPT_FINISHED_AT,
                     &model::now(),
                 );
                 return finish_terminal(store, task, &current_exec_ref, terminal);
             }
             AgyAttemptOutcome::RetrySessionStartTimeout => {
-                let _ = tmux::kill_pane(&config.tmux_bin, session);
+                let _ = tmux::kill_pane(&config.tmux_bin, &current_session);
                 let next_exec_ref = model::new_execution_ref()?;
                 attempt = store.begin_retry_execution(
                     &task.task_ref,
@@ -1985,10 +2033,44 @@ fn run_agy(
                 )?;
                 current_exec_ref = next_exec_ref;
             }
+            AgyAttemptOutcome::FallbackToFresh {
+                reason,
+                preserve_parent_task_ref,
+            } => {
+                if let Some(parent_ref) = preserve_parent_task_ref.as_deref() {
+                    // Leave the live/wedged parent pane intact for inspection
+                    // and rebind the follow-up onto its own isolated session.
+                    let _ = tmux::set_option(
+                        &config.tmux_bin,
+                        &current_session,
+                        tmux::OPT_TASK_REF,
+                        parent_ref,
+                    );
+                    let isolated = tmux::session_name(&task.task_ref, None)?;
+                    if isolated != current_session {
+                        let _ = store.rebind_running_tmux_session(&task.task_ref, &isolated)?;
+                        current_session = isolated;
+                    } else {
+                        let _ = tmux::kill_pane(&config.tmux_bin, &current_session);
+                    }
+                } else {
+                    let _ = tmux::kill_pane(&config.tmux_bin, &current_session);
+                }
+                let next_exec_ref = model::new_execution_ref()?;
+                attempt = store.begin_retry_execution(
+                    &task.task_ref,
+                    &current_exec_ref,
+                    &next_exec_ref,
+                    reason,
+                )?;
+                current_exec_ref = next_exec_ref;
+                force_fresh_fallback = Some(reason);
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_agy_attempt(
     store: &Store,
     config: &EngineConfig,
@@ -1997,6 +2079,7 @@ fn run_agy_attempt(
     effective_prompt: &str,
     session: &str,
     attempt: i64,
+    force_fresh_fallback: Option<&'static str>,
 ) -> Result<AgyAttemptOutcome> {
     let parent = if task.continue_session {
         parent_task(store, task)?
@@ -2021,30 +2104,29 @@ fn run_agy_attempt(
                 .as_ref()
                 .is_some_and(|parent| is_read_only_task(Some(store), parent));
     let live_parent = same_parent_session
-        && pane_alive(&config.tmux_bin, session)
+        && agy_pane_reusable(&config.tmux_bin, session)
         && !model_switched
         && !read_only_switched;
-    let mode = if !task.continue_session {
+    let mode = if let Some(reason) = force_fresh_fallback {
+        AgyMode::Fresh {
+            fallback: Some(reason),
+        }
+    } else if !task.continue_session {
         AgyMode::Fresh { fallback: None }
     } else if live_parent {
-        let Some(sink) = inherited_agy_sink(store, &config.agy_hook_root, task)? else {
-            store.append_event(
-                &task.task_ref,
-                Some(execution_ref),
-                "provider.error",
-                "exact",
-                None,
-                &json!({
-                    "source": "hook",
-                    "error_code": "CONTINUE_SESSION_UNAVAILABLE",
-                    "reason": "HOOK_SINK_NOT_FOUND",
-                }),
-            )?;
-            return Err("CONTINUE_SESSION_UNAVAILABLE".into());
-        };
-        AgyMode::FastPath {
-            sink,
-            conversation: parent_session.clone(),
+        if let Some(sink) = inherited_agy_sink(store, &config.agy_hook_root, task)? {
+            AgyMode::FastPath {
+                sink,
+                conversation: parent_session.clone(),
+            }
+        } else if let Some(conversation) = parent_session.clone()
+            && agy_supports_resume(&config.agy_bin)
+        {
+            AgyMode::Resume { conversation }
+        } else {
+            AgyMode::Fresh {
+                fallback: Some("HOOK_SINK_NOT_FOUND"),
+            }
         }
     } else if let Some(conversation) = parent_session.clone() {
         if agy_supports_resume(&config.agy_bin) {
@@ -2109,6 +2191,9 @@ fn run_agy_attempt(
         tmux::respawn(&config.tmux_bin, session, workspace, &argv, &env)?;
     }
     let pane = tmux::pane_state(&config.tmux_bin, session).unwrap_or_default();
+    if matches!(&mode, AgyMode::FastPath { .. }) && pane.in_mode {
+        let _ = tmux::exit_copy_mode(&config.tmux_bin, session);
+    }
     let provider_handle = match &mode {
         AgyMode::FastPath { conversation, .. } => {
             conversation.clone().unwrap_or_else(|| session.to_owned())
@@ -2223,7 +2308,19 @@ fn run_agy_attempt(
     let mut trust = TrustAcceptance::default();
     let mut ready_since: Option<Instant> = None;
     let started = Instant::now();
-    let ready_deadline = started + READY_DEADLINE;
+    let ready_budget = if fast_path {
+        Duration::from_millis(config.agy_fast_path_ready_timeout_ms)
+            .max(ready_stable + Duration::from_millis(150))
+    } else {
+        READY_DEADLINE
+    };
+    let ready_deadline = started + ready_budget;
+    let can_fallback_fresh = task.continue_session
+        && force_fresh_fallback.is_none()
+        && !matches!(&mode, AgyMode::Fresh { .. });
+    let preserve_parent_on_fallback = (fast_path && same_parent_session)
+        .then(|| parent.as_ref().map(|row| row.task_ref.clone()))
+        .flatten();
     let mut last_activity = Instant::now();
     let mut cancel_sent = false;
     let mut cancel_deadline: Option<Instant> = None;
@@ -2452,10 +2549,34 @@ fn run_agy_attempt(
 
         if !injected {
             if Instant::now() >= ready_deadline {
-                break start_timeout(store, config, task, execution_ref, session, "agy");
+                let terminal = start_timeout(store, config, task, execution_ref, session, "agy");
+                if can_fallback_fresh {
+                    let reason = if fast_path {
+                        "FAST_PATH_START_TIMEOUT"
+                    } else {
+                        "RESUME_START_TIMEOUT"
+                    };
+                    return Ok(AgyAttemptOutcome::FallbackToFresh {
+                        reason,
+                        preserve_parent_task_ref: preserve_parent_on_fallback.clone(),
+                    });
+                }
+                break terminal;
             }
             if pane_is_dead(&config.tmux_bin, session) {
-                break early_exit(store, config, task, execution_ref, session);
+                let terminal = early_exit(store, config, task, execution_ref, session);
+                if can_fallback_fresh {
+                    let reason = if fast_path {
+                        "FAST_PATH_EXITED_EARLY"
+                    } else {
+                        "RESUME_EXITED_EARLY"
+                    };
+                    return Ok(AgyAttemptOutcome::FallbackToFresh {
+                        reason,
+                        preserve_parent_task_ref: None,
+                    });
+                }
+                break terminal;
             }
             match agy_screen_state(&config.tmux_bin, session) {
                 Screen::TrustDialog { highlight_on_yes } => {
@@ -2569,6 +2690,12 @@ fn run_agy_attempt(
                         "pane_tail": tail,
                     }),
                 )?;
+                if can_fallback_fresh {
+                    return Ok(AgyAttemptOutcome::FallbackToFresh {
+                        reason: "RESUME_SESSION_START_TIMEOUT",
+                        preserve_parent_task_ref: None,
+                    });
+                }
                 if attempt == 1 {
                     return Ok(AgyAttemptOutcome::RetrySessionStartTimeout);
                 }
@@ -3750,6 +3877,51 @@ fn pi_trust_highlight_on_trust(screen: &str) -> bool {
     })
 }
 
+fn line_has_agy_busy_signal(line: &str) -> bool {
+    if AGY_BUSY_MARKERS.iter().any(|marker| line.contains(marker)) {
+        return true;
+    }
+    line.chars()
+        .next()
+        .is_some_and(|ch| PI_SPINNER_CHARS.contains(&ch))
+}
+
+/// Detect native `agy` 1.6.x idle prompt frames where the Turn-1 `Auto mode:`
+/// input placeholder has been cleared and no custom `CTX:` statusline script is
+/// installed:
+/// `────...` / `>` / `────...` / `? for shortcuts ... auto · <Model> · <effort>`.
+fn has_agy_idle_prompt_frame(screen: &str) -> bool {
+    let non_empty: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.len() < 2 {
+        return false;
+    }
+    let footer_start = non_empty.len().saturating_sub(6);
+    let Some(footer_idx) = (footer_start..non_empty.len()).rev().find(|&idx| {
+        let line = non_empty[idx];
+        line.contains("? for shortcuts") && AGY_MODE_BADGES.iter().any(|badge| line.contains(badge))
+    }) else {
+        return false;
+    };
+    let div_search_start = footer_idx.saturating_sub(3);
+    let Some(div_idx) = (div_search_start..footer_idx)
+        .rev()
+        .find(|&idx| is_pi_divider_line(non_empty[idx]))
+    else {
+        return false;
+    };
+    let top_div_idx = (div_idx.saturating_sub(6)..div_idx)
+        .rev()
+        .find(|&idx| is_pi_divider_line(non_empty[idx]));
+    let frame_start = top_div_idx.unwrap_or(div_idx);
+    !non_empty[frame_start..=footer_idx]
+        .iter()
+        .any(|line| line_has_agy_busy_signal(line))
+}
+
 fn classify_agy_screen(screen: &str) -> Screen {
     if AGY_TRUST_DIALOG_MARKERS
         .iter()
@@ -3763,7 +3935,7 @@ fn classify_agy_screen(screen: &str) -> Screen {
         .iter()
         .filter(|marker| screen.contains(**marker))
         .count();
-    if ready_hits >= 2 {
+    if ready_hits >= 2 || has_agy_idle_prompt_frame(screen) {
         return Screen::Ready;
     }
     Screen::Waiting
@@ -4117,14 +4289,65 @@ mod tests {
         assert!(is_agy_idle_banner(ready));
         let two_markers = "? for shortcuts\nCTX: 1%";
         assert!(matches!(classify_agy_screen(two_markers), Screen::Ready));
+
+        // Real `imac` agy 1.6.x screen after Turn 1 completes (no `Auto mode:`
+        // placeholder and no custom `CTX:` statusline script), even when
+        // assistant prose above the divider discusses busy markers.
+        let imac_post_turn = [
+            "  • Verified busy guard string `to cancel)` in transcript.",
+            "────────────────────────────────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────────────────────────────────",
+            "? for shortcuts                            auto · Claude Opus 5.5 · high",
+        ]
+        .join("\n");
+        assert!(matches!(
+            classify_agy_screen(&imac_post_turn),
+            Screen::Ready
+        ));
+        assert!(is_agy_idle_banner(&imac_post_turn));
+
+        // Active turn inside the prompt/status frame must stay Waiting.
+        let imac_busy = [
+            "────────────────────────────────────────────────────────────────────",
+            "⠋ Thinking... (esc to cancel)",
+            "────────────────────────────────────────────────────────────────────",
+            "? for shortcuts                            auto · Claude Opus 5.5 · high",
+        ]
+        .join("\n");
+        assert!(matches!(classify_agy_screen(&imac_busy), Screen::Waiting));
+
         // A single marker on a partial first-frame paint must not trigger ready.
         assert!(matches!(
             classify_agy_screen("? for shortcuts"),
             Screen::Waiting
         ));
+        assert!(matches!(
+            classify_agy_screen("? for shortcuts   auto · Gemini Carbon · high"),
+            Screen::Waiting
+        ));
         assert!(matches!(classify_agy_screen("CTX: 1%"), Screen::Waiting));
         assert!(matches!(classify_agy_screen("Auto mode:"), Screen::Waiting));
         assert!(matches!(classify_agy_screen("starting"), Screen::Waiting));
+    }
+
+    #[test]
+    fn agy_supports_resume_reads_stderr_go_flag_usage_and_shell_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_agy = dir.path().join("fake-agy-stderr");
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/sh\necho 'Usage of agy:' >&2\necho '  --conversation  Resume by ID' >&2\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(agy_supports_resume(&fake_agy.to_string_lossy()));
+
+        assert!(is_shell_command("zsh"));
+        assert!(is_shell_command("-zsh"));
+        assert!(is_shell_command("/bin/bash"));
+        assert!(!is_shell_command("agy"));
+        assert!(!is_shell_command("agy.real"));
     }
 
     #[test]

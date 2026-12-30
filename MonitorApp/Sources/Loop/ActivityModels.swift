@@ -146,6 +146,22 @@ public struct ActivityMessage: Codable, Identifiable, Sendable, Equatable {
     }
 
     var date: Date? { timestampMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+
+    /// True only when this item represents an actionable failure rather than an
+    /// empty-output `exit 1` shell/search probe (`rg` zero matches, `git diff --quiet`,
+    /// `test -f`, `pgrep`, etc.) or synthetic system-envelope status noise.
+    var isEffectiveError: Bool {
+        guard isError == true else { return false }
+        if ChatTranscriptBuilder.containsXMLNoiseMarker(text) {
+            return false
+        }
+        if itemType == "tool_result" || itemType == "status" || itemType == nil {
+            if ToolOutputSummary.isBenignProbeExitOne(text: text, toolName: toolName) {
+                return false
+            }
+        }
+        return true
+    }
 }
 
 /// Presentation summary for feedback that must stay collapsed by default. The
@@ -222,10 +238,25 @@ struct ToolOutputSummary: Equatable, Sendable {
         }
 
         let kind: Kind
+        var headerFallbackPreview: String? = nil
         if header.hasPrefix("**Tool error**") {
+            if isBenignProbeExitOne(text: text) {
+                return ToolOutputSummary(
+                    kind: .result,
+                    title: Kind.result.title,
+                    preview: "exit 1 (no output)",
+                    lineCount: 1,
+                    byteCount: 0
+                )
+            }
             kind = .error
+            headerFallbackPreview = extractHeaderSuffix(header, prefix: "**Tool error**")
         } else if header.hasPrefix("**Tool result**") {
             kind = .result
+            let suffix = extractHeaderSuffix(header, prefix: "**Tool result**")
+            if let suffix, !suffix.contains(" line") {
+                headerFallbackPreview = suffix
+            }
         } else if header.hasPrefix(">") {
             kind = .output
         } else {
@@ -246,7 +277,130 @@ struct ToolOutputSummary: Equatable, Sendable {
            bodyText.utf8.count <= collapsedByteThreshold {
             return nil
         }
-        return summary(kind, title: kind.title, body: body)
+        return summary(kind, title: kind.title, body: body, fallbackPreview: headerFallbackPreview)
+    }
+
+    private static let nonShellFileToolLeaves: Set<String> = [
+        "read", "readfile", "read_file", "view_file", "viewfile", "list_dir", "listdir",
+        "notebookread", "notebook_read",
+        "edit", "editfile", "edit_file", "replace_file_content", "notebookedit", "notebook_edit",
+        "apply_patch", "multiedit", "multi_edit", "multi_replace_file_content",
+        "write", "writefile", "write_file", "write_to_file"
+    ]
+
+    private static let diagnosticErrorMarkers: [String] = [
+        "error:", "error[", "fatal:", "panic", "failed", "exception",
+        "traceback", "command not found", "permission denied", "no such file",
+        "blocked", "[loop_readonly", "syntax error"
+    ]
+
+    static func isBenignProbeExitOne(text: String, toolName: String? = nil) -> Bool {
+        if let toolName {
+            let lower = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let dotLeaf = lower.split(whereSeparator: { $0 == "." || $0 == ":" }).last.map(String.init) ?? lower
+            let leaf = dotLeaf.components(separatedBy: "__").last ?? dotLeaf
+            if nonShellFileToolLeaves.contains(leaf) {
+                return false
+            }
+        }
+
+        let rows = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !rows.isEmpty else { return false }
+
+        var sawExitOne = false
+        var startIndex = 0
+        let plainHeader = rows[0].replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
+        let lowerHeader = plainHeader.lowercased()
+        if lowerHeader == "tool error" || lowerHeader.hasPrefix("tool error ·") ||
+            lowerHeader == "tool result" || lowerHeader.hasPrefix("tool result ·") {
+            if let headerExit = parseHeaderExitCode(from: plainHeader) {
+                if headerExit != 1 { return false }
+                sawExitOne = true
+            }
+            startIndex = 1
+        }
+
+        for raw in rows[startIndex...] {
+            var line = raw
+            while line.hasPrefix(">") {
+                line.removeFirst()
+                line = line.trimmingCharacters(in: .whitespaces)
+            }
+            if line.isEmpty { continue }
+            if isEnvelopeNoiseOrNoOutputLine(line) { continue }
+            if let code = parseShellExitStatusLine(line) {
+                if code != 1 { return false }
+                sawExitOne = true
+                continue
+            }
+            return false
+        }
+        return sawExitOne
+    }
+
+    private static func extractHeaderSuffix(_ header: String, prefix: String) -> String? {
+        let rest = String(header.dropFirst(prefix.count))
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ·:-\t"))
+        return rest.isEmpty ? nil : rest
+    }
+
+    private static func parseHeaderExitCode(from plainHeader: String) -> Int? {
+        let lower = plainHeader.lowercased()
+        guard let range = lower.range(of: "exit ") else { return nil }
+        let tail = lower[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        let token = tail.prefix { $0 == "-" || $0.isNumber }
+        return Int(token)
+    }
+
+    private static func isEnvelopeNoiseOrNoOutputLine(_ line: String) -> Bool {
+        if line.hasPrefix("Created At:") || line.hasPrefix("Completed At:") || line == "Command output:" {
+            return true
+        }
+        switch line.lowercased() {
+        case "(no output)", "[no output]", "no output", "no output.",
+             "no output from the command.", "(no content)", "[no content]":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func parseShellExitStatusLine(_ rawLine: String) -> Int? {
+        var line = rawLine.trimmingCharacters(in: .whitespaces)
+        for trailing in [
+            "(No output from the command.)",
+            "(no output from the command.)",
+            "(no output)",
+            "(No output)"
+        ] {
+            if line.hasSuffix(trailing) {
+                line = String(line.dropLast(trailing.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        if line.hasSuffix(".") {
+            line.removeLast()
+            line = line.trimmingCharacters(in: .whitespaces)
+        }
+        let lower = line.lowercased()
+        for prefix in [
+            "command exited with code ",
+            "command failed with exit code ",
+            "process exited with code ",
+            "exit code: ",
+            "exit code "
+        ] {
+            if lower.hasPrefix(prefix) {
+                let rest = lower.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+                if let code = Int(rest) {
+                    return code
+                }
+            }
+        }
+        return nil
     }
 
     private static func trailingBody(_ rows: [String], from headerIndex: Int) -> [String] {
@@ -256,11 +410,26 @@ struct ToolOutputSummary: Equatable, Sendable {
         return body
     }
 
-    private static func summary(_ kind: Kind, title: String, body: [String]) -> ToolOutputSummary {
+    private static func summary(
+        _ kind: Kind,
+        title: String,
+        body: [String],
+        fallbackPreview: String? = nil
+    ) -> ToolOutputSummary {
         let bodyText = body.joined(separator: "\n")
-        let preview = body.first(where: {
-            !$0.trimmingCharacters(in: .whitespaces).isEmpty
-        }).map { previewLine($0) } ?? "No output"
+        let nonEmptyLines = body.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let chosenLine: String? = {
+            if kind == .error {
+                if let diagnostic = nonEmptyLines.first(where: { raw in
+                    let clean = previewLine(raw).lowercased()
+                    return diagnosticErrorMarkers.contains(where: { clean.contains($0) })
+                }) {
+                    return diagnostic
+                }
+            }
+            return nonEmptyLines.first
+        }()
+        let preview = chosenLine.map { previewLine($0) } ?? fallbackPreview ?? "No output"
         return ToolOutputSummary(kind: kind, title: title, preview: preview,
                                  lineCount: max(body.count, 1),
                                  byteCount: bodyText.utf8.count)
@@ -770,6 +939,29 @@ struct ExecutionActivityGroup: Identifiable, Equatable, Sendable {
                         rawCount: runCount
                     ))
                 }
+            case .error:
+                if runCount == 1 {
+                    rows.append(.action(
+                        id: runID,
+                        category: .error,
+                        verb: "Error",
+                        countLabel: nil,
+                        detail: nonEmpty.first.map { Self.clip($0, limit: 96) },
+                        rawCount: 1
+                    ))
+                } else {
+                    let detail = nonEmpty.isEmpty
+                        ? nil
+                        : nonEmpty.prefix(2).map { Self.clip($0, limit: 46) }.joined(separator: " · ")
+                    rows.append(.action(
+                        id: runID,
+                        category: .error,
+                        verb: "\(runCount) errors",
+                        countLabel: nil,
+                        detail: detail,
+                        rawCount: runCount
+                    ))
+                }
             default:
                 break
             }
@@ -812,24 +1004,17 @@ struct ExecutionActivityGroup: Identifiable, Equatable, Sendable {
                 if let d = step.durationSeconds, d > 0 {
                     pendingThoughtDuration += d
                 }
-            case .error:
+            case .read, .search, .command, .edit, .tool, .error:
                 flushThought()
-                flushActionRun()
-                let errDetail = (step.detail?.isEmpty == false ? step.detail : step.title)
-                    .map { Self.clip($0, limit: 96) }
-                rows.append(.action(
-                    id: step.id,
-                    category: .error,
-                    verb: "Error",
-                    countLabel: nil,
-                    detail: errDetail,
-                    rawCount: 1
-                ))
-            case .read, .search, .command, .edit, .tool:
-                flushThought()
+                let effectiveDetail: String? = {
+                    if step.kind == .error {
+                        return step.detail?.isEmpty == false ? step.detail : step.title
+                    }
+                    return step.detail
+                }()
                 if runKind == step.kind {
                     runCount += 1
-                    if let d = step.detail, !d.isEmpty {
+                    if let d = effectiveDetail, !d.isEmpty {
                         runDetails.append(d)
                     }
                 } else {
@@ -837,7 +1022,7 @@ struct ExecutionActivityGroup: Identifiable, Equatable, Sendable {
                     runKind = step.kind
                     runID = step.id
                     runCount = 1
-                    if let d = step.detail, !d.isEmpty {
+                    if let d = effectiveDetail, !d.isEmpty {
                         runDetails = [d]
                     } else {
                         runDetails = []
@@ -982,10 +1167,13 @@ enum ChatTranscriptBuilder {
     }
 
     static func isEphemeralExecutionMessage(_ msg: ActivityMessage, includePlan: Bool) -> Bool {
-        // Structured contract fast path: errors, user prompts, assistant prose,
-        // and final results are never evicted.
+        if containsXMLNoiseMarker(msg.text) {
+            return true
+        }
+        // Structured contract fast path: actionable errors, user prompts, assistant
+        // prose, and final results are never evicted; empty-output `exit 1` probes remain ephemeral.
         if let itemType = msg.itemType {
-            if msg.isError == true { return false }
+            if msg.isEffectiveError { return false }
             switch itemType {
             case "message", "result", "error":
                 return false
@@ -1378,6 +1566,44 @@ enum ChatTranscriptBuilder {
         return lines.joined(separator: " ")
     }
 
+    private static let xmlNoiseMarkers: [String] = [
+        "<command-name>", "<command-message>", "<command-args>",
+        "<local-command-stdout>", "<local-command-caveat>", "<system-reminder>",
+        "<task-notification>", "<SYSTEM_MESSAGE>", "<EPHEMERAL_MESSAGE>"
+    ]
+
+    static func containsXMLNoiseMarker(_ text: String) -> Bool {
+        xmlNoiseMarkers.contains(where: { text.contains($0) })
+    }
+
+    private static func shortToolLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let leaf = trimmed.components(separatedBy: "__").last ?? trimmed
+        return leaf.isEmpty ? trimmed : leaf
+    }
+
+    private static func cleanErrorDetail(
+        preview: String,
+        headerLine: String,
+        toolLabel: String?
+    ) -> String {
+        var candidate = (preview == "No output" || preview.isEmpty) ? headerLine : preview
+        let lower = candidate.lowercased()
+        if lower == "tool error" {
+            candidate = ""
+        } else if lower.hasPrefix("tool error") {
+            candidate = String(candidate.dropFirst("tool error".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " ·:-\t"))
+        }
+        if candidate.isEmpty {
+            return toolLabel ?? "failed"
+        }
+        if candidate.lowercased().hasPrefix("exit "), let toolLabel, !toolLabel.isEmpty {
+            return "\(toolLabel) · \(candidate)"
+        }
+        return candidate
+    }
+
     private static func classifyStructured(
         _ msg: ActivityMessage,
         trimmed: String,
@@ -1392,7 +1618,7 @@ enum ChatTranscriptBuilder {
 
         switch itemType {
         case "status":
-            if msg.isError == true {
+            if msg.isEffectiveError {
                 return .tool(.error, title: plainFirstLine, detail: trimmed)
             }
             return .noise(injectedPromptBytes: nil)
@@ -1413,9 +1639,15 @@ enum ChatTranscriptBuilder {
             return .tool(stepKind, title: toolLabel, detail: detail)
         case "tool_result":
             let preview = msg.toolOutput?.preview ?? plainFirstLine
-            if msg.isError == true {
-                let title = msg.toolName.map { "\($0) error" } ?? plainFirstLine
-                return .tool(.error, title: title, detail: preview == "No output" ? plainFirstLine : preview)
+            if msg.isEffectiveError {
+                let cleanTool = msg.toolName.map(Self.shortToolLabel)
+                let title = cleanTool.map { "\($0) error" } ?? plainFirstLine
+                let detail = Self.cleanErrorDetail(
+                    preview: preview,
+                    headerLine: plainFirstLine,
+                    toolLabel: cleanTool
+                )
+                return .tool(.error, title: title, detail: detail)
             }
             return .tool(.result, title: msg.toolName ?? preview, detail: preview)
         case "message":
@@ -1445,17 +1677,12 @@ enum ChatTranscriptBuilder {
         let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .noise(injectedPromptBytes: nil) }
 
-        if let structured = classifyStructured(msg, trimmed: trimmed, knownPrompt: knownPrompt) {
-            return structured
+        if containsXMLNoiseMarker(trimmed) {
+            return .noise(injectedPromptBytes: nil)
         }
 
-        let xmlNoiseMarkers = [
-            "<command-name>", "<command-message>", "<command-args>",
-            "<local-command-stdout>", "<local-command-caveat>", "<system-reminder>",
-            "<task-notification>",
-        ]
-        if xmlNoiseMarkers.contains(where: { trimmed.contains($0) }) {
-            return .noise(injectedPromptBytes: nil)
+        if let structured = classifyStructured(msg, trimmed: trimmed, knownPrompt: knownPrompt) {
+            return structured
         }
 
         let plainFirstLine = firstNonEmptyLine(trimmed)
@@ -1542,7 +1769,11 @@ enum ChatTranscriptBuilder {
         if let summary = msg.toolOutput {
             switch summary.kind {
             case .error:
-                let detail = summary.preview == "No output" ? plainFirstLine : summary.preview
+                let detail = Self.cleanErrorDetail(
+                    preview: summary.preview,
+                    headerLine: plainFirstLine,
+                    toolLabel: msg.toolName.map(Self.shortToolLabel)
+                )
                 return .tool(.error, title: plainFirstLine, detail: detail)
             case .result, .output:
                 return .tool(.result, title: summary.preview, detail: summary.preview)

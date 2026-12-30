@@ -702,6 +702,102 @@ final class StructuredActivityContractTests: XCTestCase {
         XCTAssertTrue(ChatTranscriptBuilder.isEphemeralExecutionMessage(toolCall, includePlan: false))
         XCTAssertFalse(ChatTranscriptBuilder.isEphemeralExecutionMessage(toolErr, includePlan: true))
     }
+
+    func testEmptyExitOneProbesDoNotSpamRedErrorRowsWhileRealErrorsSurfaceCleanly() {
+        let messages: [ActivityMessage] = [
+            ActivityMessage(
+                id: "m1", ordinal: 1, revision: 1, timestampMs: 1000,
+                kind: "feedback", text: "**Ran** rg -n \"needle\" kernel/src", truncated: false,
+                role: "assistant", itemType: "tool_call", eventKind: "provider.assistant.tool_use",
+                toolName: "bash", toolUseId: "c1", isError: false, ephemeral: true
+            ),
+            // Legacy/cached Pi empty `exit 1` (`isError: true` on wire) must not emit `.error` or break `Ran` coalescing.
+            ActivityMessage(
+                id: "m2", ordinal: 2, revision: 2, timestampMs: 1500,
+                kind: "feedback", text: "**Tool error**\n\n> Command exited with code 1", truncated: false,
+                role: "assistant", itemType: "tool_result", eventKind: "provider.user.tool_result",
+                toolName: "bash", toolUseId: "c1", isError: true, ephemeral: false
+            ),
+            ActivityMessage(
+                id: "m3", ordinal: 3, revision: 3, timestampMs: 2000,
+                kind: "feedback", text: "**Ran** git diff --quiet", truncated: false,
+                role: "assistant", itemType: "tool_call", eventKind: "provider.assistant.tool_use",
+                toolName: "run_command", toolUseId: "c2", isError: false, ephemeral: true
+            ),
+            // Legacy Agy empty `exit 1` (`No output from the command.`) must also be treated as benign probe completion.
+            ActivityMessage(
+                id: "m4", ordinal: 4, revision: 4, timestampMs: 2500,
+                kind: "feedback", text: "**Tool error** · exit 1\n\n> Command exited with code 1. (No output from the command.)", truncated: false,
+                role: "assistant", itemType: "tool_result", eventKind: "provider.user.tool_result",
+                toolName: "run_command", toolUseId: "c2", isError: true, ephemeral: false
+            ),
+            // Synthetic `<SYSTEM_MESSAGE>` status noise must never render as an error row.
+            ActivityMessage(
+                id: "m5", ordinal: 5, revision: 5, timestampMs: 2800,
+                kind: "feedback", text: "<SYSTEM_MESSAGE>Command exited with code 1</SYSTEM_MESSAGE>", truncated: false,
+                role: "system", itemType: "status", eventKind: "provider.system.event",
+                isError: true, ephemeral: false
+            ),
+        ]
+
+        XCTAssertTrue(ChatTranscriptBuilder.isEphemeralExecutionMessage(messages[1], includePlan: false))
+        XCTAssertTrue(ChatTranscriptBuilder.isEphemeralExecutionMessage(messages[3], includePlan: false))
+        XCTAssertTrue(ChatTranscriptBuilder.isEphemeralExecutionMessage(messages[4], includePlan: false))
+
+        let probeSnapshot = ChatTranscriptBuilder.build(from: messages, knownUserPrompt: "排查调用链", isTerminal: false)
+        let groups = probeSnapshot.entries.compactMap { entry -> ExecutionActivityGroup? in
+            if case .executionGroup(let g) = entry { return g }
+            return nil
+        }
+        XCTAssertEqual(groups.count, 1)
+        let group = groups[0]
+        XCTAssertEqual(group.errorCount, 0, "Empty exit 1 probes must not increment errorCount")
+        XCTAssertEqual(group.feedRows.count, 1, "Consecutive probe commands must stay coalesced as a single Ran row")
+        if case .action(_, let category, let verb, let countLabel, _, let rawCount) = group.feedRows[0] {
+            XCTAssertEqual(category, .command)
+            XCTAssertEqual(verb, "Ran")
+            XCTAssertEqual(countLabel, "2 commands")
+            XCTAssertEqual(rawCount, 2)
+        } else {
+            XCTFail("Expected coalesced command action row")
+        }
+
+        // Real errors (`exit 1` with compiler diagnostic + empty `exit 2`) must still surface and coalesce cleanly.
+        let realErrorMessages: [ActivityMessage] = [
+            ActivityMessage(
+                id: "e1", ordinal: 10, revision: 10, timestampMs: 3000,
+                kind: "feedback", text: "**Tool error** · exit 1\n\n> Compiling loop-decision-kernel v0.1.0\n> error[E0308]: mismatched types", truncated: false,
+                role: "assistant", itemType: "tool_result", eventKind: "provider.user.tool_result",
+                toolName: "bash", toolUseId: "c3", isError: true, ephemeral: false
+            ),
+            ActivityMessage(
+                id: "e2", ordinal: 11, revision: 11, timestampMs: 3500,
+                kind: "feedback", text: "**Tool error** · exit 2", truncated: false,
+                role: "assistant", itemType: "tool_result", eventKind: "provider.user.tool_result",
+                toolName: "bash", toolUseId: "c4", isError: true, ephemeral: false
+            ),
+        ]
+        XCTAssertFalse(ChatTranscriptBuilder.isEphemeralExecutionMessage(realErrorMessages[0], includePlan: false))
+        XCTAssertFalse(ChatTranscriptBuilder.isEphemeralExecutionMessage(realErrorMessages[1], includePlan: false))
+
+        let errSnapshot = ChatTranscriptBuilder.build(from: realErrorMessages, knownUserPrompt: "编译检查", isTerminal: false)
+        let errGroup = errSnapshot.entries.compactMap { entry -> ExecutionActivityGroup? in
+            if case .executionGroup(let g) = entry { return g }
+            return nil
+        }.first
+        XCTAssertEqual(errGroup?.errorCount, 2)
+        XCTAssertEqual(errGroup?.feedRows.count, 1)
+        if let row = errGroup?.feedRows.first,
+           case .action(_, let category, let verb, _, let detail, let rawCount) = row {
+            XCTAssertEqual(category, .error)
+            XCTAssertEqual(verb, "2 errors")
+            XCTAssertEqual(rawCount, 2)
+            XCTAssertTrue(detail?.contains("error[E0308]: mismatched types") == true, "got detail: \(String(describing: detail))")
+            XCTAssertTrue(detail?.contains("bash · exit 2") == true, "got detail: \(String(describing: detail))")
+        } else {
+            XCTFail("Expected coalesced error row")
+        }
+    }
 }
 
 final class ActivityStreamTests: XCTestCase {

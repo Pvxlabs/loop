@@ -4120,6 +4120,22 @@ impl Store {
             .map_err(|error| store_write_error(error, "TMUX_SESSION_CONFLICT"))
     }
 
+    /// Rebind `tasks.tmux_session` for an already-claimed `RUNNING` follow-up
+    /// when `FastPath` falls back to an isolated fresh tmux session so the
+    /// live parent pane is preserved untouched.
+    pub fn rebind_running_tmux_session(&self, task_ref: &str, session: &str) -> Result<bool> {
+        let now = model::now();
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE tasks SET tmux_session = ?1, updated_at = ?2 \
+                 WHERE task_ref = ?3 AND state = 'RUNNING'",
+                params![session, now, task_ref],
+            )
+            .map(|changed| changed > 0)
+            .map_err(|error| store_write_error(error, "TMUX_SESSION_CONFLICT"))
+    }
+
     /// Persist the prompt the runner actually injected. Follow-up turns decide
     /// between native continuation (raw prompt) and a fresh session with the
     /// upstream summary, so the submit-time value may be provisional.

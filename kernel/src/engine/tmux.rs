@@ -449,10 +449,11 @@ pub struct PaneState {
     pub pane_dead_signal: Option<String>,
     pub current_command: Option<String>,
     pub attached_clients: u64,
+    pub in_mode: bool,
 }
 
 const PANE_FORMAT: &str = "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}\t\
-                           #{pane_dead_signal}\t#{pane_current_command}\t#{session_attached}";
+                           #{pane_dead_signal}\t#{pane_current_command}\t#{session_attached}\t#{pane_in_mode}";
 
 pub fn pane_state(bin: &str, name: &str) -> Result<PaneState> {
     let output = checked(
@@ -480,6 +481,7 @@ pub fn pane_state(bin: &str, name: &str) -> Result<PaneState> {
         pane_dead_signal: (!field(4).is_empty()).then(|| field(4).to_owned()),
         current_command: (!field(5).is_empty()).then(|| field(5).to_owned()),
         attached_clients: field(6).parse().unwrap_or(0),
+        in_mode: field(7) == "1",
     })
 }
 
@@ -569,6 +571,16 @@ pub fn send_escape(bin: &str, name: &str) -> Result<()> {
 
 pub fn send_down(bin: &str, name: &str) -> Result<()> {
     send_key(bin, name, "Down")
+}
+
+/// Dismiss tmux `copy-mode` (`copy-mode -q`) before reusing a live pane so
+/// `capture-pane` sees the bottom TUI prompt and `paste-buffer` lands in stdin.
+pub fn exit_copy_mode(bin: &str, name: &str) -> Result<()> {
+    checked(
+        bin,
+        &["copy-mode".into(), "-q".into(), "-t".into(), target(name)],
+    )?;
+    Ok(())
 }
 
 pub fn kill_pane(bin: &str, name: &str) -> Result<()> {
@@ -852,6 +864,7 @@ impl Runtime {
                     "pane_pid": state.pane_pid,
                     "current_command": state.current_command,
                     "attached_clients": state.attached_clients,
+                    "in_mode": state.in_mode,
                     "error": serde_json::Value::Null,
                 }),
                 Err(error) => json!({"alive": true, "error": error}),

@@ -700,31 +700,205 @@ fn extract_tool_use_id(payload: &Value) -> Option<String> {
     tool_use_id(block).or_else(|| tool_use_id(payload))
 }
 
-fn resolve_tool_result_error(payload: &Value) -> (bool, Option<i64>, bool) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToolResultOutcome {
+    pub is_error: bool,
+    pub exit_code: Option<i64>,
+    pub is_agy: bool,
+    pub benign_empty_exit_one: bool,
+    pub clean_body: String,
+}
+
+fn parse_shell_exit_marker_line(line: &str) -> Option<i64> {
+    let trimmed = line.trim().trim_end_matches('.');
+    for prefix in [
+        "Command exited with code ",
+        "Command failed with exit code ",
+        "Process exited with code ",
+        "Exit code: ",
+        "Exit code ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && let Ok(code) = rest.trim().parse::<i64>()
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn is_empty_output_placeholder_line(line: &str) -> bool {
+    matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "(no output)"
+            | "[no output]"
+            | "no output"
+            | "no output."
+            | "no output from the command."
+            | "(no content)"
+            | "[no content]"
+    )
+}
+
+fn extract_shell_exit_and_diagnostics(
+    body: &str,
+    known_exit: Option<i64>,
+) -> (Option<i64>, String) {
+    let mut lines: Vec<&str> = body
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut inferred_exit = known_exit;
+    if let Some(first) = lines.first().copied()
+        && let Some(code) = parse_shell_exit_marker_line(first)
+    {
+        if inferred_exit.is_none() {
+            inferred_exit = Some(code);
+        }
+        lines.remove(0);
+    } else if let Some(last) = lines.last().copied()
+        && let Some(code) = parse_shell_exit_marker_line(last)
+    {
+        if inferred_exit.is_none() {
+            inferred_exit = Some(code);
+        }
+        lines.pop();
+    }
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() || (lines.len() == 1 && is_empty_output_placeholder_line(lines[0])) {
+        return (inferred_exit, String::new());
+    }
+    (inferred_exit, lines.join("\n"))
+}
+
+/// Unified `tool_result` outcome classifier across `pi`, `agy`, and `claude`.
+///
+/// Empty-output `exit 1` shell/search probes (`rg`/`grep` zero matches,
+/// `git diff --quiet`, `test -f`, `pgrep`, `lsof`, etc.) are standard negative
+/// predicate outcomes rather than failures: they resolve to `is_error = false`
+/// with `exit_code = Some(1)` and `benign_empty_exit_one = true`, while any
+/// `exit 1` accompanied by diagnostic stdout/stderr, any `exit != 1` (`2`,
+/// `126`, `127`, `137`, etc.), or any file/edit/structural tool error remains
+/// `is_error = true`.
+pub(crate) fn classify_tool_result(payload: &Value, tool_hint: Option<&str>) -> ToolResultOutcome {
     let block = payload.get("block").unwrap_or(payload);
     let is_agy = block
         .get("source")
         .and_then(Value::as_str)
         .or_else(|| payload.get("source").and_then(Value::as_str))
         == Some("agy");
-    let exit_code = signed_number_field(block, &["exit_code"])
-        .or_else(|| signed_number_field(payload, &["exit_code"]));
+    let tool_name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("name").and_then(Value::as_str))
+        .or_else(|| block.get("toolName").and_then(Value::as_str))
+        .or_else(|| payload.get("toolName").and_then(Value::as_str))
+        .or(tool_hint);
+    let is_file_tool = tool_name.is_some_and(|name| {
+        matches!(
+            tool_kind(name),
+            ToolKind::Read | ToolKind::Edit | ToolKind::MultiEdit | ToolKind::Write
+        )
+    });
+    let explicit_exit = signed_number_field(block, &["exit_code", "exitCode"])
+        .or_else(|| signed_number_field(payload, &["exit_code", "exitCode"]))
+        .or_else(|| {
+            block
+                .get("details")
+                .and_then(|d| signed_number_field(d, &["exitCode", "exit_code"]))
+        })
+        .or_else(|| {
+            payload
+                .get("details")
+                .and_then(|d| signed_number_field(d, &["exitCode", "exit_code"]))
+        });
     let explicit_err = block
         .get("is_error")
+        .or_else(|| block.get("isError"))
         .and_then(Value::as_bool)
-        .or_else(|| payload.get("is_error").and_then(Value::as_bool));
-    if is_agy && explicit_err.is_none() && exit_code.is_none() {
-        let body = result_body(block);
-        let (inferred_err, inferred_exit) =
-            crate::engine::external::agy::parse_tool_result_outcome(block, &body);
-        return (inferred_err, inferred_exit, true);
-    }
-    let is_error = explicit_err.unwrap_or(false) || exit_code.is_some_and(|code| code != 0);
-    (is_error, exit_code, is_agy)
-}
+        .or_else(|| {
+            payload
+                .get("is_error")
+                .or_else(|| payload.get("isError"))
+                .and_then(Value::as_bool)
+        });
+    let status_error = block
+        .get("status")
+        .or_else(|| payload.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|status| {
+            matches!(
+                status.trim().to_ascii_uppercase().as_str(),
+                "ERROR" | "FAILED"
+            )
+        });
+    let field_error = block
+        .get("error")
+        .or_else(|| payload.get("error"))
+        .is_some_and(|val| match val {
+            Value::Null => false,
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Bool(flag) => *flag,
+            _ => true,
+        });
+    let raw_body = result_body(block);
 
-pub(crate) fn tool_result_is_error(payload: &Value) -> bool {
-    resolve_tool_result_error(payload).0
+    if is_agy {
+        let (_, agy_exit, agy_structural_err, clean_body) =
+            crate::engine::external::agy::analyze_tool_result(block, &raw_body);
+        let effective_exit = explicit_exit.or(agy_exit);
+        let has_structural_error = status_error || field_error || agy_structural_err;
+        let benign_empty_exit_one = !is_file_tool
+            && !has_structural_error
+            && effective_exit == Some(1)
+            && clean_body.trim().is_empty();
+        let is_error = (has_structural_error
+            || explicit_err.unwrap_or(false)
+            || effective_exit.is_some_and(|code| code != 0))
+            && !benign_empty_exit_one;
+        return ToolResultOutcome {
+            is_error,
+            exit_code: effective_exit,
+            is_agy: true,
+            benign_empty_exit_one,
+            clean_body,
+        };
+    }
+
+    let may_have_shell_exit_marker =
+        !is_file_tool && (explicit_err == Some(true) || explicit_exit.is_some());
+    let (effective_exit, clean_body) = if may_have_shell_exit_marker {
+        extract_shell_exit_and_diagnostics(&raw_body, explicit_exit)
+    } else {
+        (explicit_exit, raw_body)
+    };
+    let has_structural_error = status_error || field_error;
+    let benign_empty_exit_one = !is_file_tool
+        && !has_structural_error
+        && effective_exit == Some(1)
+        && clean_body.trim().is_empty();
+    let is_error = (has_structural_error
+        || explicit_err.unwrap_or(false)
+        || effective_exit.is_some_and(|code| code != 0))
+        && !benign_empty_exit_one;
+    ToolResultOutcome {
+        is_error,
+        exit_code: effective_exit,
+        is_agy: false,
+        benign_empty_exit_one,
+        clean_body,
+    }
 }
 
 fn activity_item_opts(
@@ -773,12 +947,13 @@ fn activity_item_opts(
             },
         ),
         "provider.user.tool_result" => {
-            let is_err = tool_result_is_error(&payload);
             let tname =
                 extract_tool_name(&payload).or_else(|| tools.name_for(&payload).map(str::to_owned));
+            let outcome = classify_tool_result(&payload, tname.as_deref());
+            let is_err = outcome.is_error;
             (
                 "feedback",
-                tool_result_text(&payload, tools.name_for(&payload)),
+                tool_result_text_from_outcome(&outcome, tname.as_deref()),
                 ItemMeta {
                     role: "assistant",
                     item_type: "tool_result",
@@ -1767,23 +1942,23 @@ fn tool_use_text(payload: &Value, workspace: Option<&str>) -> String {
 }
 
 fn tool_result_text(payload: &Value, tool: Option<&str>) -> String {
+    let outcome = classify_tool_result(payload, tool);
     let block = payload.get("block").unwrap_or(payload);
-    let tool = block
+    let resolved_tool = block
         .get("name")
         .and_then(Value::as_str)
         .or_else(|| payload.get("name").and_then(Value::as_str))
         .or(tool);
-    let (is_error, exit_code, is_agy) = resolve_tool_result_error(payload);
-    let body = result_body(block);
-    if is_error {
-        let clean_body = if is_agy {
-            crate::engine::external::agy::strip_tool_result_envelope(&body)
-        } else {
-            body
-        };
-        tool_error_text(&clean_body, exit_code)
+    tool_result_text_from_outcome(&outcome, resolved_tool)
+}
+
+fn tool_result_text_from_outcome(outcome: &ToolResultOutcome, tool: Option<&str>) -> String {
+    if outcome.is_error {
+        tool_error_text(&outcome.clean_body, outcome.exit_code)
+    } else if outcome.benign_empty_exit_one {
+        "**Tool result** · exit 1 (no output)".to_owned()
     } else {
-        tool_result_summary(&body, tool)
+        tool_result_summary(&outcome.clean_body, tool)
     }
 }
 
@@ -2900,5 +3075,138 @@ mod tests {
             .expect("projected ok item");
         assert_eq!(ok_item["is_error"], false);
         assert_eq!(ok_item["ephemeral"], true);
+    }
+
+    #[test]
+    fn empty_exit_one_probes_do_not_project_as_errors_across_pi_agy_and_claude() {
+        let make_event = |seq: i64, payload: Value| EventRow {
+            seq,
+            task_ref: "tsk_probe_exit1".into(),
+            execution_ref: Some("exe_1".into()),
+            kind: "provider.user.tool_result".into(),
+            correlation: "exact".into(),
+            occurred_at: None,
+            recorded_at: "2026-12-30T11:00:00Z".into(),
+            payload: payload.to_string(),
+            payload_bytes: 128,
+        };
+
+        // 1. Pi bare `Command exited with code 1` (e.g. `rg` no match or `git diff --quiet`).
+        let pi_probe = make_event(
+            1,
+            json!({
+                "source": "pi_session",
+                "type": "tool_result",
+                "name": "bash",
+                "is_error": true,
+                "content": [{"type": "text", "text": "Command exited with code 1"}]
+            }),
+        );
+        let pi_item =
+            activity_item_opts(&pi_probe, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(pi_item["is_error"], false);
+        assert_eq!(pi_item["ephemeral"], true);
+        assert_eq!(pi_item["text"], "**Tool result** · exit 1 (no output)");
+
+        // 2. Pi `(no output)\n\nCommand exited with code 1`.
+        let pi_no_output_probe = make_event(
+            2,
+            json!({
+                "source": "pi_session",
+                "type": "tool_result",
+                "name": "bash",
+                "is_error": true,
+                "content": [{"type": "text", "text": "(no output)\n\nCommand exited with code 1"}]
+            }),
+        );
+        let pi_no_out_item = activity_item_opts(
+            &pi_no_output_probe,
+            &ToolIndex::default(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pi_no_out_item["is_error"], false);
+        assert_eq!(pi_no_out_item["ephemeral"], true);
+
+        // 3. Agy `Command exited with code 1.\nNo output from the command.` (including historical `is_error: true` rows).
+        let agy_probe = make_event(
+            3,
+            json!({
+                "source": "agy",
+                "type": "tool_result",
+                "name": "run_command",
+                "is_error": true,
+                "exit_code": 1,
+                "content": "Created At: 2026-12-30T11:00:00Z\nCompleted At: 2026-12-30T11:00:00Z\nCommand exited with code 1.\nNo output from the command."
+            }),
+        );
+        let agy_item =
+            activity_item_opts(&agy_probe, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(agy_item["is_error"], false);
+        assert_eq!(agy_item["ephemeral"], true);
+        assert_eq!(agy_item["text"], "**Tool result** · exit 1 (no output)");
+
+        // 4. Claude `Exit code 1` with no output.
+        let claude_probe = make_event(
+            4,
+            json!({
+                "source": "transcript",
+                "type": "tool_result",
+                "is_error": true,
+                "content": "Exit code 1\n(No content)"
+            }),
+        );
+        let claude_item =
+            activity_item_opts(&claude_probe, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(claude_item["is_error"], false);
+        assert_eq!(claude_item["ephemeral"], true);
+
+        // 5. Real `exit 1` WITH stderr output MUST remain `is_error = true`.
+        let pi_real_err = make_event(
+            5,
+            json!({
+                "source": "pi_session",
+                "type": "tool_result",
+                "name": "bash",
+                "is_error": true,
+                "content": [{"type": "text", "text": "error: pathspec 'foo' did not match\n\nCommand exited with code 1"}]
+            }),
+        );
+        let pi_err_item =
+            activity_item_opts(&pi_real_err, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(pi_err_item["is_error"], true);
+        assert_eq!(pi_err_item["ephemeral"], false);
+        let err_text = pi_err_item["text"].as_str().unwrap();
+        assert!(
+            err_text.starts_with("**Tool error** · exit 1"),
+            "got: {err_text}"
+        );
+        assert!(
+            err_text.contains("error: pathspec 'foo' did not match"),
+            "got: {err_text}"
+        );
+        assert!(
+            !err_text.contains("Command exited with code 1"),
+            "got: {err_text}"
+        );
+
+        // 6. Empty-output `exit 2` (usage/regex syntax error) MUST remain `is_error = true`.
+        let pi_exit2 = make_event(
+            6,
+            json!({
+                "source": "pi_session",
+                "type": "tool_result",
+                "name": "bash",
+                "is_error": true,
+                "content": [{"type": "text", "text": "Command exited with code 2"}]
+            }),
+        );
+        let pi_exit2_item =
+            activity_item_opts(&pi_exit2, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(pi_exit2_item["is_error"], true);
+        assert_eq!(pi_exit2_item["ephemeral"], false);
+        assert_eq!(pi_exit2_item["text"], "**Tool error** · exit 2");
     }
 }

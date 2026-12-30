@@ -340,7 +340,7 @@ impl Fixture {
         let agy = dir.path().join("fake-agy");
         std::fs::write(
             &agy,
-            "#!/bin/sh\nif [ \"${1:-}\" = \"--help\" ]; then echo \"Usage of agy:\"; echo \"  --conversation  Resume a previous conversation by ID\"; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"${1:-}\" = \"--help\" ]; then echo \"Usage of agy:\" >&2; echo \"  --conversation  Resume a previous conversation by ID\" >&2; fi\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -385,6 +385,7 @@ impl Fixture {
                 tmux_tag: tag.map(str::to_owned),
                 continue_session: false,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap()
     }
@@ -403,6 +404,7 @@ impl Fixture {
                 tmux_tag: tag.map(str::to_owned),
                 continue_session: true,
                 capsule_id: None,
+                callback_chat: None,
             })
             .unwrap()
     }
@@ -551,6 +553,7 @@ fn execution_mode_defaults_route_both_providers_to_tmux() {
             tmux_tag: None,
             continue_session: false,
             capsule_id: None,
+            callback_chat: None,
         })
         .unwrap_err();
     assert_eq!(invalid, "EXECUTION_MODE_INVALID");
@@ -576,6 +579,7 @@ fn execution_mode_defaults_route_both_providers_to_tmux() {
             tmux_tag: Some("demo-1".into()),
             continue_session: false,
             capsule_id: None,
+            callback_chat: None,
         })
         .unwrap_err();
     assert_eq!(duplicate, "TMUX_SESSION_CONFLICT");
@@ -753,22 +757,11 @@ fn tmux_runner_completes_on_end_turn_and_injects_prompt() {
 
 #[test]
 fn tmux_runner_pretrusts_claude_workspace_before_launch() {
-    let mut fixture = Fixture::new(
-        "normal",
-        Some(&end_turn_fixture("__SESSION_ID__")),
-        30,
-        10,
-    );
+    let mut fixture = Fixture::new("normal", Some(&end_turn_fixture("__SESSION_ID__")), 30, 10);
     let claude_state = fixture.dir.path().join(".claude.json");
-    fixture.config = fixture
-        .config
-        .clone()
-        .with_claude_state_path(&claude_state);
+    fixture.config = fixture.config.clone().with_claude_state_path(&claude_state);
     let task = fixture.submit("claude", None, Some("pretrust"));
-    fixture
-        .store
-        .claim(&task.task_ref, "exe_pretrust")
-        .unwrap();
+    fixture.store.claim(&task.task_ref, "exe_pretrust").unwrap();
     let mut snapshot = task.clone();
     snapshot.state = "RUNNING".into();
     runner::run(&fixture.store, &fixture.config, &snapshot, "exe_pretrust").unwrap();
@@ -1676,6 +1669,162 @@ fn agy_followup_falls_back_to_upstream_context_without_resume_support() {
     );
     let respawns = respawn_lines(&fixture);
     assert!(!respawns[1].contains("--resume"), "{}", respawns[1]);
+}
+
+#[test]
+fn agy_followup_fast_path_accepts_native_1_6_post_turn_footer_without_ctx() {
+    let mut fixture = Fixture::new("agy", None, 30, 10);
+    fixture.config = fixture.config.with_agy_ready_stable_ms(50);
+    let parent = fixture.submit("agy", None, Some("agy-imac-footer"));
+    let session = parent.tmux_session.clone().unwrap();
+    run_task(&fixture, &parent, "exe_parent");
+
+    // Overwrite screen with exact post-Turn-1 `imac` agy 1.6.6 layout (no
+    // `Auto mode:` placeholder and no stacked `CTX:` statusline).
+    std::fs::write(
+        fixture.session_dir(&session).join("screen"),
+        "Prior audit verdict: HOLD\n────────────────────────────────────────\n>\n────────────────────────────────────────\n? for shortcuts                auto · Claude Opus 5.5 · high\n",
+    )
+    .unwrap();
+    fixture.mark_followup(&session);
+
+    let child = fixture.submit_continue("agy", None, &parent.task_ref);
+    run_task(&fixture, &child, "exe_child");
+
+    let child_done = fixture.store.get_task(&child.task_ref).unwrap().unwrap();
+    assert_eq!(child_done.state, model::TASK_COMPLETED);
+    assert!(
+        child_done
+            .result_text
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("AGY_HOOK_OK")
+    );
+    assert_eq!(respawn_lines(&fixture).len(), 1);
+    let exec = fixture
+        .store
+        .latest_execution(&child.task_ref)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.attempt, 1);
+}
+
+#[test]
+fn agy_followup_fast_path_timeout_preserves_parent_pane_and_falls_back_to_fresh_session() {
+    let mut fixture = Fixture::new("agy", None, 30, 10);
+    fixture.config = fixture
+        .config
+        .with_agy_ready_stable_ms(50)
+        .with_agy_fast_path_ready_timeout_ms(250);
+    let parent = fixture.submit("agy", None, Some("agy-wedged-parent"));
+    let parent_session = parent.tmux_session.clone().unwrap();
+    run_task(&fixture, &parent, "exe_parent");
+    assert_eq!(respawn_lines(&fixture).len(), 1);
+
+    // Wedge the parent pane on a non-ready frame so FastPath times out.
+    std::fs::write(
+        fixture.session_dir(&parent_session).join("screen"),
+        "wedged stream mid-sentence without interactive footer\n",
+    )
+    .unwrap();
+
+    let child = fixture.submit_continue("agy", None, &parent.task_ref);
+    assert_eq!(child.tmux_session.as_deref(), Some(parent_session.as_str()));
+    run_task(&fixture, &child, "exe_child");
+
+    let child_done = fixture.store.get_task(&child.task_ref).unwrap().unwrap();
+    assert_eq!(child_done.state, model::TASK_COMPLETED);
+    assert!(
+        child_done
+            .result_text
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("AGY_HOOK_OK")
+    );
+
+    let expected_fresh_session = tmux::session_name(&child.task_ref, None).unwrap();
+    assert_ne!(expected_fresh_session, parent_session);
+    assert_eq!(
+        child_done.tmux_session.as_deref(),
+        Some(expected_fresh_session.as_str())
+    );
+
+    let exec = fixture
+        .store
+        .latest_execution(&child.task_ref)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.attempt, 2);
+    assert_eq!(
+        exec.tmux_session.as_deref(),
+        Some(expected_fresh_session.as_str())
+    );
+
+    // Parent pane must be left intact (never killed, never respawned a 2nd time)
+    // and its `@loop_task_ref` restored to the parent task.
+    let parent_meta = fixture.session_file(&parent_session, "meta");
+    assert!(
+        parent_meta
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("@loop_task_ref="))
+            == Some(&format!("@loop_task_ref={}", parent.task_ref)),
+        "{parent_meta}"
+    );
+    assert_eq!(
+        fixture
+            .session_file(&parent_session, "respawn_count")
+            .trim(),
+        "1"
+    );
+
+    let fresh_injected = fixture.session_file(&expected_fresh_session, "injected");
+    assert!(
+        fresh_injected.contains("[Upstream Task Context:"),
+        "{fresh_injected}"
+    );
+    assert!(fresh_injected.contains("AGY_HOOK_OK"), "{fresh_injected}");
+
+    let (events, _) = fixture.store.events_after(&child.task_ref, 0, 100).unwrap();
+    let kinds = events
+        .iter()
+        .map(|event| event.kind.as_str())
+        .collect::<Vec<_>>();
+    assert!(kinds.contains(&"provider.tmux.start_retry"), "{kinds:?}");
+    let fallback = events
+        .iter()
+        .find(|event| event.kind == "provider.resume.fallback")
+        .expect("fallback event");
+    assert!(
+        fallback.payload.contains("FAST_PATH_START_TIMEOUT"),
+        "{}",
+        fallback.payload
+    );
+}
+
+#[test]
+fn agy_followup_shell_dropped_parent_pane_skips_fast_path_and_resumes() {
+    let mut fixture = Fixture::new("agy", None, 30, 10);
+    fixture.config = fixture.config.with_agy_ready_stable_ms(50);
+    let parent = fixture.submit("agy", None, Some("agy-shell-drop"));
+    let session = parent.tmux_session.clone().unwrap();
+    run_task(&fixture, &parent, "exe_parent");
+
+    // Simulate `agy` exiting cleanly back to `zsh` (`dead=0`, `command=zsh`).
+    std::fs::write(
+        fixture.session_dir(&session).join("pane"),
+        "pid=4242\ndead=0\nstatus=\nsignal=\ncommand=zsh\nattached=0\n",
+    )
+    .unwrap();
+
+    let child = fixture.submit_continue("agy", None, &parent.task_ref);
+    run_task(&fixture, &child, "exe_child");
+
+    let child_done = fixture.store.get_task(&child.task_ref).unwrap().unwrap();
+    assert_eq!(child_done.state, model::TASK_COMPLETED);
+    let respawns = respawn_lines(&fixture);
+    assert_eq!(respawns.len(), 2);
+    assert!(respawns[1].contains("--resume"), "{}", respawns[1]);
 }
 
 fn question_fixture(session: &str) -> String {
