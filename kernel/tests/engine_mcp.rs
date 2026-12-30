@@ -60,7 +60,8 @@ fn registry_exposes_nine_tools_with_wait_and_event_defaults() {
             "loop_memory_restore",
             "loop_memory_prompt_preview",
             "loop_memory_consolidate",
-            "loop_memory_expand"
+            "loop_memory_expand",
+            "loop_inspect_artifact"
         ]
     );
     let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
@@ -481,7 +482,9 @@ fn wait_task_returns_terminal_task_immediately() {
         .invoke("loop_wait_task", &json!({"task_ref": task_ref}))
         .unwrap();
     assert_eq!(waited["state"], "COMPLETED");
-    assert_eq!(waited["result_text"], "already finished");
+    let finished_text = waited["result_text"].as_str().unwrap();
+    assert!(finished_text.starts_with("already finished"));
+    assert!(finished_text.contains("[Workspace Isolation]"));
     assert_eq!(waited["timed_out"], false);
     assert!(waited["waited_ms"].as_u64().unwrap() < 1000);
 }
@@ -522,7 +525,9 @@ fn wait_task_wakes_when_background_thread_finishes() {
     worker.join().unwrap();
 
     assert_eq!(waited["state"], "COMPLETED");
-    assert_eq!(waited["result_text"], "background result");
+    let bg_text = waited["result_text"].as_str().unwrap();
+    assert!(bg_text.starts_with("background result"));
+    assert!(bg_text.contains("[Workspace Isolation]"));
     assert_eq!(waited["timed_out"], false);
     assert!(waited["waited_ms"].as_u64().unwrap() >= 200);
 }
@@ -998,9 +1003,10 @@ fn submit_task_forwards_capsule_id_isolates_memory_and_incubates_on_miss() {
         .unwrap();
     assert!(row.effective_prompt.contains("leadmm slippage alpha only"));
     assert!(!row.effective_prompt.contains("ADR-007 Rust only"));
-    assert!(row
-        .effective_prompt
-        .contains("[Active Memory Capsule: 策略研发]"));
+    assert!(
+        row.effective_prompt
+            .contains("[Active Memory Capsule: 策略研发]")
+    );
 
     // 2. Bare mode ("none") injects neither shared memory nor capsule block.
     let bare = surface
@@ -1110,5 +1116,23 @@ fn memory_expand_fetches_v2_index_items_and_records_task_telemetry() {
             .unwrap()
             .iter()
             .any(|ev| ev["kind"] == "memory.expanded")
+    );
+
+    let sample_json = dir.path().join("SPLIT_CHARTER.json");
+    std::fs::write(
+        &sample_json,
+        r#"{"charter_sha256":"6820360ec319abbedca2d5b937bf4f590e19845927e323503656b46a73f02d10","unseen_12":["BTC"]}"#, 
+    )
+    .unwrap();
+    let inspected = surface
+        .invoke(
+            "loop_inspect_artifact",
+            &json!({"path": sample_json.to_string_lossy()}),
+        )
+        .unwrap();
+    assert_eq!(inspected["format"], "json");
+    assert_eq!(
+        inspected["embedded_checksum_fields"],
+        json!(["charter_sha256"])
     );
 }

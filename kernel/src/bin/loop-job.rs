@@ -16,22 +16,28 @@
 #![forbid(unsafe_code)]
 
 use loop_decision_kernel::engine::{
-    Result, Store, campaigns, config, experiments, jobs, model,
+    Result, Store, campaigns, config, dataprep, experiments, jobs, model,
     store::{CampaignCreate, CampaignFilter, ExperimentFilter, ExperimentWrite, JobRegistration},
 };
 use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, OpenOptions},
+    os::unix::fs::PermissionsExt,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 const SUPERVISE: &str = "_supervise";
 const PIPED_POLL: Duration = Duration::from_millis(500);
 const START_HANDSHAKE: Duration = Duration::from_secs(3);
+const DEFAULT_PREFLIGHT_TIMEOUT_SECS: u64 = 60;
+const MAX_PREFLIGHT_TIMEOUT_SECS: u64 = 600;
+const MAX_PREFLIGHT_OUTPUT_BYTES: usize = 12_288;
+static PREFLIGHT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Debug)]
 struct Options {
@@ -49,6 +55,8 @@ struct Options {
     expected_artifacts: Option<String>,
     on_complete: Option<String>,
     log: Option<PathBuf>,
+    preflight: Option<String>,
+    preflight_timeout_secs: Option<u64>,
     detach: bool,
     is_experiment: bool,
     progress: Option<String>,
@@ -140,6 +148,9 @@ fn run() -> Result<i32> {
     if mode == "campaign" {
         return run_campaign(args.collect());
     }
+    if mode == "inspect" {
+        return run_inspect(args.collect());
+    }
     let options = parse(args.collect())?;
     match mode.as_str() {
         "run" => run_foreground_or_detach(options),
@@ -151,6 +162,67 @@ fn run() -> Result<i32> {
     }
 }
 
+fn parse_inspect_args(args: Vec<String>) -> Result<dataprep::ArtifactInspectOptions> {
+    let mut opts = dataprep::ArtifactInspectOptions::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--cwd" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "JOB_ARGUMENT_MISSING:--cwd".to_owned())?;
+                opts.cwd = Some(PathBuf::from(val));
+            }
+            "--max-depth" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "JOB_ARGUMENT_MISSING:--max-depth".to_owned())?;
+                let n: usize = val.parse().map_err(|_| "MAX_DEPTH_INVALID".to_owned())?;
+                if !(1..=6).contains(&n) {
+                    return Err("MAX_DEPTH_INVALID".into());
+                }
+                opts.max_depth = n;
+            }
+            "--sample-records" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "JOB_ARGUMENT_MISSING:--sample-records".to_owned())?;
+                let n: usize = val
+                    .parse()
+                    .map_err(|_| "SAMPLE_RECORDS_INVALID".to_owned())?;
+                if !(1..=20).contains(&n) {
+                    return Err("SAMPLE_RECORDS_INVALID".into());
+                }
+                opts.sample_records = n;
+            }
+            "--sha256" => opts.compute_sha256 = Some(true),
+            "--no-sha256" => opts.compute_sha256 = Some(false),
+            other if other.starts_with("--") => {
+                return Err(format!("JOB_ARGUMENT_UNKNOWN:{other}"));
+            }
+            positional => {
+                if !opts.path.as_os_str().is_empty() {
+                    return Err("INSPECT_SINGLE_PATH_REQUIRED".into());
+                }
+                opts.path = PathBuf::from(positional);
+            }
+        }
+    }
+    if opts.path.as_os_str().is_empty() {
+        return Err("PATH_REQUIRED".into());
+    }
+    Ok(opts)
+}
+
+fn run_inspect(args: Vec<String>) -> Result<i32> {
+    let opts = parse_inspect_args(args)?;
+    let report = dataprep::inspect_artifact(&opts)?;
+    let pretty =
+        serde_json::to_string_pretty(&report).map_err(|e| format!("INSPECT_ENCODE_FAILED:{e}"))?;
+    println!("{pretty}");
+    Ok(0)
+}
+
 fn print_usage() {
     println!(
         "\
@@ -159,6 +231,7 @@ loop-job — register managed long-running jobs & query the experiment ledger
 Usage:
   loop-job run [options] -- <cmd> [args...]
   loop-job exp run [options] -- <cmd> [args...]
+  loop-job inspect <path> [--cwd <dir>] [--max-depth <1..6>] [--sample-records <1..20>] [--sha256|--no-sha256]
   loop-job status --task <ref>
   loop-job update --job <ref> [--progress <json>] [--metrics <json>]
   loop-job cancel --job <ref>
@@ -181,6 +254,8 @@ run options:
                              paths verified before the task resumes
   --on-complete <prompt>     instruction added to the resume summary
   --log <path>               stdout/stderr log (default under /tmp/loop-jobs)
+  --preflight <cmd|@file>    fast synchronous smoke check before registering/spawning the job
+  --preflight-timeout <sec>  wall-clock timeout for --preflight (default: 60, range: 1..=600)
   --detach                   return immediately; a detached supervisor owns the job
 
 Environment:
@@ -218,6 +293,19 @@ fn parse(args: Vec<String>) -> Result<Options> {
             "--log" => options.log = Some(PathBuf::from(next("--log")?)),
             "--progress" => options.progress = Some(next("--progress")?),
             "--metrics" => options.metrics = Some(next("--metrics")?),
+            "--preflight" => {
+                options.preflight = Some(read_inline(&next("--preflight")?)?);
+            }
+            "--preflight-timeout" => {
+                let raw = next("--preflight-timeout")?;
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("JOB_PREFLIGHT_TIMEOUT_INVALID:{raw}"))?;
+                if !(1..=MAX_PREFLIGHT_TIMEOUT_SECS).contains(&secs) {
+                    return Err(format!("JOB_PREFLIGHT_TIMEOUT_INVALID:{raw}"));
+                }
+                options.preflight_timeout_secs = Some(secs);
+            }
             "--detach" => options.detach = true,
             "--exp" => options.is_experiment = true,
             "--" => {
@@ -374,10 +462,7 @@ fn resolved_name(options: &Options) -> String {
 
 fn should_record_experiment(options: &Options, name: &str, command: &str) -> bool {
     options.is_experiment
-        || options
-            .tag
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty())
+        || options.tag.as_deref().is_some_and(|v| !v.trim().is_empty())
         || options
             .hypothesis
             .as_deref()
@@ -503,6 +588,10 @@ fn run_foreground_or_detach(mut options: Options) -> Result<i32> {
     if options.command.is_empty() {
         return Err("JOB_COMMAND_REQUIRED".into());
     }
+    if options.preflight.is_some() {
+        let preflight_ms = run_preflight(&options)?;
+        stamp_preflight_params(&mut options, preflight_ms);
+    }
     let (task_ref, exec_ref) = match open_store(&options) {
         Ok(store) => resolve_turn_refs(&store, &options)?,
         Err(_) => (task_ref(&options)?, execution_ref(&options)),
@@ -605,7 +694,9 @@ fn detach(
     let binary = env::current_exe().map_err(|_| "JOB_BINARY_UNAVAILABLE".to_owned())?;
     let mut command = Command::new(binary);
     command
-        .args(spawn_args(&options, job_ref, task_ref, exec_ref, log_path, &db))
+        .args(spawn_args(
+            &options, job_ref, task_ref, exec_ref, log_path, &db,
+        ))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -774,13 +865,196 @@ fn foreground(
     Ok(code)
 }
 
+struct TempFileDrop(PathBuf);
+
+impl Drop for TempFileDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn resolved_cwd(options: &Options) -> PathBuf {
+    options
+        .cwd
+        .clone()
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn workspace_child_path(cwd: &Path) -> (String, Option<PathBuf>) {
+    let base_path = config::EngineConfig::from_env()
+        .map(|cfg| cfg.child_path())
+        .unwrap_or_else(|_| env::var("PATH").unwrap_or_default());
+    let venv_dir = config::resolve_workspace_venv(cwd);
+    let enriched = config::prepend_venv_to_path(&base_path, venv_dir.as_deref());
+    (enriched, venv_dir)
+}
+
+fn resolve_program_in_path(program: &str, search_path: &str) -> PathBuf {
+    if program.contains('/') {
+        return PathBuf::from(program);
+    }
+    for dir in env::split_paths(search_path) {
+        let candidate = dir.join(program);
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return candidate;
+        }
+    }
+    PathBuf::from(program)
+}
+
+fn apply_workspace_runtime_env(command: &mut Command, cwd: &Path) -> String {
+    let (child_path, venv_dir) = workspace_child_path(cwd);
+    command.env("PATH", &child_path);
+    if let Some(venv) = venv_dir
+        && env::var_os("VIRTUAL_ENV").is_none()
+    {
+        command.env("VIRTUAL_ENV", venv);
+    }
+    if let Ok(raw_wrapper) = env::var("RUSTC_WRAPPER")
+        && let Some(sanitized) =
+            config::sanitize_rustc_wrapper_for_path(Some(&raw_wrapper), &child_path)
+    {
+        command.env("RUSTC_WRAPPER", sanitized);
+    }
+    child_path
+}
+
+fn read_bounded_utf8_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.len() <= max_bytes {
+        return String::from_utf8_lossy(&bytes).trim().to_owned();
+    }
+    let start = bytes.len() - max_bytes;
+    let tail = String::from_utf8_lossy(&bytes[start..]);
+    format!(
+        "…[{} bytes omitted]…\n{}",
+        start,
+        tail.trim_start_matches('\u{FFFD}').trim()
+    )
+}
+
+fn stamp_preflight_params(options: &mut Options, duration_ms: u64) {
+    let mut map = options
+        .params
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|val| val.as_object().cloned())
+        .unwrap_or_default();
+    if options
+        .params
+        .as_deref()
+        .is_some_and(|raw| serde_json::from_str::<Value>(raw).is_ok_and(|v| !v.is_object()))
+    {
+        return;
+    }
+    map.entry("preflight_status".to_owned())
+        .or_insert_with(|| Value::String("PASS".to_owned()));
+    map.entry("preflight_ms".to_owned())
+        .or_insert_with(|| json!(duration_ms));
+    options.params = Some(Value::Object(map).to_string());
+}
+
+fn run_preflight(options: &Options) -> Result<u64> {
+    let raw_cmd = options.preflight.as_deref().unwrap_or("");
+    let preflight_cmd = raw_cmd.trim();
+    if preflight_cmd.is_empty() {
+        return Err("JOB_PREFLIGHT_EMPTY".into());
+    }
+    let timeout_secs = options
+        .preflight_timeout_secs
+        .unwrap_or(DEFAULT_PREFLIGHT_TIMEOUT_SECS)
+        .clamp(1, MAX_PREFLIGHT_TIMEOUT_SECS);
+    let cwd = resolved_cwd(options);
+    let seq = PREFLIGHT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let log_path = env::temp_dir().join(format!("loop-preflight-{}-{seq}.log", std::process::id()));
+    let _guard = TempFileDrop(log_path.clone());
+    let out_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .map_err(|e| format!("JOB_PREFLIGHT_LOG_OPEN:{e}"))?;
+    let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+    let err_file = out_file
+        .try_clone()
+        .map_err(|e| format!("JOB_PREFLIGHT_LOG_CLONE:{e}"))?;
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", preflight_cmd])
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
+        .env("LOOP_PREFLIGHT", "1")
+        .process_group(0);
+    if options.is_experiment {
+        cmd.env("LOOP_EXP_MODE", "1");
+    }
+    let _ = apply_workspace_runtime_env(&mut cmd, &cwd);
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_secs);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("JOB_PREFLIGHT_SPAWN_FAILED:{e}"))?;
+    let pid = child.id() as i64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    jobs::terminate_job(Some(pid), Some(pid));
+                    let _ = child.wait();
+                    let tail = read_bounded_utf8_tail(&log_path, MAX_PREFLIGHT_OUTPUT_BYTES);
+                    eprintln!("[loop-preflight] TIMEOUT after {timeout_secs}s: {preflight_cmd}");
+                    if !tail.is_empty() {
+                        eprintln!("{tail}");
+                    }
+                    return Err(format!("JOB_PREFLIGHT_TIMEOUT:{timeout_secs}s"));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                jobs::terminate_job(Some(pid), Some(pid));
+                let _ = child.wait();
+                return Err(format!("JOB_PREFLIGHT_WAIT_FAILED:{e}"));
+            }
+        }
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        let tail = read_bounded_utf8_tail(&log_path, MAX_PREFLIGHT_OUTPUT_BYTES);
+        eprintln!("[loop-preflight] FAILED (exit={code}, {elapsed_ms}ms): {preflight_cmd}");
+        if !tail.is_empty() {
+            eprintln!("{tail}");
+        }
+        return Err(format!("JOB_PREFLIGHT_FAILED:exit={code}"));
+    }
+    eprintln!("[loop-preflight] PASS ({elapsed_ms}ms)");
+    Ok(elapsed_ms)
+}
+
 fn command_for(options: &Options, job_ref: &str) -> Result<Command> {
     let program = options
         .command
         .first()
         .ok_or_else(|| "JOB_COMMAND_REQUIRED".to_owned())?;
-    let mut command = Command::new(program);
+    let cwd = resolved_cwd(options);
+    let (search_path, _) = workspace_child_path(&cwd);
+    let resolved_prog = resolve_program_in_path(program, &search_path);
+    let mut command = Command::new(resolved_prog);
     command.args(&options.command[1..]);
+    let _ = apply_workspace_runtime_env(&mut command, &cwd);
     command.env("LOOP_JOB_REF", job_ref);
     if options.is_experiment {
         command.env("LOOP_EXP_MODE", "1");
@@ -968,6 +1242,7 @@ loop-exp — run, query, compare & annotate strategy experiments
 
 Usage:
   loop-exp run [--name <name>] [--tag <tag>] [--hypothesis <text>] [--params <json|@file>]
+               [--preflight <cmd|@file>] [--preflight-timeout <sec>]
                [--progress-file <path>] [--metrics-file <path>] [--detach] -- <cmd> [args...]
   loop-exp list [--workspace <substr>] [--tag <tag>] [--verdict <v>]
                 [--task <ref>] [--sort <metric>] [--limit <n>] [--db <path>] [--json]
@@ -1051,7 +1326,10 @@ fn run_exp(args: Vec<String>) -> Result<i32> {
     if args.first().map(String::as_str) == Some("run") {
         let rest: Vec<String> = args.into_iter().skip(1).collect();
         if rest.is_empty()
-            || matches!(rest.first().map(String::as_str), Some("--help" | "-h" | "help"))
+            || matches!(
+                rest.first().map(String::as_str),
+                Some("--help" | "-h" | "help")
+            )
         {
             print_exp_usage();
             return Ok(0);
@@ -1080,7 +1358,10 @@ fn run_exp(args: Vec<String>) -> Result<i32> {
                 let arr = Value::Array(rows.iter().map(experiments::experiment_json).collect());
                 println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
             } else {
-                print!("{}", experiments::render_list_markdown(&rows, opts.sort.as_deref()));
+                print!(
+                    "{}",
+                    experiments::render_list_markdown(&rows, opts.sort.as_deref())
+                );
             }
             Ok(0)
         }
@@ -1115,7 +1396,11 @@ fn run_exp(args: Vec<String>) -> Result<i32> {
                 }
                 println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
             } else {
-                let git = match (row.git_sha.as_deref(), row.git_branch.as_deref(), row.git_dirty) {
+                let git = match (
+                    row.git_sha.as_deref(),
+                    row.git_branch.as_deref(),
+                    row.git_dirty,
+                ) {
                     (Some(sha), Some(br), Some(true)) => format!("{sha} ({br}, dirty)"),
                     (Some(sha), Some(br), _) => format!("{sha} ({br})"),
                     (Some(sha), None, Some(true)) => format!("{sha} (dirty)"),
@@ -1127,7 +1412,10 @@ fn run_exp(args: Vec<String>) -> Result<i32> {
                 println!("task_ref:    {}", row.task_ref);
                 println!("project:     {} ({})", row.project, row.workspace);
                 println!("name:        {}", row.name);
-                println!("tag:         {}", row.strategy_tag.as_deref().unwrap_or("-"));
+                println!(
+                    "tag:         {}",
+                    row.strategy_tag.as_deref().unwrap_or("-")
+                );
                 println!("git:         {git}");
                 println!(
                     "state:       {} (exit={})",
@@ -1435,8 +1723,14 @@ fn run_campaign(args: Vec<String>) -> Result<i32> {
                 println!("title:         {}", row.title);
                 println!("state:         {}", row.state);
                 println!("project:       {} ({})", row.project, row.workspace);
-                println!("round/stage:   {}/{} (stage {})", row.current_round, row.max_rounds, row.current_stage);
-                println!("streak:        {}/{}", row.no_improve_streak, row.max_no_improve_streak);
+                println!(
+                    "round/stage:   {}/{} (stage {})",
+                    row.current_round, row.max_rounds, row.current_stage
+                );
+                println!(
+                    "streak:        {}/{}",
+                    row.no_improve_streak, row.max_no_improve_streak
+                );
                 if let Some(m) = row.best_metric {
                     println!(
                         "best_metric:   {:.4} ({})",
@@ -1535,8 +1829,20 @@ mod tests {
     fn parser_splits_flags_and_command() {
         let options = parse(
             [
-                "--task", "tsk_1", "--detach", "--name", "train", "--tag", "leadmm",
-                "--hypothesis", "toxshield halt", "--", "python", "train.py", "--epochs", "2",
+                "--task",
+                "tsk_1",
+                "--detach",
+                "--name",
+                "train",
+                "--tag",
+                "leadmm",
+                "--hypothesis",
+                "toxshield halt",
+                "--",
+                "python",
+                "train.py",
+                "--epochs",
+                "2",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -1576,8 +1882,16 @@ mod tests {
     fn exp_parser_handles_list_compare_and_note() {
         let list = parse_exp(
             [
-                "list", "--workspace", "orion", "--tag", "leadmm", "--sort", "net_bp",
-                "--limit", "15", "--json",
+                "list",
+                "--workspace",
+                "orion",
+                "--tag",
+                "leadmm",
+                "--sort",
+                "net_bp",
+                "--limit",
+                "15",
+                "--json",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -1603,7 +1917,12 @@ mod tests {
 
         let note = parse_exp(
             [
-                "note", "exp_a", "--verdict", "NO_GO", "--note", "2.5ms boot_p05 negative",
+                "note",
+                "exp_a",
+                "--verdict",
+                "NO_GO",
+                "--note",
+                "2.5ms boot_p05 negative",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -1650,15 +1969,161 @@ mod tests {
         assert!(start.json);
 
         let reject = parse_campaign(
-            ["reject", "cmp_abc12345", "--note", "stress B weak", "--continue"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            [
+                "reject",
+                "cmp_abc12345",
+                "--note",
+                "stress B weak",
+                "--continue",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         )
         .unwrap();
         assert_eq!(reject.subcommand, "reject");
         assert_eq!(reject.positional, ["cmp_abc12345"]);
         assert_eq!(reject.note.as_deref(), Some("stress B weak"));
         assert!(reject.continue_research);
+
+        let ins = parse_inspect_args(
+            [
+                "/hot/orion-data/canonical/manifest.json",
+                "--max-depth",
+                "4",
+                "--sample-records",
+                "8",
+                "--no-sha256",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            ins.path,
+            PathBuf::from("/hot/orion-data/canonical/manifest.json")
+        );
+        assert_eq!(ins.max_depth, 4);
+        assert_eq!(ins.sample_records, 8);
+        assert_eq!(ins.compute_sha256, Some(false));
+    }
+
+    #[test]
+    fn preflight_gate_passes_fails_fast_and_times_out_without_dirty_job_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("engine.sqlite3");
+        let store = Store::open(&db_file).unwrap();
+        let task = store
+            .submit(loop_decision_kernel::engine::store::SubmitRequest {
+                provider: "agy".into(),
+                workspace: dir.path().display().to_string(),
+                prompt: "run 20-core sweep".into(),
+                title: Some("Run sweep".into()),
+                project: Some("orion-microfm".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+
+        // 1. Failing preflight aborts before registering any SQLite job or experiment row.
+        let fail_opts = parse(
+            [
+                "--task",
+                &task.task_ref,
+                "--db",
+                &db_file.display().to_string(),
+                "--exp",
+                "--name",
+                "bad-sweep",
+                "--preflight",
+                "echo 'KeyError: ALGO' >&2; exit 2",
+                "--",
+                "/usr/bin/true",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+        .unwrap();
+        let err = run_foreground_or_detach(fail_opts).unwrap_err();
+        assert_eq!(err, "JOB_PREFLIGHT_FAILED:exit=2");
+        assert!(store.list_jobs_for_task(&task.task_ref).unwrap().is_empty());
+        assert!(
+            store
+                .list_experiments(&ExperimentFilter {
+                    task_ref: Some(task.task_ref.clone()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Timeout kills process group and aborts cleanly without registering a job row.
+        let timeout_opts = parse(
+            [
+                "--task",
+                &task.task_ref,
+                "--db",
+                &db_file.display().to_string(),
+                "--preflight",
+                "sleep 10",
+                "--preflight-timeout",
+                "1",
+                "--",
+                "/usr/bin/true",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+        .unwrap();
+        let t_err = run_foreground_or_detach(timeout_opts).unwrap_err();
+        assert_eq!(t_err, "JOB_PREFLIGHT_TIMEOUT:1s");
+        assert!(store.list_jobs_for_task(&task.task_ref).unwrap().is_empty());
+
+        // 3. Invalid timeout bounds rejected at parse time.
+        assert!(parse(vec!["--preflight-timeout".into(), "0".into()]).is_err());
+        assert!(parse(vec!["--preflight-timeout".into(), "601".into()]).is_err());
+
+        // 4. Passing preflight executes main job and records preflight_status="PASS" in params_json.
+        let marker = dir.path().join("preflight.ok");
+        let pass_opts = parse(
+            [
+                "--task",
+                &task.task_ref,
+                "--db",
+                &db_file.display().to_string(),
+                "--exp",
+                "--name",
+                "good-sweep",
+                "--preflight",
+                &format!(
+                    "test \"$LOOP_PREFLIGHT\" = 1 && printf ok > '{}'",
+                    marker.display()
+                ),
+                "--",
+                "/usr/bin/true",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+        .unwrap();
+        let exit_code = run_foreground_or_detach(pass_opts).unwrap();
+        assert_eq!(exit_code, 0);
+        assert!(marker.is_file());
+        let jobs_after = store.list_jobs_for_task(&task.task_ref).unwrap();
+        assert_eq!(jobs_after.len(), 1);
+        assert_eq!(jobs_after[0].state, model::JOB_COMPLETED);
+        let params: Value =
+            serde_json::from_str(jobs_after[0].params_json.as_deref().unwrap()).unwrap();
+        assert_eq!(params["preflight_status"], "PASS");
     }
 }

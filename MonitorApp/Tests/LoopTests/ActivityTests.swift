@@ -984,4 +984,49 @@ final class ActivityStreamTests: XCTestCase {
         let terminalTranscript = ChatTranscriptBuilder.build(from: store.messages)
         XCTAssertNil(terminalTranscript.latestPlan)
     }
+
+    func testBenignPosixDiffExitOneIsDemotedFromRedErrorWhilePanicsStayErrors() {
+        let diffText = """
+        **Tool error** · exit 1
+
+        > --- a/vendor-shadow/pulse-core/src/lib.rs
+        > +++ b/crates/hft-backtest/src/lib.rs
+        > @@ -10,2 +10,3 @@
+        >  pub fn stream_exists() -> bool {
+        > -    false
+        > +    // error: handled gracefully inside diff hunk
+        > +    true
+        """
+        XCTAssertTrue(ToolOutputSummary.isBenignProbeExitOne(text: diffText, toolName: "run_command"))
+        let msg = ActivityMessage(
+            id: "evt_diff",
+            ordinal: 1,
+            revision: 1,
+            timestampMs: 1_700_000_000_000,
+            kind: "feedback",
+            text: diffText,
+            truncated: false,
+            role: "assistant",
+            itemType: "tool_result",
+            eventKind: "provider.user.tool_result",
+            toolName: "run_command",
+            isError: true,
+            ephemeral: false
+        )
+        XCTAssertFalse(msg.isEffectiveError)
+        let summary = ToolOutputSummary.parse(diffText)
+        XCTAssertEqual(summary?.kind, .result)
+
+        let panicWithDiff = """
+        **Tool error** · exit 1
+
+        > thread 'parity' panicked at src/lib.rs:42:5:
+        > --- a/expected
+        > +++ b/actual
+        > @@ -1 +1 @@
+        > -1
+        > +2
+        """
+        XCTAssertFalse(ToolOutputSummary.isBenignProbeExitOne(text: panicWithDiff, toolName: "run_command"))
+    }
 }

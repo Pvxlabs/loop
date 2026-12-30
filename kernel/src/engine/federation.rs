@@ -1105,7 +1105,7 @@ impl Router {
             return None;
         }
 
-        for key in ["workspace", "cwd"] {
+        for key in ["workspace", "cwd", "path", "file_path"] {
             if let Some(path_str) = clean_args
                 .get(key)
                 .and_then(Value::as_str)

@@ -241,16 +241,22 @@ struct ToolOutputSummary: Equatable, Sendable {
         var headerFallbackPreview: String? = nil
         if header.hasPrefix("**Tool error**") {
             if isBenignProbeExitOne(text: text) {
-                return ToolOutputSummary(
-                    kind: .result,
-                    title: Kind.result.title,
-                    preview: "exit 1 (no output)",
-                    lineCount: 1,
-                    byteCount: 0
-                )
+                let existingBody = trailingBody(rows, from: headerIndex)
+                if existingBody.isEmpty {
+                    return ToolOutputSummary(
+                        kind: .result,
+                        title: Kind.result.title,
+                        preview: "exit 1 (no output)",
+                        lineCount: 1,
+                        byteCount: 0
+                    )
+                }
+                kind = .result
+                headerFallbackPreview = "exit 1 (diff)"
+            } else {
+                kind = .error
+                headerFallbackPreview = extractHeaderSuffix(header, prefix: "**Tool error**")
             }
-            kind = .error
-            headerFallbackPreview = extractHeaderSuffix(header, prefix: "**Tool error**")
         } else if header.hasPrefix("**Tool result**") {
             kind = .result
             let suffix = extractHeaderSuffix(header, prefix: "**Tool result**")
@@ -304,16 +310,21 @@ struct ToolOutputSummary: Equatable, Sendable {
             }
         }
 
-        let rows = text
+        let rawLines = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard !rows.isEmpty else { return false }
+        var nonEmptyRaw: [String] = []
+        for line in rawLines {
+            if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                nonEmptyRaw.append(line)
+            }
+        }
+        guard !nonEmptyRaw.isEmpty else { return false }
 
         var sawExitOne = false
         var startIndex = 0
-        let plainHeader = rows[0].replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
+        let firstTrimmed = nonEmptyRaw[0].trimmingCharacters(in: .whitespaces)
+        let plainHeader = firstTrimmed.replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces)
         let lowerHeader = plainHeader.lowercased()
         if lowerHeader == "tool error" || lowerHeader.hasPrefix("tool error ·") ||
             lowerHeader == "tool result" || lowerHeader.hasPrefix("tool result ·") {
@@ -324,22 +335,111 @@ struct ToolOutputSummary: Equatable, Sendable {
             startIndex = 1
         }
 
-        for raw in rows[startIndex...] {
-            var line = raw
-            while line.hasPrefix(">") {
-                line.removeFirst()
-                line = line.trimmingCharacters(in: .whitespaces)
+        var payloadLines: [String] = []
+        for raw in nonEmptyRaw[startIndex...] {
+            var unquoted = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            let leadTrimmed = unquoted.trimmingCharacters(in: .whitespaces)
+            if leadTrimmed.hasPrefix(">") {
+                unquoted = leadTrimmed
+                while unquoted.hasPrefix(">") {
+                    unquoted.removeFirst()
+                    if unquoted.hasPrefix(" ") {
+                        unquoted.removeFirst()
+                    }
+                }
             }
-            if line.isEmpty { continue }
-            if isEnvelopeNoiseOrNoOutputLine(line) { continue }
-            if let code = parseShellExitStatusLine(line) {
+            let trimmed = unquoted.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if isEnvelopeNoiseOrNoOutputLine(trimmed) { continue }
+            if trimmed.hasPrefix("… (+") && trimmed.hasSuffix("more lines)") { continue }
+            if let code = parseShellExitStatusLine(trimmed) {
                 if code != 1 { return false }
                 sawExitOne = true
                 continue
             }
-            return false
+            payloadLines.append(unquoted)
         }
-        return sawExitOne
+
+        guard sawExitOne else { return false }
+        if payloadLines.isEmpty {
+            return true
+        }
+        return isBenignDiffPayload(payloadLines)
+    }
+
+    private static func isFatalNonHunkDiffLine(_ trimmed: String) -> Bool {
+        let lower = trimmed.lowercased()
+        for prefix in [
+            "diff: ", "cmp: ", "error:", "error[", "fatal:", "bash:", "sh:", "zsh:",
+            "traceback (most recent call last):", "assertionerror", "failed", "thread '"
+        ] {
+            if lower.hasPrefix(prefix) { return true }
+        }
+        return lower.contains(" panicked at ")
+            || lower.contains(": command not found")
+            || lower.contains(": no such file or directory")
+            || lower.contains(": permission denied")
+    }
+
+    private static func isBriefDiffOrCmpLine(_ trimmed: String) -> Bool {
+        if (trimmed.hasPrefix("Files ") || trimmed.hasPrefix("Binary files ")) && trimmed.hasSuffix(" differ") {
+            return true
+        }
+        if trimmed.hasPrefix("Only in ") && trimmed.contains(": ") {
+            return true
+        }
+        return (trimmed.contains(" differ: byte ") || trimmed.contains(" differ: char ")) && trimmed.contains(", line ")
+    }
+
+    private static func isBenignDiffPayload(_ lines: [String]) -> Bool {
+        var sawMinusHeader = false
+        var sawPlusHeader = false
+        var sawUnifiedHunk = false
+        var inHunk = false
+        var allBriefOrCmp = true
+        var nonEmptyCount = 0
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("--- ") || trimmed.hasPrefix("--- ") {
+                sawMinusHeader = true
+                sawPlusHeader = false
+                inHunk = false
+                allBriefOrCmp = false
+                nonEmptyCount += 1
+                continue
+            }
+            if sawMinusHeader && (line.hasPrefix("+++ ") || trimmed.hasPrefix("+++ ")) {
+                sawPlusHeader = true
+                inHunk = false
+                allBriefOrCmp = false
+                nonEmptyCount += 1
+                continue
+            }
+            if sawMinusHeader && sawPlusHeader &&
+                trimmed.hasPrefix("@@ -") && trimmed.contains(" +") && trimmed.contains(" @@") {
+                sawUnifiedHunk = true
+                inHunk = true
+                allBriefOrCmp = false
+                nonEmptyCount += 1
+                continue
+            }
+            if inHunk {
+                if line.hasPrefix("+") || line.hasPrefix("-") || line.hasPrefix(" ") || trimmed.hasPrefix("\\ No newline") {
+                    continue
+                }
+                inHunk = false
+            }
+            if trimmed.isEmpty { continue }
+            nonEmptyCount += 1
+            if isFatalNonHunkDiffLine(trimmed) {
+                return false
+            }
+            if !isBriefDiffOrCmpLine(trimmed) {
+                allBriefOrCmp = false
+            }
+        }
+        return nonEmptyCount > 0 && (sawUnifiedHunk || allBriefOrCmp)
     }
 
     private static func extractHeaderSuffix(_ header: String, prefix: String) -> String? {

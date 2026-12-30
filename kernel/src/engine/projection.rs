@@ -706,7 +706,121 @@ pub(crate) struct ToolResultOutcome {
     pub exit_code: Option<i64>,
     pub is_agy: bool,
     pub benign_empty_exit_one: bool,
+    pub benign_diff_exit_one: bool,
     pub clean_body: String,
+}
+
+fn is_fatal_non_hunk_diff_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "diff: ",
+        "cmp: ",
+        "error:",
+        "error[",
+        "fatal:",
+        "bash:",
+        "sh:",
+        "zsh:",
+        "traceback (most recent call last):",
+        "assertionerror",
+        "failed",
+        "thread '",
+    ] {
+        if lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    lower.contains(" panicked at ")
+        || lower.contains(": command not found")
+        || lower.contains(": no such file or directory")
+        || lower.contains(": permission denied")
+}
+
+fn is_brief_diff_or_cmp_line(trimmed: &str) -> bool {
+    if (trimmed.starts_with("Files ") || trimmed.starts_with("Binary files "))
+        && trimmed.ends_with(" differ")
+    {
+        return true;
+    }
+    if trimmed.starts_with("Only in ") && trimmed.contains(": ") {
+        return true;
+    }
+    (trimmed.contains(" differ: byte ") || trimmed.contains(" differ: char "))
+        && trimmed.contains(", line ")
+}
+
+/// True when `body` is standard POSIX `diff` (`-u` / `--git` / `-q`) or `cmp`
+/// difference output (`exit 1` by contract when inputs differ, as opposed to
+/// `exit 2` or diagnostic failure stderr).
+pub(crate) fn is_benign_diff_exit_one_output(body: &str) -> bool {
+    let trimmed_body = body.trim();
+    if trimmed_body.is_empty() {
+        return false;
+    }
+    let mut saw_minus_header = false;
+    let mut saw_plus_header = false;
+    let mut saw_unified_hunk = false;
+    let mut in_hunk = false;
+    let mut all_brief_or_cmp = true;
+    let mut non_empty_count = 0usize;
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if !in_hunk && trimmed.is_empty() {
+            continue;
+        }
+        if line.starts_with("--- ") {
+            saw_minus_header = true;
+            saw_plus_header = false;
+            in_hunk = false;
+            all_brief_or_cmp = false;
+            non_empty_count += 1;
+            continue;
+        }
+        if saw_minus_header && line.starts_with("+++ ") {
+            saw_plus_header = true;
+            in_hunk = false;
+            all_brief_or_cmp = false;
+            non_empty_count += 1;
+            continue;
+        }
+        if saw_minus_header
+            && saw_plus_header
+            && line.starts_with("@@ -")
+            && line.contains(" +")
+            && line.contains(" @@")
+        {
+            saw_unified_hunk = true;
+            in_hunk = true;
+            all_brief_or_cmp = false;
+            non_empty_count += 1;
+            continue;
+        }
+        if in_hunk {
+            if line.is_empty()
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+                || line.starts_with("\\ No newline")
+            {
+                continue;
+            }
+            in_hunk = false;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty_count += 1;
+        if is_fatal_non_hunk_diff_line(trimmed) {
+            return false;
+        }
+        if !is_brief_diff_or_cmp_line(trimmed) {
+            all_brief_or_cmp = false;
+        }
+    }
+
+    non_empty_count > 0 && (saw_unified_hunk || all_brief_or_cmp)
 }
 
 fn parse_shell_exit_marker_line(line: &str) -> Option<i64> {
@@ -863,15 +977,22 @@ pub(crate) fn classify_tool_result(payload: &Value, tool_hint: Option<&str>) -> 
             && !has_structural_error
             && effective_exit == Some(1)
             && clean_body.trim().is_empty();
+        let benign_diff_exit_one = !is_file_tool
+            && !has_structural_error
+            && effective_exit == Some(1)
+            && !benign_empty_exit_one
+            && is_benign_diff_exit_one_output(&clean_body);
         let is_error = (has_structural_error
             || explicit_err.unwrap_or(false)
             || effective_exit.is_some_and(|code| code != 0))
-            && !benign_empty_exit_one;
+            && !benign_empty_exit_one
+            && !benign_diff_exit_one;
         return ToolResultOutcome {
             is_error,
             exit_code: effective_exit,
             is_agy: true,
             benign_empty_exit_one,
+            benign_diff_exit_one,
             clean_body,
         };
     }
@@ -888,15 +1009,22 @@ pub(crate) fn classify_tool_result(payload: &Value, tool_hint: Option<&str>) -> 
         && !has_structural_error
         && effective_exit == Some(1)
         && clean_body.trim().is_empty();
+    let benign_diff_exit_one = !is_file_tool
+        && !has_structural_error
+        && effective_exit == Some(1)
+        && !benign_empty_exit_one
+        && is_benign_diff_exit_one_output(&clean_body);
     let is_error = (has_structural_error
         || explicit_err.unwrap_or(false)
         || effective_exit.is_some_and(|code| code != 0))
-        && !benign_empty_exit_one;
+        && !benign_empty_exit_one
+        && !benign_diff_exit_one;
     ToolResultOutcome {
         is_error,
         exit_code: effective_exit,
         is_agy: false,
         benign_empty_exit_one,
+        benign_diff_exit_one,
         clean_body,
     }
 }
@@ -1398,6 +1526,7 @@ fn user_text_for_task(payload: &Value, task_prompt: Option<&str>) -> String {
     let has_injected_header = trimmed.starts_with("[Loop Shared Memory")
         || trimmed.starts_with(crate::engine::memory::ACTIVE_MEMORY_CAPSULE_PREFIX)
         || trimmed.starts_with(crate::engine::memory::LIVE_REPO_FACTS_HEADER)
+        || trimmed.starts_with(crate::engine::memory::WORKSPACE_LAYOUT_HEADER)
         || trimmed.starts_with("[Loop Runtime Capabilities]")
         || trimmed.starts_with("[Upstream Task Context:");
     let cleaned = crate::engine::memory::strip_injected_memory_prefix(trimmed).to_owned();
@@ -1418,6 +1547,7 @@ fn user_text_for_task(payload: &Value, task_prompt: Option<&str>) -> String {
             let leaked = cleaned_trimmed.is_empty()
                 || cleaned_trimmed.contains("[Loop Shared Memory")
                 || cleaned_trimmed.contains(crate::engine::memory::ACTIVE_MEMORY_CAPSULE_PREFIX)
+                || cleaned_trimmed.contains(crate::engine::memory::WORKSPACE_LAYOUT_HEADER)
                 || cleaned_trimmed.contains("[Loop Runtime Capabilities]")
                 || (auth.len() >= 8 && trimmed.contains(auth));
             if leaked || is_truncated_prefix {
@@ -3208,5 +3338,60 @@ mod tests {
         assert_eq!(pi_exit2_item["is_error"], true);
         assert_eq!(pi_exit2_item["ephemeral"], false);
         assert_eq!(pi_exit2_item["text"], "**Tool error** · exit 2");
+
+        // 7. POSIX `diff -u` / `cmp` `exit 1` with genuine diff output resolves to `is_error = false`,
+        //    even when the diffed code itself contains strings like `error:`; while a crashed test
+        //    or `diff` `exit 2` stays `is_error = true`.
+        let agy_diff = make_event(
+            7,
+            json!({
+                "source": "agy",
+                "type": "tool_result",
+                "name": "run_command",
+                "is_error": true,
+                "exit_code": 1,
+                "content": "Created At: 2026-12-30T17:46:35Z\nCompleted At: 2026-12-30T17:46:35Z\nCommand exited with code 1.\n\nCommand output:\ncommit 72f170e\n--- a/vendor-shadow/pulse-core/src/lib.rs\n+++ b/crates/hft-backtest/src/lib.rs\n@@ -12,3 +12,4 @@\n pub fn stream_exists() -> bool {\n-    false\n+    // handle error: missing stream\n+    true\n }"
+            }),
+        );
+        let agy_diff_item =
+            activity_item_opts(&agy_diff, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(agy_diff_item["is_error"], false);
+        assert_eq!(agy_diff_item["ephemeral"], true);
+        assert!(
+            agy_diff_item["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("**Tool result**")
+        );
+
+        let pi_cmp = make_event(
+            8,
+            json!({
+                "source": "pi_session",
+                "type": "tool_result",
+                "name": "bash",
+                "is_error": true,
+                "content": [{"type": "text", "text": "a.bin b.bin differ: byte 17, line 1\n\nCommand exited with code 1"}]
+            }),
+        );
+        let pi_cmp_item =
+            activity_item_opts(&pi_cmp, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(pi_cmp_item["is_error"], false);
+
+        // Panic + diff inside a failed test MUST stay `is_error = true`.
+        let panic_with_diff = make_event(
+            9,
+            json!({
+                "source": "agy",
+                "type": "tool_result",
+                "name": "run_command",
+                "is_error": true,
+                "exit_code": 1,
+                "content": "Command exited with code 1.\n\nCommand output:\nthread 'tests::parity' panicked at src/lib.rs:42:5:\n--- a/expected\n+++ b/actual\n@@ -1 +1 @@\n-1\n+2"
+            }),
+        );
+        let panic_item =
+            activity_item_opts(&panic_with_diff, &ToolIndex::default(), None, None, false).unwrap();
+        assert_eq!(panic_item["is_error"], true);
     }
 }

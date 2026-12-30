@@ -1427,6 +1427,148 @@ fn cleanup_empty_managed_parents(main_root: &Path, worktree_path: &Path) {
 /// Read `<repo_root>/FACTS.md` for prompt injection, capped at 60 lines and 3600 chars.
 /// Resolves enclosing git root (preferring the main repository root when inside a linked worktree),
 /// and falls back to non-Git workspace directories (such as `/hot/orion-research/orion-microfm`).
+pub const MAX_WORKSPACE_LAYOUT_CHARS: usize = 480;
+const MAX_LAYOUT_L1_DIRS: usize = 16;
+const MAX_LAYOUT_L2_DIRS_PER_L1: usize = 4;
+
+fn is_skipped_layout_dir(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    if name.starts_with('.') {
+        return name != ".cargo";
+    }
+    matches!(
+        name,
+        "target" | "node_modules" | "__pycache__" | "DerivedData" | "venv" | "Pods"
+    )
+}
+
+fn is_notable_layout_file(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.toml"
+            | "Package.swift"
+            | "pyproject.toml"
+            | "package.json"
+            | "Makefile"
+            | "Justfile"
+            | "CMakeLists.txt"
+            | "AGENTS.md"
+            | "FACTS.md"
+            | "build.rs"
+    )
+}
+
+fn is_broad_scan_root(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw == "/" || workspace_memory::is_node_root(&raw) {
+        return true;
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    workspace_memory::default_scan_roots().into_iter().any(|r| {
+        let rc = fs::canonicalize(&r).unwrap_or(r);
+        rc == canon
+    })
+}
+
+/// Build a deterministic, zero-LLM 2-level workspace directory & manifest skeleton
+/// (`<= 480` chars) so CLI agents never guess renamed top-level directories
+/// (`train-v04/` vs `train/`) or workspace `.venv/bin/python` paths on cold start.
+pub fn read_workspace_layout_snapshot(workspace: &Path) -> Option<String> {
+    if !workspace.is_dir() || is_broad_scan_root(workspace) {
+        return None;
+    }
+    let git_root = workspace_memory::enclosing_git_root(workspace);
+    let scan_root = git_root
+        .as_deref()
+        .filter(|r| !is_broad_scan_root(r))
+        .unwrap_or(workspace);
+    let main_repo = git_root
+        .as_deref()
+        .and_then(|gr| list_git_worktrees(gr).ok())
+        .and_then(|list| list.into_iter().next())
+        .map(|wt| wt.path)
+        .filter(|main| canonical_or_raw(main) != canonical_or_raw(scan_root));
+    let venv_py = crate::engine::config::resolve_workspace_venv(workspace)
+        .map(|venv| crate::engine::config::workspace_venv_python(&venv));
+
+    let entries = fs::read_dir(scan_root).ok()?;
+    let mut l1_dirs: Vec<String> = Vec::new();
+    let mut l1_files: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ft.is_dir() {
+            if !is_skipped_layout_dir(&name) {
+                l1_dirs.push(name);
+            }
+        } else if (ft.is_file() || ft.is_symlink()) && is_notable_layout_file(&name) {
+            l1_files.push(name);
+        }
+    }
+    l1_dirs.sort();
+    l1_files.sort();
+
+    if l1_dirs.is_empty() && l1_files.is_empty() && venv_py.is_none() {
+        return None;
+    }
+
+    let total_l1_dirs = l1_dirs.len();
+    let mut formatted_dirs: Vec<String> = Vec::new();
+    for dir_name in l1_dirs.into_iter().take(MAX_LAYOUT_L1_DIRS) {
+        let mut l2_dirs: Vec<String> = Vec::new();
+        if let Ok(sub_entries) = fs::read_dir(scan_root.join(&dir_name)) {
+            for sub in sub_entries.flatten() {
+                let Ok(sub_ft) = sub.file_type() else {
+                    continue;
+                };
+                if sub_ft.is_dir() {
+                    let sub_name = sub.file_name().to_string_lossy().into_owned();
+                    if !is_skipped_layout_dir(&sub_name) {
+                        l2_dirs.push(sub_name);
+                    }
+                }
+            }
+        }
+        l2_dirs.sort();
+        if l2_dirs.is_empty() {
+            formatted_dirs.push(format!("{dir_name}/"));
+        } else {
+            let more = l2_dirs.len() > MAX_LAYOUT_L2_DIRS_PER_L1;
+            let mut shown: Vec<String> = l2_dirs
+                .into_iter()
+                .take(MAX_LAYOUT_L2_DIRS_PER_L1)
+                .map(|s| format!("{s}/"))
+                .collect();
+            if more {
+                shown.push("…".to_owned());
+            }
+            formatted_dirs.push(format!("{dir_name}/ ({})", shown.join(", ")));
+        }
+    }
+    if total_l1_dirs > MAX_LAYOUT_L1_DIRS {
+        formatted_dirs.push("…".to_owned());
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(main) = main_repo {
+        lines.push(format!("main_repo: {}", main.display()));
+    }
+    if let Some(py) = venv_py {
+        lines.push(format!("venv: {}", py.display()));
+    }
+    if !formatted_dirs.is_empty() {
+        lines.push(format!("dirs: {}", formatted_dirs.join(", ")));
+    }
+    if !l1_files.is_empty() {
+        lines.push(format!("files: {}", l1_files.join(", ")));
+    }
+    clamp_facts_for_prompt(&lines.join("\n"), 8, MAX_WORKSPACE_LAYOUT_CHARS)
+}
+
 pub fn read_live_repo_facts(workspace: &Path) -> Option<String> {
     let candidate = if let Some(git_root) = workspace_memory::enclosing_git_root(workspace) {
         let main_root = list_git_worktrees(&git_root)
@@ -1782,7 +1924,7 @@ pub fn distill_facts_snapshot(
         &session_id,
         &[ChatMessage::system(sys), ChatMessage::user(user)],
         &[],
-        Some(3200),
+        Some(6400),
     )?;
     if completion.finish_reason.eq_ignore_ascii_case("length") {
         return Err("FACTS_TRUNCATED_BY_MAX_TOKENS".into());
@@ -2208,7 +2350,16 @@ fn collect_recent_repo_changes(repo_root: &Path) -> (String, Vec<String>) {
     let mut files = Vec::new();
 
     if let Ok(out) = Command::new("git")
-        .args(["show", "--stat", "--oneline", "-n", "1", "HEAD"])
+        .args([
+            "show",
+            "-m",
+            "--first-parent",
+            "--stat",
+            "--oneline",
+            "-n",
+            "1",
+            "HEAD",
+        ])
         .current_dir(repo_root)
         .output()
         && out.status.success()
@@ -2219,7 +2370,15 @@ fn collect_recent_repo_changes(repo_root: &Path) -> (String, Vec<String>) {
         }
     }
     if let Ok(out) = Command::new("git")
-        .args(["diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"])
+        .args([
+            "diff-tree",
+            "-m",
+            "--first-parent",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "HEAD",
+        ])
         .current_dir(repo_root)
         .output()
         && out.status.success()
@@ -3283,5 +3442,40 @@ mod tests {
 
         let nested_facts = read_live_repo_facts(&nested_sub).expect("nested facts loaded");
         assert!(nested_facts.contains("non-git-v0.1.1"));
+    }
+
+    #[test]
+    fn read_workspace_layout_snapshot_exposes_two_levels_and_skips_noise() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("orion-microfm");
+        fs::create_dir_all(repo.join("train-v04/orion_microfm")).unwrap();
+        fs::create_dir_all(repo.join("rust-hotpath/src")).unwrap();
+        fs::create_dir_all(repo.join(".cargo")).unwrap();
+        fs::create_dir_all(repo.join("target/debug")).unwrap();
+        fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::create_dir_all(repo.join(".venv/bin")).unwrap();
+        let py = repo.join(".venv/bin/python");
+        fs::write(&py, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&py, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(repo.join("AGENTS.md"), "# Agents\n").unwrap();
+        fs::write(repo.join(".env.secret"), "SECRET=1\n").unwrap();
+
+        let snap = read_workspace_layout_snapshot(&repo).expect("layout snapshot");
+        assert!(snap.contains("train-v04/ (orion_microfm/)"), "got: {snap}");
+        assert!(snap.contains("rust-hotpath/ (src/)"), "got: {snap}");
+        assert!(snap.contains(".cargo/"), "got: {snap}");
+        assert!(snap.contains("venv: "), "got: {snap}");
+        assert!(snap.contains("files: AGENTS.md, Cargo.toml"), "got: {snap}");
+        assert!(!snap.contains("target"), "got: {snap}");
+        assert!(!snap.contains("node_modules"), "got: {snap}");
+        assert!(!snap.contains(".env"), "got: {snap}");
+
+        // Empty directory produces None so scratch dirs add zero prompt noise.
+        let empty = tmp.path().join("empty-scratch");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(read_workspace_layout_snapshot(&empty).is_none());
     }
 }

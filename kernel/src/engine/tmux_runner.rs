@@ -821,7 +821,21 @@ fn pane_env(
     execution_ref: &str,
     read_only: bool,
 ) -> Vec<(String, String)> {
-    let mut env = config.tmux_env_for(&task.provider);
+    let ws_path = Path::new(&task.workspace);
+    let mut env = config.tmux_env_for_workspace(&task.provider, Some(ws_path));
+    if !env.iter().any(|(k, _)| k == "BASH_ENV") {
+        let venv_dir = crate::engine::config::resolve_workspace_venv(ws_path);
+        if let Ok(bashenv_path) = crate::engine::config::write_task_bashenv(
+            &config.prompt_dir,
+            &task.task_ref,
+            venv_dir.as_deref(),
+        ) {
+            env.push((
+                "BASH_ENV".into(),
+                bashenv_path.to_string_lossy().into_owned(),
+            ));
+        }
+    }
     env.push(("LOOP_TASK_REF".into(), task.task_ref.clone()));
     env.push(("LOOP_EXECUTION_REF".into(), execution_ref.to_owned()));
     env.push((
@@ -4733,7 +4747,10 @@ mod tests {
             .unwrap();
         let agy_wire = build_fresh_wire_prompt(&normal_agy, &normal_agy.effective_prompt);
         assert!(agy_wire.contains("[Loop Runtime Capabilities]"));
-        assert!(!agy_wire.contains("inspect_artifact"));
+        assert!(agy_wire.contains("loop_inspect_artifact"));
+        assert!(!agy_wire.contains("`inspect_artifact`"));
+        assert!(!agy_wire.contains("(`loop-pi-kit`)"));
+        assert!(!agy_wire.contains("（loop-pi-kit）"));
         assert!(!agy_wire.contains("codemode"));
     }
 }

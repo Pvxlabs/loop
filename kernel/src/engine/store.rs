@@ -7756,10 +7756,11 @@ value = 0.0
             })
             .unwrap();
         assert_eq!(explicit_cap_ro.capsule_id.as_deref(), Some("loop-dev"));
+        assert!(!explicit_cap_ro.effective_prompt.contains("loop-pi-kit"));
         assert!(
-            !explicit_cap_ro
+            explicit_cap_ro
                 .effective_prompt
-                .contains("inspect_artifact")
+                .contains("loop_inspect_artifact")
         );
         assert!(!store.should_distill_completed_task(&explicit_cap_ro, Some("PASS")));
 

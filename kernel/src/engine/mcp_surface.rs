@@ -162,6 +162,47 @@ pub fn registry() -> Value {
                 },
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
             }),
+            json!({
+                "name": "loop_inspect_artifact",
+                "description": "Read-only pure-Rust structural inspector for JSON, JSONL, Zstandard (.zst), Gzip (.gz), Parquet, SQLite, ORION binary model/feature files (.omfm/.oslow/.ohd/.osig/.film/.f32), and dataset directories. Returns exact root_type, nested field schemas, homogeneous dict-vs-list layout, embedded *_sha256 self-checksum warnings, RFC 8878 zstd frame headers, tensor f32 NaN/Inf/alignment stats, and file permissions without loading large shards into memory. Allowed in read-only mode.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "description": "Absolute or cwd-relative path to the file or dataset directory to inspect."
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "maxLength": 1024,
+                            "description": "Optional base working directory for resolving a relative path."
+                        },
+                        "max_depth": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 6,
+                            "default": 3,
+                            "description": "Maximum nested JSON schema depth to expand (1..6, default 3)."
+                        },
+                        "sample_records": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20,
+                            "default": 5,
+                            "description": "Number of array/JSONL records to sample when merging object schemas (1..20, default 5)."
+                        },
+                        "compute_sha256": {
+                            "type": "boolean",
+                            "description": "Optional override for streaming SHA-256 computation (defaults to true for files <= 16 MiB)."
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+            }),
         ];
         for extra in extra_tools {
             let name = extra["name"].as_str().unwrap_or("");
@@ -231,6 +272,7 @@ fn default_tool_annotations(name: &str) -> Value {
             | "loop_memory_read"
             | "loop_memory_prompt_preview"
             | "loop_memory_expand"
+            | "loop_inspect_artifact"
             | "loop_cruise_list"
     );
     let destructive = matches!(
@@ -615,6 +657,9 @@ impl Surface {
             "loop_memory_restore" => self.memory_restore(arguments),
             "loop_memory_prompt_preview" => self.memory_prompt_preview(arguments),
             "loop_memory_expand" => self.memory_expand(arguments),
+            "loop_inspect_artifact" => {
+                crate::engine::dataprep::inspect_artifact_from_args(arguments)
+            }
             "loop_memory_sync" => self.memory_sync(arguments),
             "loop_memory_consolidate" => self.memory_consolidate(arguments),
             "loop_memory_learn" => self.memory_learn(arguments),
@@ -2016,6 +2061,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "loop_memory_read"
             | "loop_memory_prompt_preview"
             | "loop_memory_expand"
+            | "loop_inspect_artifact"
             | "loop_cruise_list"
             | "loop_ask_user"
     )
@@ -2052,6 +2098,7 @@ fn is_known_tool(name: &str) -> bool {
             | "loop_memory_restore"
             | "loop_memory_prompt_preview"
             | "loop_memory_expand"
+            | "loop_inspect_artifact"
             | "loop_memory_sync"
             | "loop_memory_consolidate"
             | "loop_memory_learn"
@@ -3647,6 +3694,7 @@ esac
             "loop_memory_read",
             "loop_memory_prompt_preview",
             "loop_memory_expand",
+            "loop_inspect_artifact",
             "loop_cruise_list",
         ];
 

@@ -311,6 +311,7 @@ fn dispatch_with_memory_root(
         "loop_memory_restore" => memory_restore(mem_root, arguments),
         "loop_memory_prompt_preview" => memory_prompt_preview(mem_root, arguments),
         "loop_memory_expand" => memory_expand(mem_root, arguments),
+        "loop_inspect_artifact" => crate::engine::dataprep::inspect_artifact_from_args(arguments),
         "loop_memory_sync" => memory_sync(mem_root, arguments),
         "loop_memory_consolidate" => memory_consolidate(mem_root, arguments),
         "loop_cruise_list" => cruise_list(mem_root, arguments),

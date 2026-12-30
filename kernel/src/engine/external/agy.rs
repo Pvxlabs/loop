@@ -907,11 +907,13 @@ pub(crate) fn analyze_tool_result(
         _ => true,
     });
     let has_structural_error = status_error || field_error || header_error;
-    let benign_empty_exit_one =
-        !has_structural_error && exit_code == Some(1) && clean_body.trim().is_empty();
+    let benign_exit_one = !has_structural_error
+        && exit_code == Some(1)
+        && (clean_body.trim().is_empty()
+            || crate::engine::projection::is_benign_diff_exit_one_output(&clean_body));
     let is_error =
         (explicit_error || has_structural_error || exit_code.is_some_and(|code| code != 0))
-            && !benign_empty_exit_one;
+            && !benign_exit_one;
     (is_error, exit_code, has_structural_error, clean_body)
 }
 
@@ -1194,5 +1196,12 @@ mod tests {
 
         assert_eq!(results[5].payload["is_error"], true);
         assert_eq!(results[5].payload["exit_code"], 2);
+
+        let (diff_err, diff_code) = parse_tool_result_outcome(
+            &json!({"status": "DONE", "exit_code": 1}),
+            "Created At: 2026-12-30T17:46:35Z\nCompleted At: 2026-12-30T17:46:35Z\nCommand exited with code 1.\n\nCommand output:\n--- a/foo.rs\n+++ b/foo.rs\n@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;",
+        );
+        assert!(!diff_err);
+        assert_eq!(diff_code, Some(1));
     }
 }

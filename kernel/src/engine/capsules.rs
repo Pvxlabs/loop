@@ -2102,7 +2102,10 @@ fn adapt_skill_for_provider(skill: &CapsuleSkill, provider: Option<&str>) -> Opt
     }
     let has_pi_only = |text: &str| {
         let low = text.to_ascii_lowercase();
-        low.contains("inspect_artifact") || low.contains("codemode") || low.contains("loop-pi-kit")
+        let without_cross_cli = low.replace("loop_inspect_artifact", "");
+        without_cross_cli.contains("inspect_artifact")
+            || without_cross_cli.contains("codemode")
+            || without_cross_cli.contains("loop-pi-kit")
     };
     if !has_pi_only(&skill.title) && !has_pi_only(&skill.body) {
         return Some(skill.clone());

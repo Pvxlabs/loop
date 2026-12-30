@@ -136,21 +136,38 @@ impl Manager {
             .open(&log_path)
             .map_err(|_| "EXEC_LOG_OPEN_FAILED")?;
 
-        let child_path = self
+        let base_path = self
             .child_path
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_else(|_| default_child_path());
+        let venv_dir = crate::engine::config::resolve_workspace_venv(&cwd);
+        let child_path =
+            crate::engine::config::prepend_venv_to_path(&base_path, venv_dir.as_deref());
 
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(command)
             .current_dir(&cwd)
-            .env("PATH", child_path)
+            .env("PATH", &child_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        if let Some(ref venv) = venv_dir
+            && !request.env.contains_key("VIRTUAL_ENV")
+        {
+            cmd.env("VIRTUAL_ENV", venv);
+        }
+        if !request.env.contains_key("RUSTC_WRAPPER")
+            && let Ok(raw_wrapper) = std::env::var("RUSTC_WRAPPER")
+            && let Some(sanitized) = crate::engine::config::sanitize_rustc_wrapper_for_path(
+                Some(&raw_wrapper),
+                &child_path,
+            )
+        {
+            cmd.env("RUSTC_WRAPPER", sanitized);
+        }
         for (key, value) in &request.env {
             cmd.env(key, value);
         }

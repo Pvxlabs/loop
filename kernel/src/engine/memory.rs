@@ -1619,13 +1619,15 @@ pub const ACTIVE_MEMORY_CAPSULE_PREFIX: &str = "[Active Memory Capsule:";
 
 /// Section header injected into fresh prompts when `<repo_root>/FACTS.md` exists.
 pub const LIVE_REPO_FACTS_HEADER: &str = "[Live Repo Facts (FACTS.md)]";
+/// Section header injected with deterministic 2-level workspace directory skeleton.
+pub const WORKSPACE_LAYOUT_HEADER: &str = "[Workspace Layout]";
 
 /// Concise unified runtime contract injected into fresh task prompts so agents in any
 /// workspace converge onto `loop-exp` / `loop-job`, live `FACTS.md`, and Repo Steward hygiene.
 pub const RUNTIME_CAPABILITIES_BLOCK: &str = "\
 [Loop Runtime Capabilities]
-- Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--detach] -- <cmd>` (auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE` which `hft-replay` auto-reports into, and renders the dedicated Experiment Card in Loop.app). Query/compare/annotate history via `loop-exp list|show|compare|note`.
-- Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
+- Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--preflight \"<1-shard/dry-run smoke cmd>\"] [--detach] -- <cmd>` (gate multi-minute 20-core runs with `--preflight` so CLI/schema bugs fail fast before registering a job; auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE`). Query/compare/annotate history via `loop-exp list|show|compare|note`.
+- Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--preflight \"<fast smoke cmd>\"] [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
 - Live repo snapshot (`[Live Repo Facts (FACTS.md)]`): automatically maintained in the background by Loop (JEV fact-change gate + DeepSeek in-place rewrite). Trust the paths, core modules, versions, and conclusions in `FACTS.md` to skip cold-start repo exploration (avoid redundant `ls`/`find` scans); do NOT manually append dated logs to `FACTS.md`, and do NOT put volatile runtime state into `AGENTS.md`.
 - Repo Steward & worktree hygiene: develop directly in your assigned workspace by default; NEVER create ad-hoc `git worktree` directories (e.g. `.claude/worktrees/`) on your own. If you need branch isolation in the main repo and want Loop to automatically archive to `/cold`, merge back into `main`, and delete the branch upon task completion, name the branch `loop-auto/<slug>` and leave the working tree clean/committed; use ordinary branch names (`fix/*`, `feat/*`) only when you intentionally want to keep the branch for manual review. If Loop assigned you an isolated worktree, leave changes clean/committed before finishing—Loop's Repo Steward automatically archives non-empty worktrees to `/cold` before merging back to the main branch and removing the worktree.
 - Structured & binary artifact inspection (`loop-pi-kit` on Pi CLI): always call `inspect_artifact` before writing `jq`/Python queries against unfamiliar `.json`, `.jsonl`, `.zst`, `.omfm`, `.osig`, or `.film` files so you never guess nested keys or zstd streaming frame headers, and batch multi-file read-only probes via `codemode`; prefer workspace `.venv/bin/python` when present.
@@ -1635,11 +1637,11 @@ pub const RUNTIME_CAPABILITIES_BLOCK: &str = "\
 /// `loop-pi-kit` (`inspect_artifact` / `codemode`) phantom tool instructions.
 pub const RUNTIME_CAPABILITIES_BLOCK_NON_PI: &str = "\
 [Loop Runtime Capabilities]
-- Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--detach] -- <cmd>` (auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE` which `hft-replay` auto-reports into, and renders the dedicated Experiment Card in Loop.app). Query/compare/annotate history via `loop-exp list|show|compare|note`.
-- Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
+- Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--preflight \"<1-shard/dry-run smoke cmd>\"] [--detach] -- <cmd>` (gate multi-minute 20-core runs with `--preflight` so CLI/schema bugs fail fast before registering a job; auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE`). Query/compare/annotate history via `loop-exp list|show|compare|note`.
+- Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--preflight \"<fast smoke cmd>\"] [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
 - Live repo snapshot (`[Live Repo Facts (FACTS.md)]`): automatically maintained in the background by Loop (JEV fact-change gate + DeepSeek in-place rewrite). Trust the paths, core modules, versions, and conclusions in `FACTS.md` to skip cold-start repo exploration (avoid redundant `ls`/`find` scans); do NOT manually append dated logs to `FACTS.md`, and do NOT put volatile runtime state into `AGENTS.md`.
 - Repo Steward & worktree hygiene: develop directly in your assigned workspace by default; NEVER create ad-hoc `git worktree` directories (e.g. `.claude/worktrees/`) on your own. If you need branch isolation in the main repo and want Loop to automatically archive to `/cold`, merge back into `main`, and delete the branch upon task completion, name the branch `loop-auto/<slug>` and leave the working tree clean/committed; use ordinary branch names (`fix/*`, `feat/*`) only when you intentionally want to keep the branch for manual review. If Loop assigned you an isolated worktree, leave changes clean/committed before finishing—Loop's Repo Steward automatically archives non-empty worktrees to `/cold` before merging back to the main branch and removing the worktree.
-- Script & artifact hygiene: prefer workspace `.venv/bin/python` (when present) with quoted heredocs (`python3 - <<'PY' ... PY`) instead of nested-quote `python3 -c` one-liners, and inspect unfamiliar JSON/zstd frame schemas before aggregating.
+- Artifact & script hygiene: call `loop_inspect_artifact` (or shell `loop-job inspect <path>`) before writing Python/`jq`/Rust queries against unfamiliar `.json`, `.jsonl`, `.zst`, `.parquet`, `.sqlite3`, `.omfm`, or `.film` artifacts so you never guess dict-vs-list layouts or self-embedded `*_sha256` fields; prefer workspace `.venv/bin/python` with quoted heredocs (`python3 - <<'PY' ... PY`) instead of `python3 -c` one-liners.
 - Read-only audit isolation (`read_only: true` / `LOOP_READONLY=1`): when `LOOP_READONLY=1` is active (Campaign Critic rounds or `loop_submit_task(..., read_only: true)`), file-mutating tools (`write`/`edit`) are excluded and mutating shell/redirection/git commands are hard-blocked at the runtime boundary.";
 
 pub fn runtime_capabilities_block_for_provider(provider: Option<&str>) -> &'static str {
@@ -1652,6 +1654,11 @@ pub fn runtime_capabilities_block_for_provider(provider: Option<&str>) -> &'stat
 pub fn render_live_repo_facts_block(workspace: &Path) -> Option<String> {
     let body = crate::engine::repo_steward::read_live_repo_facts(workspace)?;
     Some(format!("{LIVE_REPO_FACTS_HEADER}\n{body}"))
+}
+
+pub fn render_workspace_layout_block(workspace: &Path) -> Option<String> {
+    let body = crate::engine::repo_steward::read_workspace_layout_snapshot(workspace)?;
+    Some(format!("{WORKSPACE_LAYOUT_HEADER}\n{body}"))
 }
 
 /// Compose a prompt with `[Loop Shared Memory]` and `[Loop Runtime Capabilities]` injected before the user task.
@@ -1718,7 +1725,7 @@ pub fn render_compact_runtime_capabilities(provider: Option<&str>, read_only: bo
         );
     } else {
         lines.push(
-            "- Long workloads: backtests/replays/sweeps/training MUST use `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" -- <cmd>`; builds/dataprep/ops (>30s) use `loop-job run --name \"<title>\" -- <cmd>`."
+            "- Long workloads: backtests/replays/sweeps/training MUST use `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--preflight \"<smoke>\"] -- <cmd>`; builds/dataprep/ops (>30s) use `loop-job run --name \"<title>\" [--preflight \"<smoke>\"] -- <cmd>`."
                 .to_owned(),
         );
         lines.push(
@@ -1728,12 +1735,17 @@ pub fn render_compact_runtime_capabilities(provider: Option<&str>, read_only: bo
     }
     if is_pi {
         lines.push(
-            "- Pi artifacts (`loop-pi-kit`): call `inspect_artifact` before querying unfamiliar `.json`/`.jsonl`/`.zst`/`.omfm`/`.osig`/`.film` files; batch read probes via `codemode`."
+            "- Pi artifacts (`loop-pi-kit`): call `inspect_artifact` (or `loop_inspect_artifact`) before querying unfamiliar `.json`/`.jsonl`/`.zst`/`.parquet`/`.sqlite3`/`.omfm`/`.film` files; batch read probes via `codemode`."
                 .to_owned(),
         );
-    } else if !read_only {
+    } else if read_only {
         lines.push(
-            "- Script & test hygiene: prefer workspace `.venv/bin/python` with quoted heredocs; run fast `cargo check` / `cargo test --lib` directly without `loop-job`."
+            "- Artifact probe: call `loop_inspect_artifact` (or `loop-job inspect <path>`) before querying unfamiliar `.json`/`.jsonl`/`.zst`/`.parquet`/`.sqlite3`/`.omfm`/`.film` files."
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "- Artifact & script hygiene: call `loop_inspect_artifact` (or `loop-job inspect <path>`) before querying unfamiliar `.json`/`.jsonl`/`.zst`/`.parquet`/`.sqlite3`/`.omfm`/`.film` files; prefer workspace `.venv/bin/python` with quoted heredocs, and run fast `cargo check` / `cargo test --lib` directly without `loop-job`."
                 .to_owned(),
         );
     }
@@ -1923,6 +1935,7 @@ pub fn compose_capsule_prompt_v2(
         || lead.starts_with(MEMORY_INDEX_HEADER_PREFIX)
         || lead.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
         || lead.starts_with(LIVE_REPO_FACTS_HEADER)
+        || lead.starts_with(WORKSPACE_LAYOUT_HEADER)
         || lead.starts_with("[Loop Runtime Capabilities]")
         || find_standalone_line_marker(lead, "[User Task]", 0).is_some_and(|(s, _)| s == 0)
         || bare_mode
@@ -1933,6 +1946,7 @@ pub fn compose_capsule_prompt_v2(
         };
     }
     let facts_block = workspace.and_then(render_live_repo_facts_block);
+    let layout_block = workspace.and_then(render_workspace_layout_block);
     let index_budget = max_chars.min(DEFAULT_MEMORY_INDEX_CHARS).max(320);
 
     let Some(cap) = capsule else {
@@ -1953,12 +1967,15 @@ pub fn compose_capsule_prompt_v2(
         let (index_block, exposed_memory_ids, indexed_skill_ids) =
             format_memory_index_block(ranked_entries, &[], workspace, prompt, index_budget);
 
-        let mut sections: Vec<String> = Vec::with_capacity(4);
+        let mut sections: Vec<String> = Vec::with_capacity(5);
         if let Some(idx) = index_block {
             sections.push(idx);
         }
         if let Some(facts) = facts_block {
             sections.push(facts);
+        }
+        if let Some(layout) = layout_block {
+            sections.push(layout);
         }
         sections.push(render_compact_runtime_capabilities(provider, read_only));
         sections.push(format!("[User Task]\n{prompt}"));
@@ -2014,13 +2031,16 @@ pub fn compose_capsule_prompt_v2(
         });
     }
 
-    let mut sections: Vec<String> = Vec::with_capacity(5);
+    let mut sections: Vec<String> = Vec::with_capacity(6);
     sections.push(cap_render.block);
     if let Some(idx) = index_block {
         sections.push(idx);
     }
     if let Some(facts) = facts_block {
         sections.push(facts);
+    }
+    if let Some(layout) = layout_block {
+        sections.push(layout);
     }
     sections.push(render_compact_runtime_capabilities(provider, read_only));
     sections.push(format!("[User Task]\n{prompt}"));
@@ -2376,22 +2396,27 @@ pub fn inject_memory_into_prompt_with_workspace_and_provider(
         || lead.starts_with(MEMORY_INDEX_HEADER_PREFIX)
         || lead.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
         || lead.starts_with(LIVE_REPO_FACTS_HEADER)
+        || lead.starts_with(WORKSPACE_LAYOUT_HEADER)
         || lead.starts_with("[Loop Runtime Capabilities]")
     {
         return prompt.to_owned();
     }
     let memory_block = render_prompt_context(root, project, prompt, max_chars);
     let facts_block = workspace.and_then(render_live_repo_facts_block);
-    if memory_block.is_none() && facts_block.is_none() {
+    let layout_block = workspace.and_then(render_workspace_layout_block);
+    if memory_block.is_none() && facts_block.is_none() && layout_block.is_none() {
         return prompt.to_owned();
     }
     let capabilities_block = runtime_capabilities_block_for_provider(provider);
-    let mut sections: Vec<String> = Vec::with_capacity(4);
+    let mut sections: Vec<String> = Vec::with_capacity(5);
     if let Some(mem) = memory_block {
         sections.push(mem);
     }
     if let Some(facts) = facts_block {
         sections.push(facts);
+    }
+    if let Some(layout) = layout_block {
+        sections.push(layout);
     }
     sections.push(capabilities_block.to_owned());
     sections.push(format!("[User Task]\n{prompt}"));
@@ -2406,6 +2431,15 @@ pub fn with_runtime_capabilities_for_workspace(prompt: &str, workspace: Option<&
     with_runtime_capabilities_for_provider(prompt, workspace, None)
 }
 
+fn join_optional_repo_blocks(facts: Option<String>, layout: Option<String>) -> Option<String> {
+    match (facts, layout) {
+        (Some(f), Some(l)) => Some(format!("{f}\n\n{l}")),
+        (Some(f), None) => Some(f),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
+
 pub fn with_runtime_capabilities_for_provider(
     prompt: &str,
     workspace: Option<&Path>,
@@ -2415,25 +2449,33 @@ pub fn with_runtime_capabilities_for_provider(
     let lead = prompt.trim_start();
     let has_facts = lead.starts_with(LIVE_REPO_FACTS_HEADER)
         || find_standalone_line_marker(prompt, LIVE_REPO_FACTS_HEADER, 0).is_some();
+    let has_layout = lead.starts_with(WORKSPACE_LAYOUT_HEADER)
+        || find_standalone_line_marker(prompt, WORKSPACE_LAYOUT_HEADER, 0).is_some();
     let facts_block = if has_facts {
         None
     } else {
         workspace.and_then(render_live_repo_facts_block)
     };
+    let layout_block = if has_layout {
+        None
+    } else {
+        workspace.and_then(render_workspace_layout_block)
+    };
+    let repo_blocks = join_optional_repo_blocks(facts_block, layout_block);
 
     if lead.starts_with("[Loop Runtime Capabilities]")
         || find_standalone_line_marker(prompt, "[Loop Runtime Capabilities]", 0).is_some()
     {
-        if let Some(facts) = facts_block
+        if let Some(extra) = repo_blocks
             && let Some((cap_start, _)) =
                 find_standalone_line_marker(prompt, "[Loop Runtime Capabilities]", 0)
         {
             let head = prompt[..cap_start].trim_end();
             let tail = &prompt[cap_start..];
             return if head.is_empty() {
-                format!("{facts}\n\n{tail}")
+                format!("{extra}\n\n{tail}")
             } else {
-                format!("{head}\n\n{facts}\n\n{tail}")
+                format!("{head}\n\n{extra}\n\n{tail}")
             };
         }
         return prompt.to_owned();
@@ -2442,19 +2484,20 @@ pub fn with_runtime_capabilities_for_provider(
     if (lead.starts_with("[Loop Shared Memory")
         || lead.starts_with(MEMORY_INDEX_HEADER_PREFIX)
         || lead.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
-        || lead.starts_with(LIVE_REPO_FACTS_HEADER))
+        || lead.starts_with(LIVE_REPO_FACTS_HEADER)
+        || lead.starts_with(WORKSPACE_LAYOUT_HEADER))
         && let Some((line_start, _)) = find_standalone_line_marker(prompt, "[User Task]", 0)
     {
         let head = prompt[..line_start].trim_end();
         let tail = &prompt[line_start..];
-        return match facts_block {
-            Some(facts) => format!("{head}\n\n{facts}\n\n{capabilities_block}\n\n{tail}"),
+        return match repo_blocks {
+            Some(extra) => format!("{head}\n\n{extra}\n\n{capabilities_block}\n\n{tail}"),
             None => format!("{head}\n\n{capabilities_block}\n\n{tail}"),
         };
     }
 
-    match facts_block {
-        Some(facts) => format!("{facts}\n\n{capabilities_block}\n\n[User Task]\n{prompt}"),
+    match repo_blocks {
+        Some(extra) => format!("{extra}\n\n{capabilities_block}\n\n[User Task]\n{prompt}"),
         None => format!("{capabilities_block}\n\n[User Task]\n{prompt}"),
     }
 }
@@ -4386,6 +4429,7 @@ pub fn strip_injected_memory_prefix(prompt: &str) -> &str {
         || rest.starts_with(MEMORY_INDEX_HEADER_PREFIX)
         || rest.starts_with(ACTIVE_MEMORY_CAPSULE_PREFIX)
         || rest.starts_with(LIVE_REPO_FACTS_HEADER)
+        || rest.starts_with(WORKSPACE_LAYOUT_HEADER)
         || rest.starts_with("[Loop Runtime Capabilities]")
     {
         let after_cap = find_standalone_line_marker(rest, "[Loop Runtime Capabilities]", 0)
@@ -7363,8 +7407,10 @@ mod tests {
         assert!(pi_prompt.contains("codemode"));
 
         let agy_prompt = with_runtime_capabilities_for_provider("修复状态机", None, Some("agy"));
-        assert!(!agy_prompt.contains("inspect_artifact"));
+        assert!(!agy_prompt.contains("loop-pi-kit"));
         assert!(!agy_prompt.contains("codemode"));
+        assert!(agy_prompt.contains("loop_inspect_artifact"));
+        assert!(agy_prompt.contains("loop-job inspect"));
         assert!(agy_prompt.contains(".venv/bin/python"));
         assert!(agy_prompt.contains("cargo test --lib"));
 
@@ -7497,8 +7543,12 @@ mod tests {
         );
         assert!(composed.effective_prompt.contains("[FALSIFIED"));
         assert!(!composed.effective_prompt.contains("旧路由方案"));
-        // Provider=agy omits pi-only loop-pi-kit line!
-        assert!(!composed.effective_prompt.contains("inspect_artifact"));
+        // Provider=agy omits pi-only `inspect_artifact` / (`loop-pi-kit`) / codemode while advertising loop_inspect_artifact!
+        assert!(!composed.effective_prompt.contains("`inspect_artifact`"));
+        assert!(!composed.effective_prompt.contains("(`loop-pi-kit`)"));
+        assert!(!composed.effective_prompt.contains("（loop-pi-kit）"));
+        assert!(!composed.effective_prompt.contains("codemode"));
+        assert!(composed.effective_prompt.contains("loop_inspect_artifact"));
         let injected_overhead = composed
             .effective_prompt
             .chars()
@@ -8513,5 +8563,43 @@ mod tests {
             merge_markdown_stdin_json(&hub_mem, &serde_json::to_string(&reserved_wire).unwrap())
                 .expect_err("Auto.json must be rejected");
         assert!(reserved_err.contains("CAPSULE_LEDGER_ID_INVALID"));
+    }
+
+    #[test]
+    fn workspace_layout_injects_even_without_facts_md_and_strips_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem_root = tmp.path().join("memory");
+        let repo = tmp.path().join("orion-microfm");
+        fs::create_dir_all(repo.join("train-v04/orion_microfm")).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+        let composed = compose_capsule_prompt_v2(
+            &mem_root,
+            Some("orion-microfm"),
+            Some(&repo),
+            None,
+            false,
+            &[],
+            "对齐 v0.5 跨截面特征",
+            DEFAULT_PROMPT_MEMORY_CHARS,
+            Some("agy"),
+            false,
+        );
+        assert!(
+            composed.effective_prompt.contains(WORKSPACE_LAYOUT_HEADER),
+            "got: {}",
+            composed.effective_prompt
+        );
+        assert!(
+            composed
+                .effective_prompt
+                .contains("train-v04/ (orion_microfm/)"),
+            "got: {}",
+            composed.effective_prompt
+        );
+        assert_eq!(
+            strip_injected_memory_prefix(&composed.effective_prompt),
+            "对齐 v0.5 跨截面特征"
+        );
     }
 }

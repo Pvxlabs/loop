@@ -387,15 +387,27 @@ impl EngineConfig {
     /// `claude_env` overrides; `agy` and `pi` use their own variables so the
     /// providers never leak each other's credentials into a pane.
     pub fn tmux_env_for(&self, provider: &str) -> Vec<(String, String)> {
+        self.tmux_env_for_workspace(provider, None)
+    }
+
+    /// Provider-specific pane environment enriched with workspace `.venv/bin`,
+    /// `VIRTUAL_ENV`, and a validated `RUSTC_WRAPPER` fallback.
+    pub fn tmux_env_for_workspace(
+        &self,
+        provider: &str,
+        workspace: Option<&std::path::Path>,
+    ) -> Vec<(String, String)> {
         let home = std::env::var("HOME").unwrap_or_default();
-        let path = if provider == "pi" {
+        let base_path = if provider == "pi" {
             let live_pi = self.resolve_pi_bin_live();
             self.child_path_with_extra_bin(Some(&live_pi))
         } else {
             self.child_path()
         };
+        let venv_dir = workspace.and_then(resolve_workspace_venv);
+        let path = prepend_venv_to_path(&base_path, venv_dir.as_deref());
         let mut env = vec![
-            ("PATH".into(), path),
+            ("PATH".into(), path.clone()),
             ("HOME".into(), home),
             ("LANG".into(), "en_US.UTF-8".into()),
         ];
@@ -404,6 +416,23 @@ impl EngineConfig {
             "pi" => &self.pi_env,
             _ => &self.claude_env,
         };
+        if let Some(ref venv) = venv_dir
+            && !extra.iter().any(|(k, _)| k == "VIRTUAL_ENV")
+        {
+            env.push(("VIRTUAL_ENV".into(), venv.to_string_lossy().into_owned()));
+        }
+        let configured_wrapper = extra
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "RUSTC_WRAPPER")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("RUSTC_WRAPPER").ok());
+        if !extra.iter().any(|(k, _)| k == "RUSTC_WRAPPER")
+            && let Some(sanitized) =
+                sanitize_rustc_wrapper_for_path(configured_wrapper.as_deref(), &path)
+        {
+            env.push(("RUSTC_WRAPPER".into(), sanitized));
+        }
         env.extend(extra.iter().cloned());
         env
     }
@@ -450,6 +479,7 @@ impl EngineConfig {
         self.child_path_for_with_extra(&home, extra_bin)
     }
 
+    #[cfg(test)]
     fn child_path_for(&self, home: &std::path::Path) -> String {
         self.child_path_for_with_extra(home, None)
     }
@@ -742,11 +772,32 @@ fn which(name: &str, home: &std::path::Path) -> Option<PathBuf> {
     which_in(name, home, std::env::var_os("PATH"))
 }
 
+fn rustup_toolchain_bin_dirs(home: &std::path::Path) -> Vec<PathBuf> {
+    let root = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".rustup"));
+    let Ok(entries) = std::fs::read_dir(root.join("toolchains")) else {
+        return Vec::new();
+    };
+    let mut bins: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path().join("bin"))
+        .filter(|path| path.is_dir())
+        .collect();
+    bins.sort();
+    bins.reverse();
+    bins
+}
+
 /// Common user-space binary directories (Node/JS managers, Cargo, Antigravity)
 /// searched even under minimal `launchd` / `systemd` PATH environments.
 fn extra_user_bin_dirs(home: &std::path::Path) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        home.join(".local/bin"),
+    let mut dirs = vec![home.join(".local/bin")];
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(cargo_home).join("bin"));
+    }
+    dirs.extend([
         home.join(".cargo/bin"),
         home.join(".npm-global/bin"),
         home.join("Library/pnpm"),
@@ -759,9 +810,176 @@ fn extra_user_bin_dirs(home: &std::path::Path) -> Vec<PathBuf> {
         home.join(".fnm/current/bin"),
         home.join("Library/Application Support/fnm/aliases/default/bin"),
         home.join(".antigravity/bin"),
-    ];
+    ]);
     dirs.extend(nvm_bin_dirs(home));
+    dirs.extend(rustup_toolchain_bin_dirs(home));
     dirs
+}
+
+/// Locate an active Python `.venv` directory for `workspace` (checking the
+/// workspace itself, its enclosing Git root / main worktree root when inside a
+/// linked `.loop/worktrees/...` checkout, and up to 3 non-root parent dirs).
+pub fn resolve_workspace_venv(workspace: &std::path::Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !candidates.contains(&dir) {
+            candidates.push(dir);
+        }
+    };
+    push_unique(workspace.to_path_buf());
+    if let Some(git_root) = crate::engine::workspace_memory::enclosing_git_root(workspace) {
+        push_unique(git_root.clone());
+        if let Ok(worktrees) = crate::engine::repo_steward::list_git_worktrees(&git_root)
+            && let Some(main_wt) = worktrees.first()
+        {
+            push_unique(main_wt.path.clone());
+        }
+    }
+    let ws_str = workspace.to_string_lossy();
+    for marker in ["/.loop/worktrees/", "/.claude/worktrees/"] {
+        if let Some((prefix, _)) = ws_str.split_once(marker)
+            && !prefix.is_empty()
+        {
+            push_unique(PathBuf::from(prefix));
+        }
+    }
+    let mut cur = workspace.parent();
+    let mut depth = 0usize;
+    while let Some(parent) = cur {
+        let raw = parent.to_string_lossy();
+        if raw == "/" || crate::engine::workspace_memory::is_node_root(&raw) {
+            break;
+        }
+        push_unique(parent.to_path_buf());
+        depth += 1;
+        if depth >= 3 {
+            break;
+        }
+        cur = parent.parent();
+    }
+
+    for base in candidates {
+        let venv = base.join(".venv");
+        if executable(&venv.join("bin/python")) || executable(&venv.join("bin/python3")) {
+            return Some(venv);
+        }
+    }
+    None
+}
+
+/// Preferred Python executable inside a resolved `.venv` directory.
+pub fn workspace_venv_python(venv_dir: &std::path::Path) -> PathBuf {
+    let py = venv_dir.join("bin/python");
+    if executable(&py) {
+        py
+    } else {
+        venv_dir.join("bin/python3")
+    }
+}
+
+/// Prepend `<venv>/bin` to a `:`-separated `PATH` string without duplicates.
+pub fn prepend_venv_to_path(base_path: &str, venv_dir: Option<&std::path::Path>) -> String {
+    let Some(venv) = venv_dir else {
+        return base_path.to_owned();
+    };
+    let venv_bin = venv.join("bin").to_string_lossy().into_owned();
+    if venv_bin.is_empty() {
+        return base_path.to_owned();
+    }
+    let mut out = vec![venv_bin.clone()];
+    for entry in base_path.split(':').filter(|s| !s.is_empty()) {
+        if entry != venv_bin {
+            out.push(entry.to_owned());
+        }
+    }
+    out.join(":")
+}
+
+/// Validate an inherited `RUSTC_WRAPPER` (such as `sccache`) against `path`.
+/// Returns `Some("")` when `raw_wrapper` names a binary that cannot be executed
+/// in `path`, preventing non-interactive `cargo` invocations from failing hard.
+pub fn sanitize_rustc_wrapper_for_path(raw_wrapper: Option<&str>, path: &str) -> Option<String> {
+    let wrapper = raw_wrapper?.trim();
+    if wrapper.is_empty() {
+        return None;
+    }
+    let candidate = std::path::Path::new(wrapper);
+    let usable = if candidate.is_absolute() || wrapper.contains('/') {
+        executable(candidate)
+    } else {
+        std::env::split_paths(path)
+            .map(|dir| dir.join(wrapper))
+            .any(|p| executable(&p))
+    };
+    if usable { None } else { Some(String::new()) }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// Write a silent, idempotent `0600` `BASH_ENV` bootstrap script inside
+/// `prompt_dir` (`0700`) so non-interactive `bash -c` subshells reliably
+/// inherit `~/.cargo/bin`, `~/.local/bin`, workspace `.venv/bin`, and
+/// missing-wrapper protection.
+pub fn write_task_bashenv(
+    prompt_dir: &std::path::Path,
+    task_ref: &str,
+    venv_dir: Option<&std::path::Path>,
+) -> Result<PathBuf> {
+    let safe_ref: String = task_ref
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if safe_ref.is_empty() {
+        return Err("BASHENV_TASK_REF_INVALID".into());
+    }
+    fs::create_dir_all(prompt_dir).map_err(|_| "PROMPT_FILE_UNAVAILABLE")?;
+    let _ = fs::set_permissions(prompt_dir, fs::Permissions::from_mode(0o700));
+
+    let mut script = String::from(
+        "# Loop managed non-interactive bash bootstrap (silent, idempotent)\n\
+         _loop_prepend_path() {\n\
+           [ -n \"$1\" ] && [ -d \"$1\" ] || return 0\n\
+           case \":${PATH-}:\" in\n\
+             *\":$1:\"*) ;;\n\
+             *) PATH=\"$1${PATH:+:$PATH}\" ;;\n\
+           esac\n\
+         }\n\
+         [ -n \"${HOME-}\" ] && _loop_prepend_path \"$HOME/.cargo/bin\"\n\
+         [ -n \"${HOME-}\" ] && _loop_prepend_path \"$HOME/.local/bin\"\n",
+    );
+    if let Some(venv) = venv_dir {
+        let venv_str = venv.to_string_lossy();
+        let venv_bin = venv.join("bin");
+        let venv_bin_str = venv_bin.to_string_lossy();
+        script.push_str(&format!(
+            "_loop_prepend_path {}\n[ -z \"${{VIRTUAL_ENV-}}\" ] && export VIRTUAL_ENV={}\n",
+            shell_single_quote(&venv_bin_str),
+            shell_single_quote(&venv_str),
+        ));
+    }
+    script.push_str(
+        "unset -f _loop_prepend_path\n\
+         export PATH\n\
+         if [ -n \"${RUSTC_WRAPPER-}\" ] && ! command -v \"$RUSTC_WRAPPER\" >/dev/null 2>&1; then\n\
+           export RUSTC_WRAPPER=\"\"\n\
+         fi\n",
+    );
+
+    let path = prompt_dir.join(format!("{safe_ref}.bashenv"));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|_| "PROMPT_FILE_UNAVAILABLE")?;
+    file.write_all(script.as_bytes())
+        .map_err(|_| "PROMPT_FILE_UNAVAILABLE")?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(path)
 }
 
 fn which_in(
@@ -1140,5 +1358,59 @@ mod tests {
         assert!(mcp_http::McpHttpConfig::from_engine_config(&config).is_err());
         config.mcp_public_url = Some("https://bad\"quote.example.com".into());
         assert!(mcp_http::McpHttpConfig::from_engine_config(&config).is_err());
+    }
+
+    #[test]
+    fn workspace_venv_resolution_and_rustc_wrapper_guard_cover_linked_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("orion-microfm");
+        let worktree = main_repo.join(".loop/worktrees/tasks/tsk_abcdef012345");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let venv_py = main_repo.join(".venv/bin/python");
+        fake_binary(&venv_py);
+
+        let resolved = resolve_workspace_venv(&worktree).expect("main repo .venv found");
+        assert_eq!(resolved, main_repo.join(".venv"));
+        assert_eq!(workspace_venv_python(&resolved), venv_py);
+
+        let config = EngineConfig::for_tests(
+            tmp.path().join("engine.sqlite3"),
+            "abcdefghijklmnopqrstuvwxyz012345",
+            "claude".into(),
+            "agy".into(),
+        );
+        let env = config.tmux_env_for_workspace("agy", Some(&worktree));
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(
+            path.starts_with(&*main_repo.join(".venv/bin").to_string_lossy()),
+            "PATH must prepend workspace .venv/bin: {path}"
+        );
+        assert!(env.contains(&(
+            "VIRTUAL_ENV".into(),
+            main_repo.join(".venv").to_string_lossy().into_owned()
+        )));
+
+        assert_eq!(
+            sanitize_rustc_wrapper_for_path(Some("nonexistent_sccache_bin"), path),
+            Some(String::new())
+        );
+        let real_wrapper = tmp.path().join("bin/sccache");
+        fake_binary(&real_wrapper);
+        let path_with_wrapper = format!("{}:{path}", tmp.path().join("bin").display());
+        assert_eq!(
+            sanitize_rustc_wrapper_for_path(Some("sccache"), &path_with_wrapper),
+            None
+        );
+
+        let prompt_dir = tmp.path().join("prompts");
+        let bashenv = write_task_bashenv(&prompt_dir, "tsk_abcdef012345", Some(&resolved)).unwrap();
+        let body = std::fs::read_to_string(&bashenv).unwrap();
+        assert!(body.contains(".cargo/bin"));
+        assert!(body.contains(&*main_repo.join(".venv/bin").to_string_lossy()));
+        assert!(body.contains("RUSTC_WRAPPER"));
     }
 }

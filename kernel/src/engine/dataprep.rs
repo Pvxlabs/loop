@@ -2340,6 +2340,1151 @@ fn execute_pipeline_bg(
     );
 }
 
+mod artifact_inspector {
+    use crate::engine::{Result, projection};
+    use flate2::read::GzDecoder;
+    use rusqlite::{Connection, OpenFlags};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs::{self, File},
+        io::{Read, Seek, SeekFrom},
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    const MAX_JSON_PARSE_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_JSONL_PREFIX_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_DECOMPRESSED_SAMPLE_BYTES: usize = 256 * 1024;
+    const AUTO_SHA256_MAX_BYTES: u64 = 16 * 1024 * 1024;
+    const EXPLICIT_SHA256_MAX_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_SCHEMA_KEYS_PER_OBJECT: usize = 32;
+    const MAX_F32_SAMPLE_ELEMENTS: usize = 4096;
+
+    #[derive(Clone, Debug)]
+    pub struct ArtifactInspectOptions {
+        pub path: PathBuf,
+        pub cwd: Option<PathBuf>,
+        pub max_depth: usize,
+        pub sample_records: usize,
+        pub compute_sha256: Option<bool>,
+    }
+
+    impl Default for ArtifactInspectOptions {
+        fn default() -> Self {
+            Self {
+                path: PathBuf::new(),
+                cwd: None,
+                max_depth: 3,
+                sample_records: 5,
+                compute_sha256: None,
+            }
+        }
+    }
+
+    pub fn is_sensitive_artifact_path(path: &Path) -> bool {
+        for comp in path.components() {
+            let raw = comp.as_os_str().to_string_lossy();
+            let low = raw.to_ascii_lowercase();
+            if low == ".env"
+                || low.starts_with(".env.")
+                || low.ends_with(".env")
+                || low.ends_with(".pem")
+                || low.ends_with(".key")
+                || low.ends_with(".p12")
+                || low.ends_with(".pfx")
+                || low.starts_with("id_rsa")
+                || low.starts_with("id_ed25519")
+                || matches!(
+                    low.as_str(),
+                    "mcp-oauth.pin"
+                        | "engine-token"
+                        | "credentials.json"
+                        | "auth-profiles.json"
+                        | "authorized_keys"
+                        | "known_hosts"
+                )
+            {
+                return true;
+            }
+        }
+        let full_low = path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('\\', "/");
+        full_low.ends_with("/.git/config")
+            || full_low.contains("/.ssh/")
+            || full_low.contains("/.gnupg/")
+    }
+
+    fn resolve_target_path(raw: &Path, cwd: Option<&Path>) -> Result<PathBuf> {
+        if raw.as_os_str().is_empty() {
+            return Err("PATH_REQUIRED".into());
+        }
+        let raw_str = raw.to_string_lossy();
+        if raw_str.contains('\0') {
+            return Err("PATH_INVALID".into());
+        }
+        let joined = if let Some(rest) = raw_str.strip_prefix("~/") {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| "PATH_HOME_UNAVAILABLE".to_owned())?;
+            home.join(rest)
+        } else if raw.is_absolute() {
+            raw.to_path_buf()
+        } else if let Some(base) = cwd {
+            base.join(raw)
+        } else {
+            std::env::current_dir()
+                .map_err(|_| "CWD_UNAVAILABLE".to_owned())?
+                .join(raw)
+        };
+        Ok(joined)
+    }
+
+    pub fn inspect_artifact(opts: &ArtifactInspectOptions) -> Result<Value> {
+        let max_depth = opts.max_depth.clamp(1, 6);
+        let sample_records = opts.sample_records.clamp(1, 20);
+        let candidate = resolve_target_path(&opts.path, opts.cwd.as_deref())?;
+        if is_sensitive_artifact_path(&candidate) {
+            return Err("ARTIFACT_SENSITIVE_PATH_BLOCKED".into());
+        }
+        let meta = fs::metadata(&candidate).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => "ARTIFACT_NOT_FOUND".to_owned(),
+            std::io::ErrorKind::PermissionDenied => "ARTIFACT_PERMISSION_DENIED".to_owned(),
+            _ => format!("ARTIFACT_STAT_FAILED:{err}"),
+        })?;
+        let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if is_sensitive_artifact_path(&canonical) {
+            return Err("ARTIFACT_SENSITIVE_PATH_BLOCKED".into());
+        }
+
+        if meta.is_dir() {
+            return inspect_directory(&canonical, &meta);
+        }
+        if !meta.is_file() {
+            return Err("ARTIFACT_UNSUPPORTED_FILE_TYPE".into());
+        }
+
+        let size_bytes = meta.len();
+        let mode_octal = format!("{:04o}", meta.permissions().mode() & 0o7777);
+        let readonly = meta.permissions().readonly() || (meta.permissions().mode() & 0o222 == 0);
+        let (sha256, sha256_note) =
+            maybe_compute_sha256(&canonical, size_bytes, opts.compute_sha256)?;
+
+        let mut file = File::open(&canonical).map_err(|e| format!("ARTIFACT_OPEN_FAILED:{e}"))?;
+        let mut head = vec![0u8; (size_bytes.min(16_384)) as usize];
+        let head_n = file
+            .read(&mut head)
+            .map_err(|e| format!("ARTIFACT_READ_FAILED:{e}"))?;
+        head.truncate(head_n);
+
+        let file_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let lower_name = file_name.to_ascii_lowercase();
+
+        let detail = if is_zstd_magic(&head)
+            || lower_name.ends_with(".zst")
+            || lower_name.ends_with(".zstd")
+        {
+            inspect_zstd_file(&canonical, &lower_name, &head, max_depth, sample_records)
+        } else if head.starts_with(&[0x1F, 0x8B]) || lower_name.ends_with(".gz") {
+            inspect_gzip_file(&canonical, &lower_name, max_depth, sample_records)
+        } else if head.starts_with(b"SQLite format 3\0")
+            || lower_name.ends_with(".sqlite")
+            || lower_name.ends_with(".sqlite3")
+        {
+            inspect_sqlite_file(&canonical)
+        } else if (head.starts_with(b"PAR1") && size_bytes >= 12)
+            || lower_name.ends_with(".parquet")
+        {
+            inspect_parquet_file(&mut file, size_bytes, &head)
+        } else if lower_name.ends_with(".jsonl") || lower_name.ends_with(".ndjson") {
+            let prefix = read_prefix_bytes(&canonical, MAX_JSONL_PREFIX_BYTES)?;
+            inspect_jsonl_bytes(&prefix, size_bytes, max_depth, sample_records)
+        } else if lower_name.ends_with(".json") || looks_like_json_text(&head) {
+            inspect_json_file(&canonical, size_bytes, max_depth, sample_records)?
+        } else {
+            inspect_binary_or_text_file(&lower_name, size_bytes, &head)
+        };
+
+        let mut out = json!({
+            "schema_version": "1",
+            "path": canonical.to_string_lossy(),
+            "file_name": file_name,
+            "size_bytes": size_bytes,
+            "mode_octal": mode_octal,
+            "readonly": readonly,
+            "sha256": sha256,
+        });
+        if let Some(note) = sha256_note {
+            out["sha256_status"] = json!(note);
+        }
+        if let Some(detail_obj) = detail.as_object() {
+            let root = out.as_object_mut().expect("object literal");
+            for (k, v) in detail_obj {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn inspect_directory(dir: &Path, meta: &fs::Metadata) -> Result<Value> {
+        let entries = fs::read_dir(dir).map_err(|e| format!("ARTIFACT_READDIR_FAILED:{e}"))?;
+        let mut file_count = 0usize;
+        let mut subdir_count = 0usize;
+        let mut total_file_bytes = 0u64;
+        let mut by_ext: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut notable_files: Vec<String> = Vec::new();
+        let mut sample_entries: Vec<String> = Vec::new();
+
+        let mut names: Vec<(String, bool, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(emeta) = entry.metadata() else {
+                continue;
+            };
+            if emeta.is_dir() {
+                subdir_count += 1;
+                names.push((format!("{name}/"), true, 0));
+            } else if emeta.is_file() {
+                let len = emeta.len();
+                file_count += 1;
+                total_file_bytes = total_file_bytes.saturating_add(len);
+                let ext = compound_extension(&name);
+                let slot = by_ext.entry(ext).or_insert((0, 0));
+                slot.0 += 1;
+                slot.1 = slot.1.saturating_add(len);
+                let low = name.to_ascii_lowercase();
+                if low.contains("manifest")
+                    || low.contains("charter")
+                    || low.contains("stats")
+                    || low.contains("schema")
+                    || low == "pins.json"
+                {
+                    notable_files.push(name.clone());
+                }
+                names.push((name, false, len));
+            }
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        notable_files.sort();
+        notable_files.truncate(16);
+        for (n, _, _) in names.into_iter().take(16) {
+            sample_entries.push(n);
+        }
+        let ext_summary: Vec<Value> = by_ext
+            .into_iter()
+            .map(|(ext, (count, bytes))| json!({"ext": ext, "count": count, "total_bytes": bytes}))
+            .collect();
+        Ok(json!({
+            "schema_version": "1",
+            "path": dir.to_string_lossy(),
+            "format": "directory",
+            "mode_octal": format!("{:04o}", meta.permissions().mode() & 0o7777),
+            "file_count": file_count,
+            "subdir_count": subdir_count,
+            "total_file_bytes": total_file_bytes,
+            "by_extension": ext_summary,
+            "notable_files": notable_files,
+            "sample_entries": sample_entries,
+        }))
+    }
+
+    fn compound_extension(name: &str) -> String {
+        let lower = name.to_ascii_lowercase();
+        for suffix in [
+            ".f32.zst",
+            ".json.zst",
+            ".jsonl.zst",
+            ".json.gz",
+            ".jsonl.gz",
+            ".tar.gz",
+        ] {
+            if lower.ends_with(suffix) {
+                return suffix.to_owned();
+            }
+        }
+        Path::new(&lower)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_else(|| "(no_ext)".to_owned())
+    }
+
+    fn maybe_compute_sha256(
+        path: &Path,
+        size_bytes: u64,
+        requested: Option<bool>,
+    ) -> Result<(Value, Option<&'static str>)> {
+        let should_hash = match requested {
+            Some(false) => return Ok((Value::Null, Some("disabled"))),
+            Some(true) => {
+                if size_bytes > EXPLICIT_SHA256_MAX_BYTES {
+                    return Ok((Value::Null, Some("skipped_exceeds_256mib")));
+                }
+                true
+            }
+            None => {
+                if size_bytes > AUTO_SHA256_MAX_BYTES {
+                    return Ok((Value::Null, Some("skipped_exceeds_16mib")));
+                }
+                true
+            }
+        };
+        if !should_hash {
+            return Ok((Value::Null, None));
+        }
+        let mut file = File::open(path).map_err(|e| format!("ARTIFACT_OPEN_FAILED:{e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("ARTIFACT_HASH_READ_FAILED:{e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let hex: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok((json!(hex), None))
+    }
+
+    fn read_prefix_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+        let file = File::open(path).map_err(|e| format!("ARTIFACT_OPEN_FAILED:{e}"))?;
+        let mut buf = Vec::new();
+        file.take(max_bytes as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("ARTIFACT_READ_FAILED:{e}"))?;
+        Ok(buf)
+    }
+
+    fn looks_like_json_text(head: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(head) else {
+            let trimmed = head
+                .iter()
+                .copied()
+                .skip_while(|b| b.is_ascii_whitespace())
+                .next();
+            return matches!(trimmed, Some(b'{') | Some(b'['));
+        };
+        let t = text.trim_start_matches('\u{feff}').trim_start();
+        t.starts_with('{') || t.starts_with('[')
+    }
+
+    fn inspect_json_file(
+        path: &Path,
+        size_bytes: u64,
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Result<Value> {
+        if size_bytes > MAX_JSON_PARSE_BYTES {
+            let prefix = read_prefix_bytes(path, MAX_DECOMPRESSED_SAMPLE_BYTES)?;
+            let preview = String::from_utf8_lossy(&prefix);
+            let clean = projection::redact(&preview.chars().take(240).collect::<String>());
+            return Ok(json!({
+                "format": "json",
+                "parsed_full": false,
+                "note": "JSON exceeds 8 MiB full-parse cap; showing head preview.",
+                "head_preview": clean,
+            }));
+        }
+        let bytes = fs::read(path).map_err(|e| format!("ARTIFACT_READ_FAILED:{e}"))?;
+        inspect_json_bytes(&bytes, max_depth, sample_records)
+    }
+
+    fn inspect_json_bytes(bytes: &[u8], max_depth: usize, sample_records: usize) -> Result<Value> {
+        let parsed: Value = match serde_json::from_slice(bytes) {
+            Ok(val) => val,
+            Err(err) => {
+                // Fall back to JSONL check if file actually contains newline-delimited JSON objects.
+                let jsonl =
+                    inspect_jsonl_bytes(bytes, bytes.len() as u64, max_depth, sample_records);
+                if jsonl["sampled_records"].as_u64().unwrap_or(0) >= 2 {
+                    return Ok(jsonl);
+                }
+                return Ok(json!({
+                    "format": "json_invalid",
+                    "parse_error": err.to_string(),
+                }));
+            }
+        };
+        let mut embedded_checksums = Vec::new();
+        collect_embedded_checksum_fields(&parsed, "", 0, &mut embedded_checksums);
+        let root_type = json_type_name(&parsed);
+        let entry_count = match &parsed {
+            Value::Object(map) => Some(map.len()),
+            Value::Array(arr) => Some(arr.len()),
+            _ => None,
+        };
+        let homogeneous_map = detect_homogeneous_object_map(&parsed, max_depth, sample_records);
+        let schema = summarize_json_schema(&parsed, 0, max_depth, sample_records);
+
+        let mut out = json!({
+            "format": "json",
+            "parsed_full": true,
+            "root_type": root_type,
+            "entry_count": entry_count,
+            "schema": schema,
+        });
+        if let Some(map_info) = homogeneous_map {
+            out["homogeneous_map_of_objects"] = map_info;
+        }
+        if !embedded_checksums.is_empty() {
+            out["embedded_checksum_fields"] = json!(embedded_checksums);
+            out["canonical_hash_hint"] = json!(
+                "Document embeds self-referential checksum field(s); verify against the canonical serializer (excluding self-hash field) instead of raw file SHA-256."
+            );
+        }
+        Ok(out)
+    }
+
+    fn is_checksum_field_name(key: &str) -> bool {
+        let low = key.to_ascii_lowercase();
+        low == "sha256"
+            || low == "checksum"
+            || low == "digest"
+            || low == "content_hash"
+            || low.ends_with("_sha256")
+            || low.ends_with("_hash")
+            || low.ends_with("_checksum")
+    }
+
+    fn collect_embedded_checksum_fields(
+        val: &Value,
+        prefix: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        if depth > 2 || out.len() >= 12 {
+            return;
+        }
+        if let Value::Object(map) = val {
+            for (k, v) in map {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if is_checksum_field_name(k)
+                    && v.as_str().is_some_and(|s| {
+                        s.len() >= 16 && s.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+                    })
+                {
+                    out.push(path.clone());
+                }
+                if depth < 2 && v.is_object() {
+                    collect_embedded_checksum_fields(v, &path, depth + 1, out);
+                }
+            }
+        }
+    }
+
+    /// Detect top-level dictionaries shaped like `{"BTCUSDT": {...}, "ALGOUSDT": {...}}`
+    /// so agents never confuse dict keys with list indices.
+    fn detect_homogeneous_object_map(
+        val: &Value,
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Option<Value> {
+        let Value::Object(map) = val else {
+            return None;
+        };
+        if map.len() < 3 {
+            return None;
+        }
+        if !map.values().take(16).all(Value::is_object) {
+            return None;
+        }
+        let first_keys: BTreeSet<&str> = map
+            .values()
+            .next()
+            .and_then(Value::as_object)
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        if first_keys.is_empty() {
+            return None;
+        }
+        let matching = map
+            .values()
+            .take(12)
+            .filter_map(Value::as_object)
+            .filter(|o| {
+                let overlap = o.keys().filter(|k| first_keys.contains(k.as_str())).count();
+                overlap * 2 >= first_keys.len().max(1)
+            })
+            .count();
+        if matching < 3 {
+            return None;
+        }
+        let sample_keys: Vec<String> = map.keys().take(10).cloned().collect();
+        let sample_objs: Vec<&Value> = map.values().take(sample_records).collect();
+        let value_schema = merge_object_records_schema(&sample_objs, 1, max_depth, sample_records);
+        Some(json!({
+            "is_homogeneous_dict": true,
+            "key_count": map.len(),
+            "sample_keys": sample_keys,
+            "value_object_schema": value_schema,
+            "access_hint": "Root is a dict mapping key -> object (iterate via .items() / .values(), NOT integer list indexing)."
+        }))
+    }
+
+    fn json_type_name(val: &Value) -> &'static str {
+        match val {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Number(n) => {
+                if n.is_i64() || n.is_u64() {
+                    "int"
+                } else {
+                    "float"
+                }
+            }
+            Value::String(_) => "str",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    fn scalar_sample_preview(val: &Value) -> Option<Value> {
+        match val {
+            Value::Null => Some(Value::Null),
+            Value::Bool(b) => Some(json!(b)),
+            Value::Number(n) => Some(Value::Number(n.clone())),
+            Value::String(s) => {
+                let redacted = projection::redact(s);
+                let clipped: String = redacted.chars().take(64).collect();
+                let out = if redacted.chars().count() > 64 {
+                    format!("{clipped}…")
+                } else {
+                    clipped
+                };
+                Some(json!(out))
+            }
+            _ => None,
+        }
+    }
+
+    fn summarize_json_schema(
+        val: &Value,
+        depth: usize,
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Value {
+        match val {
+            Value::Object(map) => {
+                if depth >= max_depth {
+                    let keys: Vec<&String> = map.keys().take(12).collect();
+                    return json!({
+                        "type": "object",
+                        "key_count": map.len(),
+                        "sample_keys": keys,
+                    });
+                }
+                let mut fields = serde_json::Map::new();
+                for (k, v) in map.iter().take(MAX_SCHEMA_KEYS_PER_OBJECT) {
+                    fields.insert(
+                        k.clone(),
+                        summarize_json_schema(v, depth + 1, max_depth, sample_records),
+                    );
+                }
+                let mut out = json!({
+                    "type": "object",
+                    "key_count": map.len(),
+                    "fields": Value::Object(fields),
+                });
+                if map.len() > MAX_SCHEMA_KEYS_PER_OBJECT {
+                    out["omitted_keys"] = json!(map.len() - MAX_SCHEMA_KEYS_PER_OBJECT);
+                }
+                out
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    return json!({"type": "array", "length": 0, "element_types": []});
+                }
+                let mut elem_types = BTreeSet::new();
+                for item in arr.iter().take(sample_records * 4) {
+                    elem_types.insert(json_type_name(item));
+                }
+                let types_vec: Vec<&str> = elem_types.into_iter().collect();
+                if depth >= max_depth {
+                    return json!({
+                        "type": "array",
+                        "length": arr.len(),
+                        "element_types": types_vec,
+                    });
+                }
+                let obj_items: Vec<&Value> = arr
+                    .iter()
+                    .filter(|v| v.is_object())
+                    .take(sample_records)
+                    .collect();
+                if !obj_items.is_empty() {
+                    let merged = merge_object_records_schema(
+                        &obj_items,
+                        depth + 1,
+                        max_depth,
+                        sample_records,
+                    );
+                    return json!({
+                        "type": "array",
+                        "length": arr.len(),
+                        "element_types": types_vec,
+                        "element_object_schema": merged,
+                    });
+                }
+                let first_preview =
+                    summarize_json_schema(&arr[0], depth + 1, max_depth, sample_records);
+                json!({
+                    "type": "array",
+                    "length": arr.len(),
+                    "element_types": types_vec,
+                    "first_element": first_preview,
+                })
+            }
+            scalar => {
+                let mut obj = json!({"type": json_type_name(scalar)});
+                if let Some(sample) = scalar_sample_preview(scalar) {
+                    obj["sample"] = sample;
+                }
+                obj
+            }
+        }
+    }
+
+    fn merge_object_records_schema(
+        records: &[&Value],
+        depth: usize,
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Value {
+        let mut field_types: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
+        let mut field_presence: BTreeMap<String, usize> = BTreeMap::new();
+        let mut first_non_null: BTreeMap<String, &Value> = BTreeMap::new();
+        for rec in records {
+            if let Value::Object(map) = rec {
+                for (k, v) in map {
+                    *field_presence.entry(k.clone()).or_insert(0) += 1;
+                    field_types
+                        .entry(k.clone())
+                        .or_default()
+                        .insert(json_type_name(v));
+                    if !v.is_null() {
+                        first_non_null.entry(k.clone()).or_insert(v);
+                    }
+                }
+            }
+        }
+        let mut fields = serde_json::Map::new();
+        for (k, types) in field_types.iter().take(MAX_SCHEMA_KEYS_PER_OBJECT) {
+            let types_vec: Vec<&str> = types.iter().copied().collect();
+            let present = field_presence.get(k).copied().unwrap_or(0);
+            let mut entry = json!({
+                "types": types_vec,
+                "present_in_samples": format!("{present}/{}", records.len()),
+            });
+            if depth < max_depth
+                && let Some(sample_val) = first_non_null.get(k)
+            {
+                if sample_val.is_object() || sample_val.is_array() {
+                    entry["nested"] =
+                        summarize_json_schema(sample_val, depth + 1, max_depth, sample_records);
+                } else if let Some(prev) = scalar_sample_preview(sample_val) {
+                    entry["sample"] = prev;
+                }
+            }
+            fields.insert(k.clone(), entry);
+        }
+        json!({
+            "sampled_objects": records.len(),
+            "total_distinct_keys": field_types.len(),
+            "fields": Value::Object(fields),
+        })
+    }
+
+    fn inspect_jsonl_bytes(
+        prefix: &[u8],
+        total_size_bytes: u64,
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Value {
+        let text = String::from_utf8_lossy(prefix);
+        let truncated_prefix = (prefix.len() as u64) < total_size_bytes;
+        let lines_iter: Vec<&str> = if truncated_prefix {
+            let mut v: Vec<&str> = text.split('\n').collect();
+            v.pop(); // drop potentially partial trailing line
+            v
+        } else {
+            text.lines().collect()
+        };
+
+        let mut parsed_vals: Vec<Value> = Vec::new();
+        let mut parse_errors = 0usize;
+        let mut non_empty_seen = 0usize;
+        for raw in lines_iter {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            non_empty_seen += 1;
+            if parsed_vals.len() < sample_records {
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => parsed_vals.push(v),
+                    Err(_) => parse_errors += 1,
+                }
+            }
+        }
+        let obj_refs: Vec<&Value> = parsed_vals.iter().filter(|v| v.is_object()).collect();
+        let record_schema = if !obj_refs.is_empty() {
+            merge_object_records_schema(&obj_refs, 1, max_depth, sample_records)
+        } else if let Some(first) = parsed_vals.first() {
+            summarize_json_schema(first, 1, max_depth, sample_records)
+        } else {
+            Value::Null
+        };
+        let first_keys: Vec<String> = parsed_vals
+            .first()
+            .and_then(Value::as_object)
+            .map(|m| m.keys().take(32).cloned().collect())
+            .unwrap_or_default();
+        json!({
+            "format": "jsonl",
+            "lines_in_prefix": non_empty_seen,
+            "prefix_truncated": truncated_prefix,
+            "sampled_records": parsed_vals.len(),
+            "parse_errors_in_sample": parse_errors,
+            "first_record_keys": first_keys,
+            "record_schema": record_schema,
+        })
+    }
+
+    fn is_zstd_magic(head: &[u8]) -> bool {
+        if head.len() < 4 {
+            return false;
+        }
+        let magic = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        magic == 0xFD2F_B528 || (0x184D_2A50..=0x184D_2A5F).contains(&magic)
+    }
+
+    /// Pure-Rust RFC 8878 Zstandard frame header parser (zero external crate).
+    pub fn parse_zstd_frame_header(head: &[u8]) -> Option<Value> {
+        if head.len() < 5 {
+            return None;
+        }
+        let magic = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+            if head.len() < 8 {
+                return None;
+            }
+            let skip_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+            return Some(json!({
+                "magic_hex": format!("0x{magic:08x}"),
+                "frame_type": "skippable",
+                "skippable_payload_bytes": skip_len,
+            }));
+        }
+        if magic != 0xFD2F_B528 {
+            return None;
+        }
+        let fhd = head[4];
+        let fcs_flag = (fhd >> 6) & 0b11;
+        let single_segment = ((fhd >> 5) & 0b1) != 0;
+        let content_checksum = ((fhd >> 2) & 0b1) != 0;
+        let dict_id_flag = fhd & 0b11;
+
+        let mut pos = 5usize;
+        let window_size_bytes: Option<u64> = if !single_segment {
+            let wd = *head.get(pos)?;
+            pos += 1;
+            let exponent = u32::from(wd >> 3);
+            let mantissa = u64::from(wd & 0b111);
+            let base = 1u64.checked_shl(10 + exponent)?;
+            let add = (base / 8).saturating_mul(mantissa);
+            Some(base.saturating_add(add))
+        } else {
+            None
+        };
+
+        let dict_bytes = match dict_id_flag {
+            0 => 0usize,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let dictionary_id: Option<u32> = if dict_bytes > 0 {
+            let slice = head.get(pos..pos + dict_bytes)?;
+            pos += dict_bytes;
+            let mut raw = [0u8; 4];
+            raw[..dict_bytes].copy_from_slice(slice);
+            Some(u32::from_le_bytes(raw))
+        } else {
+            None
+        };
+
+        let fcs_bytes = match (fcs_flag, single_segment) {
+            (0, true) => 1usize,
+            (0, false) => 0,
+            (1, _) => 2,
+            (2, _) => 4,
+            _ => 8,
+        };
+        let frame_content_size: Option<u64> = if fcs_bytes > 0 {
+            let slice = head.get(pos..pos + fcs_bytes)?;
+            let mut raw = [0u8; 8];
+            raw[..fcs_bytes].copy_from_slice(slice);
+            let val = u64::from_le_bytes(raw);
+            Some(if fcs_bytes == 2 { val + 256 } else { val })
+        } else {
+            None
+        };
+
+        Some(json!({
+            "magic_hex": "0xfd2fb528",
+            "frame_type": "zstd",
+            "single_segment": single_segment,
+            "content_checksum": content_checksum,
+            "dictionary_id": dictionary_id,
+            "window_size_bytes": window_size_bytes,
+            "uncompressed_frame_content_size": frame_content_size,
+        }))
+    }
+
+    fn stream_zstd_prefix(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut child = Command::new("zstd")
+            .args(["-dc", "-q", "--"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        (!buf.is_empty()).then_some(buf)
+    }
+
+    fn inspect_zstd_file(
+        path: &Path,
+        lower_name: &str,
+        head: &[u8],
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Value {
+        let header = parse_zstd_frame_header(head);
+        let inner_name = lower_name
+            .strip_suffix(".zst")
+            .or_else(|| lower_name.strip_suffix(".zstd"))
+            .unwrap_or(lower_name);
+        let mut out = json!({
+            "format": "zstd",
+            "inner_name": inner_name,
+            "zstd_frame_header": header,
+        });
+        if inner_name.ends_with(".f32")
+            && let Some(fcs) = out
+                .pointer("/zstd_frame_header/uncompressed_frame_content_size")
+                .and_then(Value::as_u64)
+        {
+            out["uncompressed_f32_elements"] = json!(fcs / 4);
+            out["uncompressed_f32_remainder_bytes"] = json!(fcs % 4);
+            out["avx2_8ch_frames"] = json!((fcs % 32 == 0).then_some(fcs / 32));
+        }
+        if let Some(sample) = stream_zstd_prefix(path, MAX_DECOMPRESSED_SAMPLE_BYTES) {
+            out["decompressed_sample_bytes"] = json!(sample.len());
+            out["inner_preview"] =
+                inspect_decompressed_inner(inner_name, &sample, max_depth, sample_records);
+        }
+        out
+    }
+
+    fn inspect_gzip_file(
+        path: &Path,
+        lower_name: &str,
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Value {
+        let inner_name = lower_name.strip_suffix(".gz").unwrap_or(lower_name);
+        let mut sample = Vec::new();
+        if let Ok(file) = File::open(path) {
+            let decoder = GzDecoder::new(file);
+            let _ = decoder
+                .take(MAX_DECOMPRESSED_SAMPLE_BYTES as u64)
+                .read_to_end(&mut sample);
+        }
+        let inner = if sample.is_empty() {
+            Value::Null
+        } else {
+            inspect_decompressed_inner(inner_name, &sample, max_depth, sample_records)
+        };
+        json!({
+            "format": "gzip",
+            "inner_name": inner_name,
+            "decompressed_sample_bytes": sample.len(),
+            "inner_preview": inner,
+        })
+    }
+
+    fn inspect_decompressed_inner(
+        inner_name: &str,
+        sample: &[u8],
+        max_depth: usize,
+        sample_records: usize,
+    ) -> Value {
+        if inner_name.ends_with(".jsonl") || inner_name.ends_with(".ndjson") {
+            return inspect_jsonl_bytes(
+                sample,
+                (sample.len() + 1) as u64,
+                max_depth,
+                sample_records,
+            );
+        }
+        if inner_name.ends_with(".json") || looks_like_json_text(sample) {
+            if let Ok(parsed) = inspect_json_bytes(sample, max_depth, sample_records)
+                && parsed["format"] == "json"
+            {
+                return parsed;
+            }
+            let jsonl =
+                inspect_jsonl_bytes(sample, (sample.len() + 1) as u64, max_depth, sample_records);
+            if jsonl["sampled_records"].as_u64().unwrap_or(0) >= 1 {
+                return jsonl;
+            }
+        }
+        if inner_name.ends_with(".f32") {
+            return json!({
+                "inner_format": "raw_f32_le",
+                "sampled_f32_stats": sample_f32_stats(sample),
+            });
+        }
+        inspect_binary_or_text_file(inner_name, sample.len() as u64, sample)
+    }
+
+    fn inspect_sqlite_file(path: &Path) -> Value {
+        let Ok(conn) = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return json!({"format": "sqlite3", "error": "SQLITE_OPEN_FAILED"});
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(200));
+        let mut tables = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 32",
+        )
+            && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (tname, ttype) in rows.flatten() {
+                let escaped = tname.replace('"', "\"\"");
+                let mut cols = Vec::new();
+                if let Ok(mut cstmt) = conn.prepare(&format!("PRAGMA table_info(\"{escaped}\")"))
+                    && let Ok(crows) = cstmt.query_map([], |cr| {
+                        Ok(json!({
+                            "name": cr.get::<_, String>(1)?,
+                            "type": cr.get::<_, String>(2)?,
+                            "notnull": cr.get::<_, i64>(3)? != 0,
+                            "pk": cr.get::<_, i64>(5)? != 0,
+                        }))
+                    })
+                {
+                    for col in crows.flatten() {
+                        cols.push(col);
+                    }
+                }
+                tables.push(json!({
+                    "name": tname,
+                    "kind": ttype,
+                    "columns": cols,
+                }));
+            }
+        }
+        json!({
+            "format": "sqlite3",
+            "table_count": tables.len(),
+            "tables": tables,
+        })
+    }
+
+    fn inspect_parquet_file(file: &mut File, size_bytes: u64, head: &[u8]) -> Value {
+        let head_magic_ok = head.starts_with(b"PAR1");
+        let mut tail = [0u8; 8];
+        let tail_ok = size_bytes >= 12
+            && file.seek(SeekFrom::End(-8)).is_ok()
+            && file.read_exact(&mut tail).is_ok();
+        let footer_magic_ok = tail_ok && &tail[4..8] == b"PAR1";
+        let footer_len =
+            footer_magic_ok.then(|| u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+        json!({
+            "format": "parquet",
+            "head_magic_par1": head_magic_ok,
+            "footer_magic_par1": footer_magic_ok,
+            "sealed_ok": head_magic_ok && footer_magic_ok,
+            "footer_metadata_bytes": footer_len,
+        })
+    }
+
+    fn sample_f32_stats(bytes: &[u8]) -> Value {
+        let count = (bytes.len() / 4).min(MAX_F32_SAMPLE_ELEMENTS);
+        let mut nan_count = 0usize;
+        let mut inf_count = 0usize;
+        let mut finite_count = 0usize;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for chunk in bytes.chunks_exact(4).take(count) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if v.is_nan() {
+                nan_count += 1;
+            } else if v.is_infinite() {
+                inf_count += 1;
+            } else {
+                finite_count += 1;
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+        }
+        json!({
+            "sampled_elements": count,
+            "finite_count": finite_count,
+            "nan_count": nan_count,
+            "inf_count": inf_count,
+            "min": (finite_count > 0).then_some(min_v),
+            "max": (finite_count > 0).then_some(max_v),
+        })
+    }
+
+    fn inspect_binary_or_text_file(lower_name: &str, size_bytes: u64, head: &[u8]) -> Value {
+        let is_orion_socket = [".omfm", ".oslow", ".ohd", ".osig", ".film", ".f32"]
+            .iter()
+            .any(|ext| lower_name.ends_with(ext));
+        if !is_orion_socket && let Ok(text) = std::str::from_utf8(head) {
+            let sample_lines: Vec<String> = text
+                .lines()
+                .take(6)
+                .map(|l| {
+                    let redacted = projection::redact(l);
+                    redacted.chars().take(120).collect()
+                })
+                .collect();
+            return json!({
+                "format": "text",
+                "head_lines": sample_lines,
+            });
+        }
+
+        let ascii_magic: Option<String> = head.get(..8).and_then(|slice| {
+            let prefix: Vec<u8> = slice
+                .iter()
+                .copied()
+                .take_while(|b| b.is_ascii_graphic() || *b == b' ')
+                .collect();
+            (prefix.len() >= 4).then(|| String::from_utf8_lossy(&prefix).into_owned())
+        });
+        let header_u32_le: Vec<u32> = head
+            .chunks_exact(4)
+            .take(8)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let head_hex: String = head
+            .iter()
+            .take(32)
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut out = json!({
+            "format": if is_orion_socket { "orion_binary" } else { "binary" },
+            "ascii_magic": ascii_magic,
+            "head_hex_32": head_hex,
+            "header_u32_le": header_u32_le,
+            "multiple_of_4_bytes": size_bytes % 4 == 0,
+            "multiple_of_32_avx2_bytes": size_bytes % 32 == 0,
+        });
+        if lower_name.ends_with(".f32") || is_orion_socket {
+            out["total_f32_if_raw"] = json!((size_bytes % 4 == 0).then_some(size_bytes / 4));
+            out["avx2_8ch_frames_if_raw"] =
+                json!((size_bytes % 32 == 0).then_some(size_bytes / 32));
+            out["sampled_f32_stats"] = sample_f32_stats(head);
+        }
+        out
+    }
+    pub fn inspect_artifact_from_args(arguments: &Value) -> Result<Value> {
+        let raw_path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "PATH_REQUIRED".to_owned())?;
+        let cwd = match arguments.get("cwd") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| PathBuf::from(t))
+            }
+            Some(_) => return Err("CWD_INVALID".into()),
+        };
+        let max_depth = match arguments.get("max_depth") {
+            None | Some(Value::Null) => 3usize,
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| "MAX_DEPTH_INVALID".to_owned())?;
+                if !(1..=6).contains(&n) {
+                    return Err("MAX_DEPTH_INVALID".into());
+                }
+                n as usize
+            }
+        };
+        let sample_records = match arguments.get("sample_records") {
+            None | Some(Value::Null) => 5usize,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| "SAMPLE_RECORDS_INVALID".to_owned())?;
+                if !(1..=20).contains(&n) {
+                    return Err("SAMPLE_RECORDS_INVALID".into());
+                }
+                n as usize
+            }
+        };
+        let compute_sha256 = match arguments.get("compute_sha256") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => return Err("COMPUTE_SHA256_INVALID".into()),
+        };
+        inspect_artifact(&ArtifactInspectOptions {
+            path: PathBuf::from(raw_path),
+            cwd,
+            max_depth,
+            sample_records,
+            compute_sha256,
+        })
+    }
+}
+
+pub use artifact_inspector::{
+    ArtifactInspectOptions, inspect_artifact, inspect_artifact_from_args,
+    is_sensitive_artifact_path, parse_zstd_frame_header,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3770,5 +4915,158 @@ mod tests {
                 "case {label:?} must never overwrite previous valid manifest.json"
             );
         }
+    }
+
+    #[test]
+    fn inspect_artifact_covers_json_charter_zstd_sqlite_parquet_f32_dir_and_blocks_secrets() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. JSON with embedded self-referential `charter_sha256` & homogeneous dict-of-objects.
+        let charter_path = dir.path().join("SPLIT_CHARTER_v0.5_early.json");
+        fs::write(
+            &charter_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": "v0.5_early",
+                "charter_sha256": "6820360ec319abbedca2d5b937bf4f590e19845927e323503656b46a73f02d10",
+                "unseen_12": ["BTC", "ETH"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&charter_path, fs::Permissions::from_mode(0o444)).unwrap();
+        let charter_info = inspect_artifact(&ArtifactInspectOptions {
+            path: charter_path.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(charter_info["format"], "json");
+        assert_eq!(charter_info["root_type"], "object");
+        assert_eq!(charter_info["readonly"], true);
+        assert_eq!(charter_info["mode_octal"], "0444");
+        assert_eq!(
+            charter_info["embedded_checksum_fields"],
+            serde_json::json!(["charter_sha256"])
+        );
+        assert!(charter_info["canonical_hash_hint"].is_string());
+        assert!(charter_info["schema"]["fields"]["unseen_12"].is_object());
+
+        let instruments_path = dir.path().join("instruments.json");
+        fs::write(
+            &instruments_path,
+            serde_json::to_vec(&serde_json::json!({
+                "BTCUSDT": {"tick": 0.1, "sector": "major"},
+                "ETHUSDT": {"tick": 0.01, "sector": "major"},
+                "ALGOUSDT": {"tick": 0.0001, "sector": "alt"},
+                "SOLUSDT": {"tick": 0.01, "sector": "l1"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let inst_info = inspect_artifact(&ArtifactInspectOptions {
+            path: instruments_path,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            inst_info["homogeneous_map_of_objects"]["is_homogeneous_dict"],
+            true
+        );
+        assert_eq!(inst_info["homogeneous_map_of_objects"]["key_count"], 4);
+
+        // 2. RFC 8878 Zstandard frame header for `xsec8.f32.zst` (single_segment=1, FCS=4 bytes -> 128 bytes = 32 f32 = 4x8 frames).
+        let zst_path = dir.path().join("xsec8.f32.zst");
+        let mut zst_bytes = vec![0x28, 0xB5, 0x2F, 0xFD, 0b1010_0100]; // fcs_flag=2 (4B), single_segment=1, checksum=1
+        zst_bytes.extend_from_slice(&128u32.to_le_bytes());
+        zst_bytes.extend_from_slice(&[0u8; 8]);
+        fs::write(&zst_path, &zst_bytes).unwrap();
+        let zst_info = inspect_artifact(&ArtifactInspectOptions {
+            path: zst_path,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(zst_info["format"], "zstd");
+        assert_eq!(
+            zst_info["zstd_frame_header"]["uncompressed_frame_content_size"],
+            128
+        );
+        assert_eq!(zst_info["uncompressed_f32_elements"], 32);
+        assert_eq!(zst_info["avx2_8ch_frames"], 4);
+
+        // 3. Gzip JSONL inspection.
+        let gz_path = dir.path().join("events.jsonl.gz");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"{\"ts\":1,\"px\":100.5}\n{\"ts\":2,\"px\":101.0,\"flag\":true}\n")
+            .unwrap();
+        fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+        let gz_info = inspect_artifact(&ArtifactInspectOptions {
+            path: gz_path,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(gz_info["format"], "gzip");
+        assert_eq!(gz_info["inner_preview"]["format"], "jsonl");
+        assert_eq!(gz_info["inner_preview"]["sampled_records"], 2);
+
+        // 4. SQLite read-only schema inspection.
+        let db_path = dir.path().join("sample.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE task_jobs (job_ref TEXT PRIMARY KEY, name TEXT NOT NULL, exit_code INTEGER);")
+                .unwrap();
+        }
+        let db_info = inspect_artifact(&ArtifactInspectOptions {
+            path: db_path,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(db_info["format"], "sqlite3");
+        assert_eq!(db_info["tables"][0]["name"], "task_jobs");
+
+        // 5. Parquet magic + footer verification.
+        let pq_path = dir.path().join("shard.parquet");
+        let mut pq = b"PAR1".to_vec();
+        pq.extend_from_slice(&[0u8; 24]);
+        pq.extend_from_slice(&24u32.to_le_bytes());
+        pq.extend_from_slice(b"PAR1");
+        fs::write(&pq_path, &pq).unwrap();
+        let pq_info = inspect_artifact(&ArtifactInspectOptions {
+            path: pq_path,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(pq_info["format"], "parquet");
+        assert_eq!(pq_info["sealed_ok"], true);
+        assert_eq!(pq_info["footer_metadata_bytes"], 24);
+
+        // 6. Directory summary.
+        let dir_info = inspect_artifact(&ArtifactInspectOptions {
+            path: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(dir_info["format"], "directory");
+        assert!(
+            dir_info["notable_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "SPLIT_CHARTER_v0.5_early.json")
+        );
+
+        // 7. Secret files are hard-blocked.
+        let env_file = dir.path().join(".env.production");
+        fs::write(&env_file, "API_KEY=secret\n").unwrap();
+        assert_eq!(
+            inspect_artifact(&ArtifactInspectOptions {
+                path: env_file,
+                ..Default::default()
+            })
+            .unwrap_err(),
+            "ARTIFACT_SENSITIVE_PATH_BLOCKED"
+        );
     }
 }
