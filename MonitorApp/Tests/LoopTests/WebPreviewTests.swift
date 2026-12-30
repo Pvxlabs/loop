@@ -1,0 +1,431 @@
+import Foundation
+import XCTest
+@testable import Loop
+
+final class WebPreviewTests: XCTestCase {
+
+    // MARK: - URL Normalization
+
+    func testURLNormalizerHandlesPortShorthandsLocalNetsAndPublicDomains() {
+        // Bare port & leading-colon port shorthands -> loopback HTTP
+        XCTAssertEqual(WebURLNormalizer.normalize(":3403")?.absoluteString, "http://localhost:3403")
+        XCTAssertEqual(WebURLNormalizer.normalize("3403")?.absoluteString, "http://localhost:3403")
+        XCTAssertEqual(
+            WebURLNormalizer.normalize(":5173/dashboard?tab=overview")?.absoluteString,
+            "http://localhost:5173/dashboard?tab=overview"
+        )
+        XCTAssertEqual(
+            WebURLNormalizer.normalize("3000/api/health")?.absoluteString,
+            "http://localhost:3000/api/health"
+        )
+        XCTAssertNil(WebURLNormalizer.normalize(":0"))
+        XCTAssertNil(WebURLNormalizer.normalize("99999"))
+        XCTAssertNil(WebURLNormalizer.normalize("   "))
+        XCTAssertNil(WebURLNormalizer.normalize("javascript:alert(1)"))
+
+        // Localhost, loopback IP, 0.0.0.0, Tailscale 100.*, LAN 192.168.* / 10.* & .local -> HTTP
+        XCTAssertEqual(WebURLNormalizer.normalize("localhost:3000")?.absoluteString, "http://localhost:3000")
+        XCTAssertEqual(WebURLNormalizer.normalize("127.0.0.1:8080/app")?.absoluteString, "http://127.0.0.1:8080/app")
+        XCTAssertEqual(WebURLNormalizer.normalize("[::1]:8000")?.absoluteString, "http://[::1]:8000")
+        XCTAssertEqual(WebURLNormalizer.normalize("0.0.0.0:4173")?.absoluteString, "http://0.0.0.0:4173")
+        XCTAssertEqual(WebURLNormalizer.normalize("100.84.12.9:3403")?.absoluteString, "http://100.84.12.9:3403")
+        XCTAssertEqual(WebURLNormalizer.normalize("192.168.1.42:5173")?.absoluteString, "http://192.168.1.42:5173")
+        XCTAssertEqual(WebURLNormalizer.normalize("10.0.0.15:8080")?.absoluteString, "http://10.0.0.15:8080")
+        XCTAssertEqual(WebURLNormalizer.normalize("p620.local:3403")?.absoluteString, "http://p620.local:3403")
+
+        // External public domains -> HTTPS
+        XCTAssertEqual(WebURLNormalizer.normalize("linear.app")?.absoluteString, "https://linear.app")
+        XCTAssertEqual(WebURLNormalizer.normalize("docs.rs/tokio")?.absoluteString, "https://docs.rs/tokio")
+
+        // Explicit schemes (including file://) preserved verbatim
+        XCTAssertEqual(WebURLNormalizer.normalize("http://linear.app")?.absoluteString, "http://linear.app")
+        XCTAssertEqual(
+            WebURLNormalizer.normalize("https://localhost:8443/secure")?.absoluteString,
+            "https://localhost:8443/secure"
+        )
+        let fileURL = WebURLNormalizer.normalize("file:///tmp/preview.html")
+        XCTAssertEqual(fileURL?.isFileURL, true)
+        XCTAssertEqual(fileURL?.path, "/tmp/preview.html")
+    }
+
+    // MARK: - Pin Reindexing & Console Error Ring Buffer
+
+    @MainActor
+    func testPinnedElementRemovalReindexesSequentiallyAndStoreSyncs() {
+        let store = WebPreviewStore()
+        let tabID = store.activeTabID
+
+        let firstID = UUID()
+        let secondID = UUID()
+        let thirdID = UUID()
+
+        let initial = [
+            PinnedDOMElement(
+                id: firstID,
+                index: 1,
+                tabID: tabID,
+                pageURL: "http://localhost:3403",
+                selector: "#header-cta",
+                tagName: "button",
+                elementID: "header-cta",
+                comment: "改成主色胶囊按钮"
+            ),
+            PinnedDOMElement(
+                id: secondID,
+                index: 2,
+                tabID: tabID,
+                pageURL: "http://localhost:3403",
+                selector: ".status-pill",
+                tagName: "span",
+                classList: ["status-pill"],
+                comment: "字号缩小到 11px"
+            ),
+            PinnedDOMElement(
+                id: thirdID,
+                index: 3,
+                tabID: tabID,
+                pageURL: "http://localhost:3403",
+                selector: "footer > a:nth-of-type(2)",
+                tagName: "a",
+                comment: "去掉下划线"
+            ),
+        ]
+
+        store.restorePins(initial, for: tabID)
+        XCTAssertEqual(store.activePins.map(\.index), [1, 2, 3])
+        XCTAssertTrue(store.hasActiveComposableContext)
+
+        store.removePin(id: secondID)
+        XCTAssertEqual(store.activePins.count, 2)
+        XCTAssertEqual(store.activePins.map(\.id), [firstID, thirdID])
+        XCTAssertEqual(store.activePins.map(\.index), [1, 2])
+        XCTAssertEqual(store.activePins.map(\.badgeLabel), ["#1", "#2"])
+
+        store.clearActivePins()
+        XCTAssertTrue(store.activePins.isEmpty)
+        XCTAssertFalse(store.hasActiveComposableContext)
+    }
+
+    func testBrowserTabConsoleErrorRingBufferCapsAtTwentyEntries() {
+        var tab = WebBrowserTab()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        for idx in 1...25 {
+            tab.appendConsoleError(
+                WebConsoleEntry(
+                    level: "error",
+                    message: "Error #\(idx)",
+                    source: "App.tsx:\(idx)",
+                    timestamp: baseDate.addingTimeInterval(Double(idx))
+                )
+            )
+        }
+
+        XCTAssertEqual(tab.consoleErrors.count, WebBrowserTab.maxConsoleErrors)
+        XCTAssertEqual(tab.consoleErrors.first?.message, "Error #6")
+        XCTAssertEqual(tab.consoleErrors.last?.message, "Error #25")
+    }
+
+    // MARK: - Prompt Formatting
+
+    func testPromptFormatterBuildsStructuredAnnotationsAndFiltersDefaultStyles() throws {
+        let tabID = UUID()
+        let longInner = String(repeating: "x", count: 420)
+        let pin = PinnedDOMElement(
+            index: 1,
+            tabID: tabID,
+            pageURL: "http://localhost:3403/settings",
+            selector: "#reconnect-btn",
+            tagName: "BUTTON",
+            elementID: "reconnect-btn",
+            classList: ["btn", "reconnect"],
+            role: "button",
+            textSnippet: "重新连接节点",
+            htmlSnippet: "<button id=\"reconnect-btn\" class=\"btn reconnect\">\(longInner)</button>",
+            sourceLocation: "src/views/OfflineView.tsx:42",
+            boundingRect: WebElementRect(x: 120.2, y: 47.8, width: 142.0, height: 36.0),
+            computedStyles: [
+                "display": "inline-flex",
+                "position": "static",
+                "alignItems": "center",
+                "gap": "8px",
+                "padding": "6px 14px",
+                "margin": "0px",
+                "backgroundColor": "rgba(0, 0, 0, 0)",
+                "borderRadius": "999px",
+                "opacity": "1",
+            ],
+            comment: "主按钮圆角与高度对齐工具栏 28px"
+        )
+        let consoleEntry = WebConsoleEntry(
+            level: "error",
+            message: "TypeError: Cannot read properties of undefined (reading 'host')",
+            source: "OfflineView.tsx:58"
+        )
+
+        let block = try XCTUnwrap(
+            WebPreviewPromptFormatter.formatContextBlock(
+                pageURL: "http://localhost:3403/settings",
+                viewportPreset: .mobile,
+                pins: [pin],
+                consoleErrors: [consoleEntry]
+            )
+        )
+
+        XCTAssertTrue(block.contains("[Web UI Element Annotations]"))
+        XCTAssertTrue(block.contains("Page Address: http://localhost:3403/settings (Viewport: Mobile (390pt))"))
+        XCTAssertTrue(block.contains("#1 <button#reconnect-btn.btn.reconnect>"))
+        XCTAssertTrue(block.contains("- Comment: 主按钮圆角与高度对齐工具栏 28px"))
+        XCTAssertTrue(block.contains("- Source: src/views/OfflineView.tsx:42"))
+        XCTAssertTrue(block.contains("- Selector: #reconnect-btn"))
+        XCTAssertTrue(block.contains("- Rect: x=120, y=48, w=142, h=36"))
+        XCTAssertTrue(block.contains("display: inline-flex"))
+        XCTAssertTrue(block.contains("gap: 8px"))
+        XCTAssertTrue(block.contains("border-radius: 999px"))
+        XCTAssertFalse(block.contains("position: static"))
+        XCTAssertFalse(block.contains("margin: 0px"))
+        XCTAssertFalse(block.contains("opacity: 1"))
+        XCTAssertTrue(block.contains("Console Errors (1):"))
+        XCTAssertTrue(block.contains("OfflineView.tsx:58"))
+
+        // HTML line must enforce the 360-char snippet cap
+        let htmlLine = try XCTUnwrap(block.components(separatedBy: "\n").first { $0.hasPrefix("- HTML: ") })
+        let htmlValue = String(htmlLine.dropFirst("- HTML: ".count))
+        XCTAssertLessThanOrEqual(htmlValue.count, WebPreviewPromptFormatter.maxHTMLSnippetLength)
+
+        // Empty user text still composes a complete actionable prompt from inline pin comments
+        let composedEmptyDraft = WebPreviewPromptFormatter.composePrompt(
+            userText: "   ",
+            pageURL: "http://localhost:3403/settings",
+            viewportPreset: .responsive,
+            pins: [pin],
+            hasAnnotatedSnapshot: true
+        )
+        XCTAssertTrue(composedEmptyDraft.contains("框选编号视口截图"))
+        XCTAssertTrue(composedEmptyDraft.contains("[Web UI Element Annotations]"))
+    }
+
+    // MARK: - Workspace Split Routing
+
+    @MainActor
+    func testWorkspaceStoreToggleWebPreviewManagesRightSplitCleanly() {
+        let suiteName = "loop.tests.webpreview.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let monitor = MonitorStore()
+        let workspace = WorkspaceStore(defaults: defaults)
+
+        XCTAssertFalse(workspace.activeTabHasSplit)
+        XCTAssertFalse(workspace.isRightPaneWebPreview)
+        XCTAssertFalse(workspace.activeTabHasWebPreview)
+        XCTAssertEqual(workspace.activeTab.left.target, .newChat)
+
+        // First toggle opens `.webPreview` in the right split
+        workspace.toggleWebPreview()
+        XCTAssertTrue(workspace.activeTabHasSplit)
+        XCTAssertTrue(workspace.isRightPaneWebPreview)
+        XCTAssertTrue(workspace.activeTabHasWebPreview)
+        XCTAssertEqual(workspace.activeTab.right?.target, .webPreview)
+        XCTAssertEqual(workspace.activeTab.left.target, .newChat)
+        XCTAssertEqual(workspace.threadTitle(for: .webPreview, store: monitor), "Preview")
+        XCTAssertEqual(workspace.tabTitle(workspace.activeTab, store: monitor), "Start a Loop · Preview")
+
+        // Opening a non-preview target in `.currentPane` preserves the right-side web preview
+        workspace.openMemory(placement: .currentPane)
+        XCTAssertEqual(workspace.activeTab.left.target, .memory)
+        XCTAssertEqual(workspace.activeTab.right?.target, .webPreview)
+        XCTAssertEqual(workspace.activeTab.focusedSide, .left)
+
+        // Second toggle closes the right-side web preview while keeping the left pane intact
+        workspace.toggleWebPreview()
+        XCTAssertFalse(workspace.activeTabHasSplit)
+        XCTAssertFalse(workspace.isRightPaneWebPreview)
+        XCTAssertFalse(workspace.activeTabHasWebPreview)
+        XCTAssertNil(workspace.activeTab.right)
+        XCTAssertEqual(workspace.activeTab.left.target, .memory)
+        XCTAssertEqual(workspace.activeTab.focusedSide, .left)
+    }
+
+    // MARK: - Partial Consumption, Timeout Gate & Non-Destructive Rollback
+
+    @MainActor
+    func testConsumeSubmittedContextPartiallyRemovesPinsReindexesInFlightPinsAndPreservesInFlightConsoleErrors() {
+        let store = WebPreviewStore()
+        let tabID = store.activeTabID
+        store.handleURLUpdate(tabID: tabID, url: URL(string: "http://localhost:3403/dashboard")!)
+        store.setInspectMode(true)
+        XCTAssertTrue(store.isInspectMode)
+
+        let pin1 = PinnedDOMElement(
+            index: 1,
+            tabID: tabID,
+            pageURL: "http://localhost:3403/dashboard",
+            selector: "#nav-brand",
+            tagName: "a",
+            comment: "收敛顶部字重"
+        )
+        let pin2 = PinnedDOMElement(
+            index: 2,
+            tabID: tabID,
+            pageURL: "http://localhost:3403/dashboard",
+            selector: ".hero-cta",
+            tagName: "button",
+            comment: "高度改为 28px"
+        )
+        store.restorePins([pin1, pin2], for: tabID)
+
+        let baseTime = Date(timeIntervalSince1970: 1_700_000_100)
+        let err1 = WebConsoleEntry(
+            level: "error",
+            message: "Uncaught ReferenceError: chartConfig is not defined",
+            source: "Dashboard.tsx:31",
+            timestamp: baseTime
+        )
+        let err2 = WebConsoleEntry(
+            level: "unhandledrejection",
+            message: "Unhandled Rejection: HTTP 502",
+            source: "api.ts:88",
+            timestamp: baseTime.addingTimeInterval(1)
+        )
+        store.recordConsoleError(err1, for: tabID)
+        store.recordConsoleError(err2, for: tabID)
+        store.attachConsoleErrors = true
+
+        // Snapshot IDs captured at submission start
+        let consumedPinIDs: Set<UUID> = [pin1.id, pin2.id]
+        let consumedConsoleErrorIDs: Set<UUID> = [err1.id, err2.id]
+
+        // Simulate in-flight user additions and newly emitted console error while submission awaits
+        let inFlightPinA = PinnedDOMElement(
+            index: 3,
+            tabID: tabID,
+            pageURL: "http://localhost:3403/dashboard",
+            selector: "#metric-card-1",
+            tagName: "div",
+            comment: "补齐 1px 描边"
+        )
+        let inFlightPinB = PinnedDOMElement(
+            index: 4,
+            tabID: tabID,
+            pageURL: "http://localhost:3403/dashboard",
+            selector: "footer > span.version",
+            tagName: "span",
+            comment: "改用等宽数字"
+        )
+        store.restorePins([pin1, pin2, inFlightPinA, inFlightPinB], for: tabID)
+
+        let inFlightErr = WebConsoleEntry(
+            level: "error",
+            message: "Warning: ResizeObserver loop completed with undelivered notifications",
+            source: "ChartPane.tsx:14",
+            timestamp: baseTime.addingTimeInterval(2)
+        )
+        store.recordConsoleError(inFlightErr, for: tabID)
+
+        // Partial consumption upon submission completion: only captured IDs are cleared
+        store.consumeSubmittedContext(
+            for: tabID,
+            consumedPinIDs: consumedPinIDs,
+            consumedConsoleErrorIDs: consumedConsoleErrorIDs
+        )
+
+        XCTAssertEqual(store.activePins.map(\.id), [inFlightPinA.id, inFlightPinB.id])
+        XCTAssertEqual(store.activePins.map(\.index), [1, 2])
+        XCTAssertEqual(store.activePins.map(\.badgeLabel), ["#1", "#2"])
+        XCTAssertTrue(store.isInspectMode, "Inspect mode must stay active while unconsumed in-flight pins remain")
+
+        XCTAssertEqual(store.activeConsoleErrors.map(\.id), [inFlightErr.id])
+        XCTAssertTrue(store.attachConsoleErrors)
+        XCTAssertTrue(store.shouldAttachActiveConsoleErrors)
+        XCTAssertTrue(store.hasActiveComposableContext)
+
+        // Consuming the remaining in-flight pins & console error exits inspect mode and resets console toggle
+        store.consumeSubmittedContext(
+            for: tabID,
+            consumedPinIDs: [inFlightPinA.id, inFlightPinB.id],
+            consumedConsoleErrorIDs: [inFlightErr.id]
+        )
+
+        XCTAssertTrue(store.activePins.isEmpty)
+        XCTAssertFalse(store.isInspectMode)
+        XCTAssertTrue(store.activeConsoleErrors.isEmpty)
+        XCTAssertFalse(store.attachConsoleErrors)
+        XCTAssertFalse(store.hasActiveComposableContext)
+    }
+
+    func testOneShotContinuationGateEnforcesBoundedTimeoutAndSingleResume() async {
+        let gate = OneShotContinuationGate<String>()
+        let started = Date()
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            guard gate.install(continuation, timeoutNanoseconds: 60_000_000) else {
+                continuation.resume(returning: nil)
+                return
+            }
+            // Deliberately never invoke gate.resolve here to simulate a hung WebContent callback.
+        }
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertNil(result)
+        XCTAssertTrue(gate.isResolved)
+        XCTAssertLessThan(elapsed, 1.0)
+        // A late WebKit callback arriving after timeout must be a safe no-op (returns false, never double-resumes).
+        XCTAssertFalse(gate.resolve("late-value"))
+    }
+
+    @MainActor
+    func testFailedSubmissionDraftMergeAndBindingGuardDoNotClobberConcurrentEdits() {
+        // Text merge: restores verbatim when empty, prepends with newline when user typed in-flight
+        XCTAssertEqual(
+            TaskComposerCard.mergeFailedDraftText(draftText: "修复顶部间距", currentText: ""),
+            "修复顶部间距"
+        )
+        XCTAssertEqual(
+            TaskComposerCard.mergeFailedDraftText(draftText: "修复顶部间距", currentText: "顺带对齐底部按钮"),
+            "修复顶部间距\n顺带对齐底部按钮"
+        )
+        XCTAssertEqual(
+            TaskComposerCard.mergeFailedDraftText(draftText: "", currentText: "在途新输入"),
+            "在途新输入"
+        )
+
+        // Attachment merge: deduplicates by `id` while keeping both draft and in-flight attachments
+        let att1 = ComposerAttachment(url: URL(fileURLWithPath: "/tmp/a.png"))
+        let att2 = ComposerAttachment(url: URL(fileURLWithPath: "/tmp/b.png"))
+        let att3 = ComposerAttachment(url: URL(fileURLWithPath: "/tmp/c.png"))
+        let merged = TaskComposerCard.mergeFailedDraftAttachments(
+            draftAttachments: [att1, att2],
+            currentAttachments: [att2, att3]
+        )
+        XCTAssertEqual(merged.map(\.id), [att1.id, att2.id, att3.id])
+
+        // Binding guard: cross-composer binding updates during await are never clobbered
+        let suiteName = "loop.tests.webpreview.dispatch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dispatch = DispatchStore(defaults: defaults)
+        let firstBinding = NewTaskSubmissionBinding(
+            capsuleID: "loop-dev",
+            workspace: "/Users/tinzleung/github/loop",
+            readOnly: false
+        )
+        let secondBinding = NewTaskSubmissionBinding(
+            capsuleID: "strategy-dev",
+            workspace: "/Users/tinzleung/github/orion",
+            readOnly: true
+        )
+
+        dispatch.restoreNewTaskSubmissionBinding(secondBinding)
+        // First composer finishes after second composer changed global binding -> must NOT reset or overwrite secondBinding
+        dispatch.resetNewTaskSubmissionBinding(matching: firstBinding)
+        XCTAssertEqual(dispatch.currentNewTaskSubmissionBinding(), secondBinding)
+
+        dispatch.restoreNewTaskSubmissionBindingIfUnchangedOrDefault(firstBinding)
+        XCTAssertEqual(dispatch.currentNewTaskSubmissionBinding(), secondBinding)
+
+        // Matching binding resets cleanly back to default auto
+        dispatch.resetNewTaskSubmissionBinding(matching: secondBinding)
+        XCTAssertEqual(dispatch.currentNewTaskSubmissionBinding(), .defaultAuto)
+    }
+}

@@ -1964,6 +1964,12 @@ enum DispatchClient {
 // MARK: - Dispatch Store
 
 struct NewTaskSubmissionBinding: Equatable, Sendable {
+    static let defaultAuto = NewTaskSubmissionBinding(
+        capsuleID: "auto",
+        workspace: "",
+        readOnly: false
+    )
+
     let capsuleID: String
     let workspace: String
     let readOnly: Bool
@@ -1972,6 +1978,10 @@ struct NewTaskSubmissionBinding: Equatable, Sendable {
         self.capsuleID = capsuleID
         self.workspace = workspace
         self.readOnly = readOnly
+    }
+
+    var isDefaultAuto: Bool {
+        self == .defaultAuto
     }
 
     var projectName: String? {
@@ -2315,7 +2325,10 @@ final class DispatchStore: ObservableObject {
         )
     }
 
-    func resetNewTaskSubmissionBinding() {
+    func resetNewTaskSubmissionBinding(matching expected: NewTaskSubmissionBinding? = nil) {
+        if let expected, currentNewTaskSubmissionBinding() != expected {
+            return
+        }
         if selectedCapsuleID != "auto" {
             selectedCapsuleID = "auto"
         }
@@ -2331,6 +2344,14 @@ final class DispatchStore: ObservableObject {
         selectedCapsuleID = binding.capsuleID
         selectedProject = binding.workspace
         boundAdoptedDraftReadOnly = binding.readOnly
+    }
+
+    func restoreNewTaskSubmissionBindingIfUnchangedOrDefault(_ binding: NewTaskSubmissionBinding) {
+        let current = currentNewTaskSubmissionBinding()
+        guard current == binding || current.isDefaultAuto else { return }
+        if current != binding {
+            restoreNewTaskSubmissionBinding(binding)
+        }
     }
 
     func resolveProjectPath(forRepoHints repoHints: [String]) -> String {
@@ -2545,9 +2566,15 @@ final class DispatchStore: ObservableObject {
     func submitNewTask(
         prompt: String,
         attachments: [ComposerAttachment] = [],
+        binding: NewTaskSubmissionBinding? = nil,
         monitor: MonitorStore
     ) async -> Bool {
-        await submitNewTaskReference(prompt: prompt, attachments: attachments, monitor: monitor) != nil
+        await submitNewTaskReference(
+            prompt: prompt,
+            attachments: attachments,
+            binding: binding,
+            monitor: monitor
+        ) != nil
     }
 
     /// Same submission path as `submitNewTask`, returning the accepted task reference so
@@ -2555,11 +2582,12 @@ final class DispatchStore: ObservableObject {
     func submitNewTaskReference(
         prompt: String,
         attachments: [ComposerAttachment] = [],
+        binding explicitBinding: NewTaskSubmissionBinding? = nil,
         monitor: MonitorStore
     ) async -> String? {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty || !attachments.isEmpty else { return nil }
-        let binding = currentNewTaskSubmissionBinding()
+        let binding = explicitBinding ?? currentNewTaskSubmissionBinding()
         let workspace = binding.workspace
         let capsuleID = binding.capsuleID
         let effectiveReadOnly = readOnlyMode || binding.readOnly
@@ -2954,7 +2982,8 @@ enum GeminiDesktopBridge {
             latestTurn: latestTurn,
             originTitle: originTitle,
             turnCount: turnCount,
-            replyText: replyText
+            replyText: replyText,
+            webAnnotationBlock: WebPreviewStore.activeHandoffContextBlock()
         )
         let capsuleId = latestTurn.capsuleId ?? effectiveTurns.reversed().compactMap(\.capsuleId).first ?? ""
         let capsuleName = latestTurn.capsuleName ?? effectiveTurns.reversed().compactMap(\.capsuleName).first ?? ""
@@ -2975,7 +3004,8 @@ enum GeminiDesktopBridge {
         latestTurn: ObservedTask,
         originTitle: String?,
         turnCount: Int,
-        replyText: String?
+        replyText: String?,
+        webAnnotationBlock: String? = nil
     ) -> String {
         var lines: [String] = []
         lines.append("请接手并继续编排以下 Loop 对话：")
@@ -2996,6 +3026,11 @@ enum GeminiDesktopBridge {
             lines.append("")
             lines.append("### 最新一轮回复")
             lines.append(body)
+        }
+        if let webBlock = webAnnotationBlock?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !webBlock.isEmpty {
+            lines.append("")
+            lines.append(webBlock)
         }
         return lines.joined(separator: "\n")
     }

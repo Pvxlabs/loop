@@ -14,5 +14,10 @@
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>Discover and pair with nearby Loop hosts to view their tasks.</string>
     <key>NSBonjourServices</key><array><string>_loop._tcp</string></array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key><true/>
+        <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+    </dict>
     <key>CFBundleLocalizations</key><array><string>en</string></array>
 </dict></plist>

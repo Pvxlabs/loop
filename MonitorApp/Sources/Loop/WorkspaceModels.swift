@@ -58,6 +58,7 @@ enum PaneTarget: Equatable, Hashable {
     case flywheel
     case memory
     case archives
+    case webPreview
     case settings(SettingsSection)
     case thread(taskRef: String, executionRef: String?)
 
@@ -78,6 +79,11 @@ enum PaneTarget: Equatable, Hashable {
 
     var isArchives: Bool {
         if case .archives = self { return true }
+        return false
+    }
+
+    var isWebPreview: Bool {
+        if case .webPreview = self { return true }
         return false
     }
 
@@ -234,6 +240,15 @@ final class WorkspaceStore: ObservableObject {
     var isFocusedPaneFlywheel: Bool { focusedTarget.isFlywheel }
     var isFocusedPaneMemory: Bool { focusedTarget.isMemory }
     var isFocusedPaneArchives: Bool { focusedTarget.isArchives }
+    var isFocusedPaneWebPreview: Bool { focusedTarget.isWebPreview }
+
+    var isRightPaneWebPreview: Bool {
+        activeTab.right?.target.isWebPreview == true
+    }
+
+    var activeTabHasWebPreview: Bool {
+        activeTab.left.target.isWebPreview || activeTab.right?.target.isWebPreview == true
+    }
 
     // MARK: Window layout
 
@@ -315,6 +330,32 @@ final class WorkspaceStore: ObservableObject {
     func openArchives(placement: PanePlacement) {
         isSettingsMode = false
         openSystemTarget(.archives, placement: placement)
+    }
+
+    func openWebPreview(placement: PanePlacement = .rightSplit) {
+        isSettingsMode = false
+        openSystemTarget(.webPreview, placement: placement)
+    }
+
+    /// Toggles the right-hand `.webPreview` split pane in the active workspace tab.
+    func toggleWebPreview() {
+        if isSettingsMode {
+            isSettingsMode = false
+        }
+        updateActiveTab { tab in
+            if tab.right?.target.isWebPreview == true {
+                tab.right = nil
+                tab.focusedSide = .left
+            } else {
+                if tab.right == nil {
+                    tab.right = WorkspacePane(target: .webPreview)
+                } else {
+                    tab.right?.target = .webPreview
+                }
+                tab.focusedSide = .right
+            }
+        }
+        reconcileSidebarForLayout()
     }
 
     func enterSettings(section: SettingsSection? = nil) {
@@ -544,6 +585,7 @@ final class WorkspaceStore: ObservableObject {
         case .flywheel: return "Flywheel"
         case .memory: return "Memory"
         case .archives: return "Archived"
+        case .webPreview: return "Preview"
         case .settings(let section): return "Settings › \(section.title)"
         case .thread(let taskRef, _):
             if let task = resolve(target: target, store: store) {
@@ -628,7 +670,7 @@ final class WorkspaceStore: ObservableObject {
     /// first so a selection change never replaces a pane that already shows that thread.
     private func syncFromSelection(_ ref: String?, store: MonitorStore) {
         guard let ref else {
-            if focusedTarget.isNewChat || focusedTarget.isFlywheel || focusedTarget.isMemory || focusedTarget.isArchives || focusedTarget.isSettings { return }
+            if focusedTarget.isNewChat || focusedTarget.isFlywheel || focusedTarget.isMemory || focusedTarget.isArchives || focusedTarget.isWebPreview || focusedTarget.isSettings { return }
             setFocusedTarget(.newChat)
             return
         }
@@ -681,6 +723,14 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func setFocusedPane(_ tab: inout WorkspaceTab, target: PaneTarget) {
+        if !target.isWebPreview,
+           tab.focusedSide == .right,
+           tab.right?.target.isWebPreview == true,
+           !tab.left.target.isWebPreview {
+            tab.left.target = target
+            tab.focusedSide = .left
+            return
+        }
         if tab.focusedSide == .right, tab.right != nil {
             tab.right?.target = target
         } else {

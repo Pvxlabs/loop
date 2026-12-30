@@ -9,6 +9,7 @@ import SwiftUI
 /// width is spent on the conversation instead.
 struct MonitorRootView: View {
     @ObservedObject var store: MonitorStore
+    @EnvironmentObject private var webPreview: WebPreviewStore
     @StateObject private var updateManager: AppUpdateManager
     @StateObject private var workspace: WorkspaceStore
     @State private var listPopover: ListPopover?
@@ -111,6 +112,17 @@ struct MonitorRootView: View {
             .onChange(of: store.selectedRef) { _ in workspace.followSelection(store: store) }
         }
         .background(FullSizeContentConfigurator())
+        .background {
+            if workspace.activeTabHasWebPreview {
+                Button("") {
+                    webPreview.toggleInspectMode()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
+        }
         .onExitCommand {
             if listPopover != nil {
                 listPopover = nil
@@ -222,6 +234,18 @@ struct MonitorRootView: View {
                     }
                     .keyboardShortcut("t", modifiers: .command)
                     .accessibilityLabel("新建 Loop")
+
+                    ToolbarIconButton(system: "globe", size: 13,
+                                      help: "网页预览  ⌘⇧B",
+                                      active: workspace.isRightPaneWebPreview) {
+                        let wasRightPreview = workspace.isRightPaneWebPreview
+                        workspace.toggleWebPreview()
+                        if wasRightPreview && !workspace.activeTabHasWebPreview && webPreview.isInspectMode {
+                            webPreview.setInspectMode(false)
+                        }
+                    }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .accessibilityLabel("网页预览")
 
                     ToolbarIconButton(system: "rectangle.split.2x1", size: 12.5,
                                       help: workspace.activeTabHasSplit ? "关闭左右分屏  ⌘D" : "左右分屏  ⌘D",

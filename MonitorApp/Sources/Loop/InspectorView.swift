@@ -8,6 +8,7 @@ struct InspectorView: View {
     let stacked: Bool
 
     @ObservedObject private var turnMetaStore = ConversationTurnStore.shared
+    @StateObject private var webPreview = WebPreviewStore()
     @State private var diagnosticsOpen = false
     @State private var originDraft = ""
     @State private var handoffFlash = false
@@ -20,6 +21,7 @@ struct InspectorView: View {
                 NewTaskHomeView(store: store)
             }
         }
+        .environmentObject(webPreview)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DS.Palette.surface)
     }

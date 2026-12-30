@@ -8,6 +8,7 @@ struct LoopApp: App {
     @StateObject private var store = MonitorStore()
     @StateObject private var dispatch = DispatchStore()
     @StateObject private var supervisor = SupervisorStore()
+    @StateObject private var webPreview = WebPreviewStore()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -15,6 +16,7 @@ struct LoopApp: App {
             MonitorRootView(store: store)
                 .environmentObject(dispatch)
                 .environmentObject(supervisor)
+                .environmentObject(webPreview)
                 .background(MonitorWindowRegistration(appDelegate: appDelegate))
                 .font(DS.Font.body)
                 .frame(minWidth: DS.Metric.windowMinWidth, minHeight: DS.Metric.windowMinHeight)

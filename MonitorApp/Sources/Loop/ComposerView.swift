@@ -121,6 +121,29 @@ struct ComposerDraftRestore: Equatable {
     }
 }
 
+struct PreparedNewTaskSubmission {
+    let finalPrompt: String
+    let finalAttachments: [ComposerAttachment]
+    let rawDraftText: String
+    let rawDraftAttachments: [ComposerAttachment]
+    let submittedBinding: NewTaskSubmissionBinding
+    let webTabID: UUID?
+    let consumedPinIDs: Set<UUID>
+    let consumedConsoleErrorIDs: Set<UUID>
+
+    var hasWebContext: Bool {
+        !consumedPinIDs.isEmpty || !consumedConsoleErrorIDs.isEmpty
+    }
+}
+
+/// Reference-backed identity tracker stored inside SwiftUI `@State` so async submission
+/// completion closures can observe live `targetTask` / thread switches across re-renders.
+@MainActor
+final class ComposerTargetIdentityTracker {
+    var currentKey: String?
+    var inFlightSubmissionID: UUID?
+}
+
 struct TaskComposerCard: View {
     enum Mode {
         case newTask
@@ -130,6 +153,7 @@ struct TaskComposerCard: View {
     @ObservedObject var store: MonitorStore
     @EnvironmentObject var dispatch: DispatchStore
     @EnvironmentObject var supervisor: SupervisorStore
+    @EnvironmentObject private var webPreview: WebPreviewStore
     let mode: Mode
     /// Reports the accepted task reference so the hosting workspace pane can switch to
     /// the newly created turn. Nil keeps the original in-place behaviour.
@@ -137,6 +161,9 @@ struct TaskComposerCard: View {
     /// Optional intercept for `.newTask` so the host pane can run an immediate 0ms in-place
     /// launch animation before `submitNewTaskReference` resolves.
     var onSubmitNewTask: ((String, [ComposerAttachment]) -> Void)? = nil
+    /// Prepared new-task intercept preserving synchronously captured capsule/workspace bindings
+    /// and web preview annotation state across snapshot capture and launch recovery.
+    var onSubmitPreparedNewTask: ((PreparedNewTaskSubmission) -> Void)? = nil
     /// Restores a draft if an intercepted launch fails.
     var restoredDraft: ComposerDraftRestore? = nil
 
@@ -145,12 +172,14 @@ struct TaskComposerCard: View {
         mode: Mode,
         onTaskCreated: ((String) -> Void)? = nil,
         onSubmitNewTask: ((String, [ComposerAttachment]) -> Void)? = nil,
+        onSubmitPreparedNewTask: ((PreparedNewTaskSubmission) -> Void)? = nil,
         restoredDraft: ComposerDraftRestore? = nil
     ) {
         _store = ObservedObject(wrappedValue: store)
         self.mode = mode
         self.onTaskCreated = onTaskCreated
         self.onSubmitNewTask = onSubmitNewTask
+        self.onSubmitPreparedNewTask = onSubmitPreparedNewTask
         self.restoredDraft = restoredDraft
     }
 
@@ -168,6 +197,8 @@ struct TaskComposerCard: View {
     @State private var usagePopoverOpen = false
     @State private var learnStatusBanner: String? = nil
     @State private var learnBannerClearTask: Task<Void, Never>? = nil
+    @State private var targetTracker = ComposerTargetIdentityTracker()
+    @State private var lastAppliedRestoredDraftID: UUID? = nil
     @Environment(\.isWorkspacePaneDimmed) private var isPaneDimmed
 
     /// Recognizes `/learn ...`, `学习：...`, or `学一下：...` direct-teaching prompts.
@@ -198,6 +229,29 @@ struct TaskComposerCard: View {
         !hasStagedDraft && !hasBoundAdoptedDraft && restoredDraft?.hasExplicitBinding != true
     }
 
+    static func mergeFailedDraftText(draftText: String, currentText: String) -> String {
+        guard !draftText.isEmpty else { return currentText }
+        return currentText.isEmpty ? draftText : "\(draftText)\n\(currentText)"
+    }
+
+    static func mergeFailedDraftAttachments(
+        draftAttachments: [ComposerAttachment],
+        currentAttachments: [ComposerAttachment]
+    ) -> [ComposerAttachment] {
+        guard !draftAttachments.isEmpty else { return currentAttachments }
+        guard !currentAttachments.isEmpty else { return draftAttachments }
+        var seen = Set<UUID>()
+        var merged: [ComposerAttachment] = []
+        merged.reserveCapacity(draftAttachments.count + currentAttachments.count)
+        for item in draftAttachments where seen.insert(item.id).inserted {
+            merged.append(item)
+        }
+        for item in currentAttachments where seen.insert(item.id).inserted {
+            merged.append(item)
+        }
+        return merged
+    }
+
     private var isFollowUpTurnBusy: Bool {
         guard case .followUp(let task, _) = mode else { return false }
         let terminalStates = ["COMPLETED", "FAILED", "CANCELLED", "STOPPED"]
@@ -217,16 +271,30 @@ struct TaskComposerCard: View {
         }
     }
 
+    private var currentTargetIdentity: String {
+        switch mode {
+        case .newTask:
+            return "__new_task__"
+        case .followUp(let task, _):
+            return PaneComposerView.submissionTargetIdentity(for: task, in: store)
+        }
+    }
+
     private var hasNonEmptyText: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var hasWebAnnotationContext: Bool {
+        webPreview.hasActiveComposableContext
+    }
+
     private var hasContentToSend: Bool {
-        hasNonEmptyText || !attachments.isEmpty
+        hasNonEmptyText || !attachments.isEmpty || hasWebAnnotationContext
     }
 
     private var canSend: Bool {
         hasContentToSend &&
+        !isSubmissionInFlight &&
         !dispatch.isSubmitting &&
         !isFollowUpTurnBusy
     }
@@ -295,7 +363,15 @@ struct TaskComposerCard: View {
                 dispatch.submitError = nil
             }
         }
+        .onChange(of: currentTargetIdentity) { _, newIdentity in
+            targetTracker.currentKey = newIdentity
+            if targetTracker.inFlightSubmissionID != nil {
+                targetTracker.inFlightSubmissionID = nil
+                isSubmissionInFlight = false
+            }
+        }
         .onAppear {
+            targetTracker.currentKey = currentTargetIdentity
             if let restoredDraft, text.isEmpty, attachments.isEmpty {
                 applyRestoredDraft(restoredDraft)
             }
@@ -324,7 +400,8 @@ struct TaskComposerCard: View {
                !isSubmissionInFlight,
                !dispatch.isSubmitting,
                text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               attachments.isEmpty {
+               attachments.isEmpty,
+               !webPreview.hasActiveComposableContext {
                 activeAdoptedDraft = nil
                 hasBoundAdoptedDraft = false
                 dispatch.resetNewTaskSubmissionBinding()
@@ -353,6 +430,12 @@ struct TaskComposerCard: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
+                if webPreview.hasActiveComposableContext {
+                    WebPreviewPinStrip(webPreview: webPreview)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 2)
+                }
+
                 if !attachments.isEmpty {
                     ComposerAttachmentStrip(attachments: $attachments)
                         .padding(.horizontal, 4)
@@ -429,6 +512,10 @@ struct TaskComposerCard: View {
                     .zIndex(0)
 
                 VStack(alignment: .leading, spacing: 8) {
+                    if webPreview.hasActiveComposableContext {
+                        WebPreviewPinStrip(webPreview: webPreview)
+                    }
+
                     if !attachments.isEmpty {
                         ComposerAttachmentStrip(attachments: $attachments)
                     }
@@ -962,8 +1049,13 @@ struct TaskComposerCard: View {
     }
 
     private func applyRestoredDraft(_ restored: ComposerDraftRestore) {
-        text = restored.text
-        attachments = restored.attachments
+        guard lastAppliedRestoredDraftID != restored.id else { return }
+        lastAppliedRestoredDraftID = restored.id
+        text = Self.mergeFailedDraftText(draftText: restored.text, currentText: text)
+        attachments = Self.mergeFailedDraftAttachments(
+            draftAttachments: restored.attachments,
+            currentAttachments: attachments
+        )
         if restored.hasExplicitBinding {
             hasBoundAdoptedDraft = true
             let resolvedCapsuleID: String = {
@@ -975,7 +1067,7 @@ struct TaskComposerCard: View {
             }()
             let resolvedWorkspace = restored.workspace?.trimmingCharacters(in: .whitespacesAndNewlines)
                 ?? dispatch.selectedProject
-            dispatch.restoreNewTaskSubmissionBinding(
+            dispatch.restoreNewTaskSubmissionBindingIfUnchangedOrDefault(
                 NewTaskSubmissionBinding(
                     capsuleID: resolvedCapsuleID,
                     workspace: resolvedWorkspace,
@@ -1031,11 +1123,28 @@ struct TaskComposerCard: View {
 
     private func triggerSubmit() {
         let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!content.isEmpty || !attachments.isEmpty), !dispatch.isSubmitting, !isFollowUpTurnBusy else { return }
+        let capturedTab = webPreview.activeTab
+        let capturedTabID = capturedTab.id
+        let capturedPageURL = capturedTab.resolvedURL?.absoluteString ?? capturedTab.urlString
+        let capturedViewport = capturedTab.viewportPreset
+        let capturedPins = webPreview.activePins
+        let capturedConsoleErrors = webPreview.shouldAttachActiveConsoleErrors ? webPreview.activeConsoleErrors : []
+        let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
+
+        guard (!content.isEmpty || !attachments.isEmpty || hasWebContext),
+              !isSubmissionInFlight,
+              !dispatch.isSubmitting,
+              !isFollowUpTurnBusy else { return }
+
         let draftText = text
         let draftAttachments = attachments
+        let submittedTargetIdentity = currentTargetIdentity
+        targetTracker.currentKey = submittedTargetIdentity
+        let consumedPinIDs = Set(capturedPins.map(\.id))
+        let consumedConsoleErrorIDs = Set(capturedConsoleErrors.map(\.id))
 
-        if let learnPayload = Self.extractLearnSkillPayload(from: content, hasAttachments: !draftAttachments.isEmpty) {
+        if !hasWebContext,
+           let learnPayload = Self.extractLearnSkillPayload(from: content, hasAttachments: !draftAttachments.isEmpty) {
             text = ""
             attachments = []
             showLearnBanner("正在蒸馏学习技能…")
@@ -1056,63 +1165,181 @@ struct TaskComposerCard: View {
                 } else {
                     learnStatusBanner = nil
                     dispatch.submitError = MemoryStore.shared.errorMessage ?? "技能学习失败"
-                    text = draftText
-                    attachments = draftAttachments
+                    if targetTracker.currentKey == submittedTargetIdentity {
+                        text = Self.mergeFailedDraftText(draftText: draftText, currentText: text)
+                        attachments = Self.mergeFailedDraftAttachments(
+                            draftAttachments: draftAttachments,
+                            currentAttachments: attachments
+                        )
+                    }
                 }
             }
             return
         }
+
         let isNewTask: Bool
         if case .newTask = mode {
             isNewTask = true
         } else {
             isNewTask = false
         }
+        // Synchronously snapshot capsule & workspace binding before any async suspension.
         let submittedBinding = isNewTask ? dispatch.currentNewTaskSubmissionBinding() : nil
         let hadBoundAdoptedDraft = hasBoundAdoptedDraft
         let previousAdoptedDraft = activeAdoptedDraft
+        let submissionID = UUID()
+        targetTracker.inFlightSubmissionID = submissionID
         isSubmissionInFlight = true
         text = ""
         attachments = []
-        if isNewTask, let onSubmitNewTask {
-            onSubmitNewTask(content, draftAttachments)
-            return
+
+        if !hasWebContext && isNewTask {
+            if let onSubmitPreparedNewTask, let submittedBinding {
+                targetTracker.inFlightSubmissionID = nil
+                isSubmissionInFlight = false
+                onSubmitPreparedNewTask(
+                    PreparedNewTaskSubmission(
+                        finalPrompt: content,
+                        finalAttachments: draftAttachments,
+                        rawDraftText: draftText,
+                        rawDraftAttachments: draftAttachments,
+                        submittedBinding: submittedBinding,
+                        webTabID: nil,
+                        consumedPinIDs: [],
+                        consumedConsoleErrorIDs: []
+                    )
+                )
+                return
+            }
+            if let onSubmitNewTask {
+                targetTracker.inFlightSubmissionID = nil
+                isSubmissionInFlight = false
+                onSubmitNewTask(content, draftAttachments)
+                return
+            }
         }
+
         Task {
+            var finalAttachments = draftAttachments
+            let finalPrompt: String
+            if hasWebContext {
+                let snapshotURL = await webPreview.captureAnnotatedSnapshot(for: capturedTabID)
+                if let snapshotURL {
+                    finalAttachments.append(ComposerAttachment(url: snapshotURL))
+                }
+                finalPrompt = WebPreviewPromptFormatter.composePrompt(
+                    userText: content,
+                    pageURL: capturedPageURL,
+                    viewportPreset: capturedViewport,
+                    pins: capturedPins,
+                    consoleErrors: capturedConsoleErrors,
+                    hasAnnotatedSnapshot: snapshotURL != nil
+                )
+            } else {
+                finalPrompt = content
+            }
+
+            if isNewTask, let onSubmitPreparedNewTask, let submittedBinding {
+                if targetTracker.inFlightSubmissionID == submissionID {
+                    targetTracker.inFlightSubmissionID = nil
+                    isSubmissionInFlight = false
+                }
+                let mergedRawDraftText = targetTracker.currentKey == submittedTargetIdentity
+                    ? Self.mergeFailedDraftText(draftText: draftText, currentText: text)
+                    : draftText
+                let mergedRawDraftAttachments = targetTracker.currentKey == submittedTargetIdentity
+                    ? Self.mergeFailedDraftAttachments(
+                        draftAttachments: draftAttachments,
+                        currentAttachments: attachments
+                    )
+                    : draftAttachments
+                onSubmitPreparedNewTask(
+                    PreparedNewTaskSubmission(
+                        finalPrompt: finalPrompt,
+                        finalAttachments: finalAttachments,
+                        rawDraftText: mergedRawDraftText,
+                        rawDraftAttachments: mergedRawDraftAttachments,
+                        submittedBinding: submittedBinding,
+                        webTabID: capturedTabID,
+                        consumedPinIDs: consumedPinIDs,
+                        consumedConsoleErrorIDs: consumedConsoleErrorIDs
+                    )
+                )
+                return
+            }
+
+            if isNewTask, let onSubmitNewTask {
+                if hasWebContext {
+                    webPreview.consumeSubmittedContext(
+                        for: capturedTabID,
+                        consumedPinIDs: consumedPinIDs,
+                        consumedConsoleErrorIDs: consumedConsoleErrorIDs
+                    )
+                }
+                if targetTracker.inFlightSubmissionID == submissionID {
+                    targetTracker.inFlightSubmissionID = nil
+                    isSubmissionInFlight = false
+                }
+                onSubmitNewTask(finalPrompt, finalAttachments)
+                return
+            }
+
             let created: String?
             switch mode {
             case .newTask:
                 created = await dispatch.submitNewTaskReference(
-                    prompt: content,
-                    attachments: draftAttachments,
+                    prompt: finalPrompt,
+                    attachments: finalAttachments,
+                    binding: submittedBinding,
                     monitor: store
                 )
             case .followUp(let task, let threadID):
                 created = await dispatch.submitFollowUpReference(
                     task: task,
                     threadIdentity: threadID,
-                    prompt: content,
-                    attachments: draftAttachments,
+                    prompt: finalPrompt,
+                    attachments: finalAttachments,
                     monitor: store
                 )
             }
+            let stillSameTarget = (targetTracker.currentKey == submittedTargetIdentity)
+            if targetTracker.inFlightSubmissionID == submissionID {
+                targetTracker.inFlightSubmissionID = nil
+                isSubmissionInFlight = false
+            }
             if let created {
+                if hasWebContext {
+                    webPreview.consumeSubmittedContext(
+                        for: capturedTabID,
+                        consumedPinIDs: consumedPinIDs,
+                        consumedConsoleErrorIDs: consumedConsoleErrorIDs
+                    )
+                }
                 if isNewTask {
-                    activeAdoptedDraft = nil
-                    hasBoundAdoptedDraft = false
-                    dispatch.resetNewTaskSubmissionBinding()
+                    if stillSameTarget {
+                        activeAdoptedDraft = nil
+                        hasBoundAdoptedDraft = false
+                    }
+                    dispatch.resetNewTaskSubmissionBinding(matching: submittedBinding)
                 }
-                isSubmissionInFlight = false
-                onTaskCreated?(created)
+                if stillSameTarget {
+                    onTaskCreated?(created)
+                }
             } else {
-                isSubmissionInFlight = false
                 if isNewTask, let submittedBinding {
-                    dispatch.restoreNewTaskSubmissionBinding(submittedBinding)
-                    activeAdoptedDraft = previousAdoptedDraft
-                    hasBoundAdoptedDraft = hadBoundAdoptedDraft
+                    dispatch.restoreNewTaskSubmissionBindingIfUnchangedOrDefault(submittedBinding)
+                    if stillSameTarget {
+                        activeAdoptedDraft = previousAdoptedDraft
+                        hasBoundAdoptedDraft = hadBoundAdoptedDraft
+                    }
                 }
-                text = draftText
-                attachments = draftAttachments
+                if stillSameTarget {
+                    text = Self.mergeFailedDraftText(draftText: draftText, currentText: text)
+                    attachments = Self.mergeFailedDraftAttachments(
+                        draftAttachments: draftAttachments,
+                        currentAttachments: attachments
+                    )
+                }
             }
         }
     }
@@ -1257,6 +1484,7 @@ private struct SafariCruiseIconView: View {
 struct PaneComposerView: View {
     @ObservedObject var store: MonitorStore
     @EnvironmentObject var dispatch: DispatchStore
+    @EnvironmentObject private var webPreview: WebPreviewStore
     @Environment(\.isWorkspacePaneDimmed) private var isPaneDimmed
 
     let targetTask: ObservedTask?
@@ -1267,7 +1495,18 @@ struct PaneComposerView: View {
     @State private var attachments: [ComposerAttachment] = []
     @State private var editorHeight: CGFloat = 28
     @State private var isEditorFocused = false
+    @State private var isSubmissionInFlight = false
     @State private var sendButtonHovering = false
+    @State private var targetTracker = ComposerTargetIdentityTracker()
+
+    static func submissionTargetIdentity(for task: ObservedTask?, in store: MonitorStore) -> String {
+        guard let task else { return "__new_task__" }
+        return "thread:\(store.threadIdentity(for: task))"
+    }
+
+    private var currentTargetIdentity: String {
+        Self.submissionTargetIdentity(for: targetTask, in: store)
+    }
 
     init(store: MonitorStore,
          targetTask: ObservedTask?,
@@ -1301,11 +1540,11 @@ struct PaneComposerView: View {
     }
 
     private var hasContentToSend: Bool {
-        hasNonEmptyText || !attachments.isEmpty
+        hasNonEmptyText || !attachments.isEmpty || webPreview.hasActiveComposableContext
     }
 
     private var canSend: Bool {
-        hasContentToSend && !dispatch.isSubmitting && !isFollowUpTurnBusy
+        hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting && !isFollowUpTurnBusy
     }
 
     private var isSendHighlighted: Bool {
@@ -1366,6 +1605,19 @@ struct PaneComposerView: View {
         .padding(.top, 6)
         .padding(.bottom, 8)
         .background(Color.clear)
+        .onAppear {
+            targetTracker.currentKey = currentTargetIdentity
+        }
+        .onChange(of: currentTargetIdentity) { _, newIdentity in
+            targetTracker.currentKey = newIdentity
+            if targetTracker.inFlightSubmissionID != nil {
+                targetTracker.inFlightSubmissionID = nil
+                isSubmissionInFlight = false
+            }
+            if dispatch.submitError != nil {
+                dispatch.submitError = nil
+            }
+        }
         .onChange(of: isEditorFocused) { focused in
             if focused { onFocus() }
         }
@@ -1401,6 +1653,12 @@ struct PaneComposerView: View {
     private var composerRow: some View {
         let isMultiline = editorHeight > 36
         return VStack(alignment: .leading, spacing: 6) {
+            if webPreview.hasActiveComposableContext {
+                WebPreviewPinStrip(webPreview: webPreview)
+                    .padding(.horizontal, 4)
+                    .padding(.top, 2)
+            }
+
             if !attachments.isEmpty {
                 ComposerAttachmentStrip(attachments: $attachments)
                     .padding(.horizontal, 4)
@@ -1593,34 +1851,96 @@ struct PaneComposerView: View {
 
     private func submit() {
         let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!content.isEmpty || !attachments.isEmpty), canSend else { return }
+        let capturedTab = webPreview.activeTab
+        let capturedTabID = capturedTab.id
+        let capturedPageURL = capturedTab.resolvedURL?.absoluteString ?? capturedTab.urlString
+        let capturedViewport = capturedTab.viewportPreset
+        let capturedPins = webPreview.activePins
+        let capturedConsoleErrors = webPreview.shouldAttachActiveConsoleErrors ? webPreview.activeConsoleErrors : []
+        let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
+
+        guard (!content.isEmpty || !attachments.isEmpty || hasWebContext), canSend else { return }
+        let consumedPinIDs = Set(capturedPins.map(\.id))
+        let consumedConsoleErrorIDs = Set(capturedConsoleErrors.map(\.id))
         let draftText = text
         let draftAttachments = attachments
         let task = targetTask
+        let submittedTargetIdentity = currentTargetIdentity
+        let submissionID = UUID()
+        let submittedBinding = (task == nil) ? dispatch.currentNewTaskSubmissionBinding() : nil
+        targetTracker.currentKey = submittedTargetIdentity
+        targetTracker.inFlightSubmissionID = submissionID
+        isSubmissionInFlight = true
         text = ""
         attachments = []
+
         Task {
+            var finalAttachments = draftAttachments
+            let finalPrompt: String
+            if hasWebContext {
+                let snapshotURL = await webPreview.captureAnnotatedSnapshot(for: capturedTabID)
+                if let snapshotURL {
+                    finalAttachments.append(ComposerAttachment(url: snapshotURL))
+                }
+                finalPrompt = WebPreviewPromptFormatter.composePrompt(
+                    userText: content,
+                    pageURL: capturedPageURL,
+                    viewportPreset: capturedViewport,
+                    pins: capturedPins,
+                    consoleErrors: capturedConsoleErrors,
+                    hasAnnotatedSnapshot: snapshotURL != nil
+                )
+            } else {
+                finalPrompt = content
+            }
+
             let created: String?
             if let task {
                 created = await dispatch.submitFollowUpReference(
                     task: task,
                     threadIdentity: store.threadIdentity(for: task),
-                    prompt: content,
-                    attachments: draftAttachments,
+                    prompt: finalPrompt,
+                    attachments: finalAttachments,
                     monitor: store
                 )
             } else {
                 created = await dispatch.submitNewTaskReference(
-                    prompt: content,
-                    attachments: draftAttachments,
+                    prompt: finalPrompt,
+                    attachments: finalAttachments,
+                    binding: submittedBinding,
                     monitor: store
                 )
             }
+            let stillSameTarget = (targetTracker.currentKey == submittedTargetIdentity)
+            if targetTracker.inFlightSubmissionID == submissionID {
+                targetTracker.inFlightSubmissionID = nil
+                isSubmissionInFlight = false
+            }
             if let created {
-                onTaskCreated(created)
+                if hasWebContext {
+                    webPreview.consumeSubmittedContext(
+                        for: capturedTabID,
+                        consumedPinIDs: consumedPinIDs,
+                        consumedConsoleErrorIDs: consumedConsoleErrorIDs
+                    )
+                }
+                if task == nil {
+                    dispatch.resetNewTaskSubmissionBinding(matching: submittedBinding)
+                }
+                if stillSameTarget {
+                    onTaskCreated(created)
+                }
             } else {
-                text = draftText
-                attachments = draftAttachments
+                if let submittedBinding {
+                    dispatch.restoreNewTaskSubmissionBindingIfUnchangedOrDefault(submittedBinding)
+                }
+                if stillSameTarget {
+                    text = TaskComposerCard.mergeFailedDraftText(draftText: draftText, currentText: text)
+                    attachments = TaskComposerCard.mergeFailedDraftAttachments(
+                        draftAttachments: draftAttachments,
+                        currentAttachments: attachments
+                    )
+                }
             }
         }
     }
@@ -2436,6 +2756,190 @@ private struct ComposerAttachmentStrip: View {
             }
             .padding(.vertical, 1)
         }
+    }
+}
+
+struct WebPreviewPinStrip: View {
+    @ObservedObject var webPreview: WebPreviewStore
+    @State private var clearHovering = false
+
+    private static let badgeBlue = Color(red: 0.15, green: 0.39, blue: 0.92)
+
+    var body: some View {
+        let pins = webPreview.activePins
+        let attachConsole = webPreview.shouldAttachActiveConsoleErrors
+        let consoleCount = webPreview.activeConsoleErrors.count
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(pins) { pin in
+                    WebPreviewPinChip(pin: pin, badgeColor: Self.badgeBlue) {
+                        withAnimation(.snappy(duration: 0.10)) {
+                            webPreview.removePin(id: pin.id)
+                        }
+                    }
+                }
+
+                if attachConsole {
+                    WebPreviewConsoleChip(count: consoleCount) {
+                        withAnimation(.snappy(duration: 0.10)) {
+                            webPreview.attachConsoleErrors = false
+                        }
+                    }
+                }
+
+                if !pins.isEmpty {
+                    Button {
+                        withAnimation(.snappy(duration: 0.10)) {
+                            webPreview.clearActivePins()
+                        }
+                    } label: {
+                        Text("清空")
+                            .interfaceFont(size: 11, weight: .regular)
+                            .foregroundStyle(clearHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                            .padding(.horizontal, 7)
+                            .frame(height: 24)
+                            .background(
+                                Capsule()
+                                    .fill(clearHovering ? Color.primary.opacity(0.07) : Color.clear)
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .onHover { clearHovering = $0 }
+                    .help("清空当前页面全部指向标点")
+                }
+            }
+            .padding(.vertical, 1)
+        }
+    }
+}
+
+private struct WebPreviewPinChip: View {
+    let pin: PinnedDOMElement
+    let badgeColor: Color
+    let onRemove: () -> Void
+
+    @State private var hovering = false
+    @State private var removeHovering = false
+
+    var body: some View {
+        HStack(spacing: 5.5) {
+            Text(pin.badgeLabel)
+                .font(DS.Font.mono(10, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 5)
+                .frame(minWidth: 20, minHeight: 17)
+                .background(Capsule().fill(badgeColor))
+
+            Text(pin.tagBadgeText)
+                .font(DS.Font.mono(10.5))
+                .foregroundStyle(DS.Palette.textSecondary)
+                .lineLimit(1)
+
+            let summary = pin.chipSummaryText
+            if !summary.isEmpty {
+                Text(summary)
+                    .interfaceFont(size: 11.5, weight: pin.comment.isEmpty ? .regular : .medium)
+                    .foregroundStyle(pin.comment.isEmpty ? DS.Palette.textSecondary : DS.Palette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 168, alignment: .leading)
+            }
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(removeHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                    .frame(width: 15, height: 15)
+                    .background(
+                        Circle()
+                            .fill(removeHovering ? Color.primary.opacity(0.10) : Color.clear)
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .onHover { removeHovering = $0 }
+            .help("移除 \(pin.badgeLabel)")
+        }
+        .padding(.leading, 5)
+        .padding(.trailing, 5.5)
+        .frame(height: 25)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(badgeColor.opacity(hovering ? 0.11 : 0.065))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(badgeColor.opacity(hovering ? 0.34 : 0.22), lineWidth: 1)
+        )
+        .onHover { hovering = $0 }
+        .help(chipTooltip)
+    }
+
+    private var chipTooltip: String {
+        var lines = ["\(pin.badgeLabel) \(pin.descriptorTag)"]
+        if !pin.comment.isEmpty {
+            lines.append("批注：\(pin.comment)")
+        }
+        if let src = pin.sourceLocation, !src.isEmpty {
+            lines.append("源码：\(src)")
+        }
+        lines.append("Selector：\(pin.selector)")
+        return lines.joined(separator: "\n")
+    }
+}
+
+private struct WebPreviewConsoleChip: View {
+    let count: Int
+    let onRemove: () -> Void
+
+    @State private var hovering = false
+    @State private var removeHovering = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(DS.Palette.error)
+
+            Text("Console · \(count)")
+                .font(DS.Font.mono(10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(DS.Palette.textPrimary)
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(removeHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                    .frame(width: 15, height: 15)
+                    .background(
+                        Circle()
+                            .fill(removeHovering ? Color.primary.opacity(0.10) : Color.clear)
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .onHover { removeHovering = $0 }
+            .help("取消附带 Console 报错")
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 5.5)
+        .frame(height: 25)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(DS.Palette.error.opacity(hovering ? 0.13 : 0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(DS.Palette.error.opacity(hovering ? 0.36 : 0.24), lineWidth: 1)
+        )
+        .onHover { hovering = $0 }
+        .help("提交时附带当前页面捕获的 \(count) 条 Console 报错")
     }
 }
 

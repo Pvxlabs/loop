@@ -544,7 +544,7 @@ struct WorkspacePaneView: View {
     @State private var geminiHovering = false
 
     private var isDimmed: Bool {
-        isSplit && !isFocused
+        isSplit && !isFocused && !pane.target.isWebPreview
     }
 
     private var paneSurface: Color {
@@ -569,7 +569,7 @@ struct WorkspacePaneView: View {
                     )
                 )
 
-            if resolvedTask == nil && isSplit {
+            if resolvedTask == nil && !pane.target.isWebPreview && isSplit {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     GlassEffectContainer(spacing: 8) {
@@ -780,6 +780,13 @@ struct WorkspacePaneView: View {
             ArchivedPaneView(store: store)
                 .saturation(isDimmed ? 0.35 : 1.0)
                 .opacity(isDimmed ? 0.50 : 1.0)
+        } else if pane.target.isWebPreview {
+            WebPreviewView(
+                workspace: workspace,
+                side: side,
+                isSplit: isSplit,
+                onFocusPane: { focusWithoutAnimation() }
+            )
         } else if let section = pane.target.settingsSection {
             InlineSettingsPaneView(store: store, workspace: workspace, section: section)
                 .saturation(isDimmed ? 0.35 : 1.0)
@@ -1010,6 +1017,7 @@ private struct NewPaneChatView: View {
     @ObservedObject var store: MonitorStore
     @ObservedObject var workspace: WorkspaceStore
     @EnvironmentObject private var dispatch: DispatchStore
+    @EnvironmentObject private var webPreview: WebPreviewStore
     let onCreated: (String) -> Void
 
     @Namespace private var launchNS
@@ -1060,7 +1068,21 @@ private struct NewPaneChatView: View {
                             mode: .newTask,
                             onTaskCreated: onCreated,
                             onSubmitNewTask: { prompt, attachments in
-                                beginInPlaceLaunch(prompt: prompt, attachments: attachments)
+                                beginInPlaceLaunch(
+                                    PreparedNewTaskSubmission(
+                                        finalPrompt: prompt,
+                                        finalAttachments: attachments,
+                                        rawDraftText: prompt,
+                                        rawDraftAttachments: attachments,
+                                        submittedBinding: dispatch.currentNewTaskSubmissionBinding(),
+                                        webTabID: nil,
+                                        consumedPinIDs: [],
+                                        consumedConsoleErrorIDs: []
+                                    )
+                                )
+                            },
+                            onSubmitPreparedNewTask: { prepared in
+                                beginInPlaceLaunch(prepared)
                             },
                             restoredDraft: restoredDraft
                         )
@@ -1082,14 +1104,17 @@ private struct NewPaneChatView: View {
         }
     }
 
-    private func beginInPlaceLaunch(prompt: String, attachments: [ComposerAttachment]) {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func beginInPlaceLaunch(_ prepared: PreparedNewTaskSubmission) {
+        let trimmedPrompt = prepared.finalPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let basePrompt = trimmedPrompt.isEmpty ? "请查看并处理以下附件：" : trimmedPrompt
-        let displayPrompt = ComposerAttachment.composeDisplayPrompt(text: basePrompt, attachments: attachments)
+        let displayPrompt = ComposerAttachment.composeDisplayPrompt(
+            text: basePrompt,
+            attachments: prepared.finalAttachments
+        )
         let providerID = dispatch.selectedCLI.lowercased()
         let providerName = CLIProviderOption.displayName(for: providerID)
         let startedAt = Date()
-        let submittedBinding = dispatch.currentNewTaskSubmissionBinding()
+        let submittedBinding = prepared.submittedBinding
 
         restoredDraft = nil
         withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
@@ -1103,12 +1128,20 @@ private struct NewPaneChatView: View {
 
         Task {
             let created = await dispatch.submitNewTaskReference(
-                prompt: prompt,
-                attachments: attachments,
+                prompt: prepared.finalPrompt,
+                attachments: prepared.finalAttachments,
+                binding: submittedBinding,
                 monitor: store
             )
             if let created {
-                dispatch.resetNewTaskSubmissionBinding()
+                if let webTabID = prepared.webTabID, prepared.hasWebContext {
+                    webPreview.consumeSubmittedContext(
+                        for: webTabID,
+                        consumedPinIDs: prepared.consumedPinIDs,
+                        consumedConsoleErrorIDs: prepared.consumedConsoleErrorIDs
+                    )
+                }
+                dispatch.resetNewTaskSubmissionBinding(matching: submittedBinding)
                 let elapsed = Date().timeIntervalSince(startedAt)
                 let remaining = max(0, 0.30 - elapsed)
                 if remaining > 0.01 {
@@ -1116,10 +1149,10 @@ private struct NewPaneChatView: View {
                 }
                 onCreated(created)
             } else {
-                dispatch.restoreNewTaskSubmissionBinding(submittedBinding)
+                dispatch.restoreNewTaskSubmissionBindingIfUnchangedOrDefault(submittedBinding)
                 restoredDraft = ComposerDraftRestore(
-                    text: prompt,
-                    attachments: attachments,
+                    text: prepared.rawDraftText,
+                    attachments: prepared.rawDraftAttachments,
                     capsuleID: submittedBinding.capsuleID,
                     workspace: submittedBinding.workspace,
                     readOnly: submittedBinding.readOnly

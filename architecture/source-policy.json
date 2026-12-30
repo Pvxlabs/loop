@@ -2203,6 +2203,21 @@
   "MonitorApp/Tests/LoopTests/SupervisorUsageDisplayTests.swift": {
    "role": "qualification"
   },
+  "MonitorApp/Sources/Loop/WebInspectorScript.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/Sources/Loop/WebPreviewModels.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/Sources/Loop/WebPreviewStore.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/Sources/Loop/WebPreviewView.swift": {
+   "role": "ui"
+  },
+  "MonitorApp/Tests/LoopTests/WebPreviewTests.swift": {
+   "role": "qualification"
+  },
   "scripts/check.sh": {
    "role": "glue"
   }
