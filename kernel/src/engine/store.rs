@@ -1070,6 +1070,12 @@ impl Store {
             .map_err(|_| "ENGINE_STORE_UNAVAILABLE".into())
     }
 
+    /// Test-only probe: true when no SQLite connection guard is currently held.
+    #[cfg(test)]
+    pub(crate) fn lock_is_free(&self) -> bool {
+        self.connection.try_lock().is_ok()
+    }
+
     pub fn schema_version(&self) -> Result<String> {
         let connection = self.lock()?;
         db(connection.query_row(
@@ -2814,16 +2820,24 @@ impl Store {
     }
 
     /// Fail a still-QUEUED task that could not be prepared for execution.
+    ///
+    /// This bypasses `finish()`, so it owns the terminal FAILED callback: only
+    /// the call that actually flips `QUEUED -> FAILED` notifies, and the
+    /// callback is spawned after the SQLite connection guard is released.
     pub fn fail_queued(&self, task_ref: &str, code: &str) -> Result<()> {
         let now = model::now();
         let connection = self.lock()?;
-        db(connection.execute(
+        let changed = db(connection.execute(
             "UPDATE tasks SET state = 'FAILED', stage = 'FAILED', completed_at = ?1, \
              updated_at = ?1, last_progress_at = ?1, error_code = ?2, \
              result_status = 'FAILED', queue_reason = NULL \
              WHERE task_ref = ?3 AND state = 'QUEUED'",
             params![now, code, task_ref],
         ))?;
+        drop(connection);
+        if changed > 0 {
+            crate::engine::callback_notify::spawn_task_callback(self, task_ref, model::TASK_FAILED);
+        }
         Ok(())
     }
 
@@ -3852,6 +3866,14 @@ impl Store {
                 model::TASK_CANCELLED,
                 converge.as_ref(),
             );
+            // Terminal CANCELLED settled here never passes through `finish()`,
+            // so emit the single user-cancel callback after the connection lock
+            // is released (mirrors the `finish()` callback contract).
+            crate::engine::callback_notify::spawn_task_callback(
+                self,
+                task_ref,
+                model::TASK_CANCELLED,
+            );
             return Ok(CancelOutcome::Cancelled);
         }
         if stage == model::STAGE_WAITING_JOBS {
@@ -4041,6 +4063,13 @@ impl Store {
                         None,
                     );
                 }
+                // Terminal CANCELLED settled here never passes through `finish()`;
+                // the connection lock is already released above, so notify once.
+                crate::engine::callback_notify::spawn_task_callback(
+                    self,
+                    task_ref,
+                    model::TASK_CANCELLED,
+                );
                 return Ok(CancelOutcome::Cancelled);
             }
             return Ok(CancelOutcome::Requested);
@@ -5593,6 +5622,10 @@ impl Store {
         // the task parked while a supervised job process still lives, converge
         // cancelling tasks to CANCELLED, and fail genuinely interrupted tasks.
         let mut deferred_cancel_waiting: Vec<String> = Vec::new();
+        // Terminal rows recovered here bypass `finish()`, so collect their
+        // callback events and dispatch them only after the SQLite lock is
+        // released below.
+        let mut recovered_callbacks: Vec<(String, &'static str)> = Vec::new();
         let waiting: Vec<(String, Option<String>)> = {
             let mut statement = db(transaction.prepare(
                 "SELECT task_ref, cancel_requested_at FROM tasks \
@@ -5660,6 +5693,7 @@ impl Store {
                     Some(&now),
                     &json!({"outcome": "CANCELLED", "stage": "WAITING_JOBS"}),
                 )?;
+                recovered_callbacks.push((task_ref.clone(), model::TASK_CANCELLED));
                 continue;
             }
             for (job_ref, _, _) in &jobs {
@@ -5684,6 +5718,7 @@ impl Store {
                 Some(&now),
                 &json!({"error_code": "ENGINE_RESTARTED", "stage": "WAITING_JOBS"}),
             )?;
+            recovered_callbacks.push((task_ref.clone(), model::TASK_FAILED));
         }
 
         // 4. Inspect unfinished executions: complete if terminal evidence already
@@ -5913,11 +5948,20 @@ impl Store {
                 Some(&now),
                 &json!({"outcome": "FAILED", "error_code": "ENGINE_RESTARTED"}),
             )?;
+            recovered_callbacks.push((task_ref.clone(), model::TASK_FAILED));
         }
         db(transaction.commit())?;
         drop(connection);
         for task_ref in deferred_cancel_waiting {
             let _ = self.request_cancel(&task_ref);
+        }
+        // Restart-recovered terminal rows (FAILED with ENGINE_RESTARTED,
+        // CANCELLED while WAITING_JOBS) are genuine terminal transitions that
+        // bypass `finish()`. Notify once per task following the same callback
+        // contract as `finish()`, strictly after the SQLite lock is released.
+        // (`deferred_cancel_waiting` tasks are notified by `request_cancel`.)
+        for (task_ref, event) in recovered_callbacks {
+            crate::engine::callback_notify::spawn_task_callback(self, &task_ref, event);
         }
         let _ = crate::engine::campaigns::reconcile_active_campaigns(self);
         Ok(interrupted.len())
@@ -8596,5 +8640,95 @@ value = 0.0
         let updated_job = store.get_job("job_p1b_starting").unwrap().unwrap();
         assert_eq!(updated_job.pid, Some(child_pid));
         assert_eq!(updated_job.pgid, Some(child_pid));
+    }
+
+    #[test]
+    fn fail_queued_emits_terminal_failed_callback_once_outside_lock() {
+        use crate::engine::callback_notify::{EVENT_FAILED, should_notify, test_hook};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("fail_queued_callback.sqlite3")).unwrap();
+        let task = store
+            .submit(SubmitRequest {
+                provider: "claude".into(),
+                workspace: dir.path().display().to_string(),
+                prompt: "do work".into(),
+                title: Some("Queued Failure".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: None,
+                callback_chat: Some("gemini-chat-fail-queued".into()),
+            })
+            .unwrap();
+
+        store.fail_queued(&task.task_ref, "PREPARE_FAILED").unwrap();
+
+        let failed = store.get_task(&task.task_ref).unwrap().unwrap();
+        assert_eq!(failed.state, model::TASK_FAILED);
+        assert_eq!(failed.error_code.as_deref(), Some("PREPARE_FAILED"));
+        assert!(should_notify(
+            &failed.task_ref,
+            &failed.execution_mode,
+            failed.callback_chat.as_deref(),
+            false,
+        ));
+        let recorded = test_hook::take(&task.task_ref);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].event, EVENT_FAILED);
+        assert!(
+            recorded[0].lock_free,
+            "callback must spawn after the SQLite connection lock is released"
+        );
+
+        // A second call is a no-op because the task already left QUEUED.
+        store.fail_queued(&task.task_ref, "PREPARE_FAILED").unwrap();
+        assert!(test_hook::take(&task.task_ref).is_empty());
+    }
+
+    #[test]
+    fn queued_cancel_emits_cancelled_callback_once_outside_lock() {
+        use crate::engine::callback_notify::{EVENT_CANCELLED, test_hook};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cancel_callback.sqlite3")).unwrap();
+        let task = store
+            .submit(SubmitRequest {
+                provider: "claude".into(),
+                workspace: dir.path().display().to_string(),
+                prompt: "do work".into(),
+                title: Some("Queued Cancel".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: None,
+                callback_chat: Some("gemini-chat-cancel-queued".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.request_cancel(&task.task_ref).unwrap(),
+            CancelOutcome::Cancelled
+        );
+        let recorded = test_hook::take(&task.task_ref);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].event, EVENT_CANCELLED);
+        assert!(
+            recorded[0].lock_free,
+            "callback must spawn after the SQLite connection lock is released"
+        );
+
+        // Repeating cancel on a terminal task neither rewrites nor re-notifies.
+        assert_eq!(
+            store.request_cancel(&task.task_ref).unwrap(),
+            CancelOutcome::Terminal
+        );
+        assert!(test_hook::take(&task.task_ref).is_empty());
     }
 }

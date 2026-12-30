@@ -679,10 +679,51 @@ fn run_curl_once(
     Ok(())
 }
 
+/// Test-only capture of callback invocations so unit tests can assert terminal
+/// transition delivery decisions without spawning background threads.
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct RecordedCallback {
+        pub(crate) task_ref: String,
+        pub(crate) event: String,
+        /// True when the store's SQLite mutex was free at spawn time, proving
+        /// the caller released its connection guard before notifying.
+        pub(crate) lock_free: bool,
+    }
+
+    fn recorded() -> &'static Mutex<Vec<RecordedCallback>> {
+        static RECORDED: OnceLock<Mutex<Vec<RecordedCallback>>> = OnceLock::new();
+        RECORDED.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(crate) fn record(task_ref: &str, event: &str, lock_free: bool) {
+        recorded().lock().unwrap().push(RecordedCallback {
+            task_ref: task_ref.to_owned(),
+            event: event.to_owned(),
+            lock_free,
+        });
+    }
+
+    /// Drain recorded invocations for one specific `task_ref`.
+    pub(crate) fn take(task_ref: &str) -> Vec<RecordedCallback> {
+        let mut guard = recorded().lock().unwrap();
+        let (matched, rest): (Vec<_>, Vec<_>) = guard
+            .drain(..)
+            .partition(|entry| entry.task_ref == task_ref);
+        *guard = rest;
+        matched
+    }
+}
+
 /// Fire-and-forget callback for a task transition. Reads the row, then hands
 /// config loading and delivery to a detached background thread.
 pub fn spawn_task_callback(store: &Store, task_ref: &str, event: &str) {
     if cfg!(test) || task_ref.starts_with("tsk_ext_") {
+        #[cfg(test)]
+        test_hook::record(task_ref, event, store.lock_is_free());
         return;
     }
     let Ok(Some(task)) = store.get_task(task_ref) else {
