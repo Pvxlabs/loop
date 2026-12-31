@@ -1029,4 +1029,86 @@ final class ActivityStreamTests: XCTestCase {
         """
         XCTAssertFalse(ToolOutputSummary.isBenignProbeExitOne(text: panicWithDiff, toolName: "run_command"))
     }
+
+    func testAgyAskQuestionToolCallSurfacesLivePendingQuestionAndClearsOnToolResult() throws {
+        let askPayload = """
+        **Tool · ask_question**
+
+        > {"questions":[{"is_multi_select":false,"options":["(Recommended) 前后端一起改","仅前端移除该按钮","保留轮换功能但优化展示"],"question":"如何处理 Webhook Key 显示与按钮？"}]}
+        """
+        let proseMsg = ActivityMessage(
+            id: "m_prose",
+            ordinal: 1,
+            revision: 1,
+            timestampMs: 1_700_000_001_000,
+            kind: "message",
+            text: "请确认你希望采用哪种改法：",
+            truncated: false,
+            role: "assistant",
+            itemType: "message",
+            eventKind: "provider.assistant.message",
+            ephemeral: false
+        )
+        let askMsg = ActivityMessage(
+            id: "m_ask",
+            ordinal: 2,
+            revision: 1,
+            timestampMs: 1_700_000_002_000,
+            kind: "tool_use",
+            text: askPayload,
+            truncated: false,
+            role: "assistant",
+            itemType: "tool_call",
+            eventKind: "provider.assistant.tool_use",
+            toolName: "ask_question",
+            toolUseId: "agy_step_34_0",
+            ephemeral: true
+        )
+
+        let waitingTranscript = ChatTranscriptBuilder.build(
+            from: [proseMsg, askMsg],
+            knownUserPrompt: "去掉加密按钮",
+            isTerminal: false
+        )
+        let liveQ = try XCTUnwrap(waitingTranscript.livePendingQuestion)
+        XCTAssertEqual(liveQ.toolUseId, "agy_step_34_0")
+        XCTAssertEqual(liveQ.effectiveQuestions.count, 1)
+        XCTAssertEqual(liveQ.effectiveQuestions[0].question, "如何处理 Webhook Key 显示与按钮？")
+        XCTAssertEqual(
+            liveQ.effectiveQuestions[0].options.map(\.label),
+            ["(Recommended) 前后端一起改", "仅前端移除该按钮", "保留轮换功能但优化展示"]
+        )
+        XCTAssertEqual(waitingTranscript.liveActivityLabel, "等待你的选择…")
+        XCTAssertFalse(
+            waitingTranscript.entries.contains {
+                if case .executionGroup = $0 { return true }
+                return false
+            },
+            "ask_question must not emit a redundant 'Used ask_question' execution group above the choice card"
+        )
+
+        let resultMsg = ActivityMessage(
+            id: "m_res",
+            ordinal: 3,
+            revision: 1,
+            timestampMs: 1_700_000_005_000,
+            kind: "tool_result",
+            text: "**Tool result**\n\n> (Recommended) 前后端一起改",
+            truncated: false,
+            role: "assistant",
+            itemType: "tool_result",
+            eventKind: "provider.user.tool_result",
+            toolName: "ask_question",
+            toolUseId: "agy_step_34_0",
+            isError: false,
+            ephemeral: true
+        )
+        let answeredTranscript = ChatTranscriptBuilder.build(
+            from: [proseMsg, askMsg, resultMsg],
+            knownUserPrompt: "去掉加密按钮",
+            isTerminal: false
+        )
+        XCTAssertNil(answeredTranscript.livePendingQuestion)
+    }
 }
+

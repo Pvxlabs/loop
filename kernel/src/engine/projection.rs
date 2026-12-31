@@ -105,6 +105,9 @@ const ACTIVITY_TEXT_BYTES: usize = 16_000;
 /// A tool call collapses to a short structured line; unknown tools keep a
 /// bounded parameter digest instead of their full JSON input.
 const TOOL_DETAIL_CHARS: usize = 180;
+/// Interactive question tools preserve their structured option payload so the
+/// client activity stream can render choices immediately before the next task poll.
+const QUESTION_DETAIL_CHARS: usize = 4_096;
 /// Successful tool results keep at most this many characters in Activity.
 /// Raw command/source output remains in SQLite for audit.
 const TOOL_OUTPUT_CHARS: usize = 320;
@@ -2096,7 +2099,12 @@ fn tool_use_text(payload: &Value, workspace: Option<&str>) -> String {
             } else {
                 serde_json::to_string(&input).unwrap_or_default()
             };
-            let detail = clip_chars(&detail, TOOL_DETAIL_CHARS);
+            let max_chars = if crate::engine::transcript::is_question_tool(name) {
+                QUESTION_DETAIL_CHARS
+            } else {
+                TOOL_DETAIL_CHARS
+            };
+            let detail = clip_chars(&detail, max_chars);
             if detail.is_empty() || detail == "null" || detail == "{}" {
                 format!("**Tool · {name}**")
             } else {

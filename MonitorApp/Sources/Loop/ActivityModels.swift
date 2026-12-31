@@ -1241,11 +1241,155 @@ enum ChatTranscriptEntry: Identifiable, Equatable {
     }
 }
 
+enum QuestionToolParser {
+    private static let questionToolNames: Set<String> = [
+        "askuserquestion", "ask_user_question",
+        "ask_question", "askquestion",
+        "ask_questions", "askquestions",
+        "loop_ask_user"
+    ]
+
+    static func isQuestionToolName(_ rawName: String?) -> Bool {
+        guard let rawName else { return false }
+        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let dotLeaf = lower.components(separatedBy: CharacterSet(charactersIn: ".:")).last ?? lower
+        let leaf = dotLeaf.components(separatedBy: "__").last ?? dotLeaf
+        return questionToolNames.contains(leaf)
+    }
+
+    static func parse(_ msg: ActivityMessage) -> PendingQuestion? {
+        if let itemType = msg.itemType, itemType != "tool_call" {
+            return nil
+        }
+        let normalized = msg.text.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        guard let firstIdx = lines.firstIndex(where: {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }) else { return nil }
+
+        let plainHeader = lines[firstIdx]
+            .trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: "**", with: "")
+            .trimmingCharacters(in: .whitespaces)
+
+        var matchedTool = isQuestionToolName(msg.toolName)
+        if !matchedTool {
+            let lowerHeader = plainHeader.lowercased()
+            if lowerHeader.hasPrefix("tool ·") || lowerHeader.hasPrefix("tool:") {
+                let headerTool = plainHeader
+                    .components(separatedBy: CharacterSet(charactersIn: "·:"))
+                    .dropFirst()
+                    .joined(separator: ":")
+                    .trimmingCharacters(in: .whitespaces)
+                matchedTool = isQuestionToolName(headerTool)
+            }
+        }
+        guard matchedTool else { return nil }
+
+        let bodyLines = lines[(firstIdx + 1)...].compactMap { raw -> String? in
+            var s = raw.trimmingCharacters(in: .whitespaces)
+            while s.hasPrefix(">") {
+                s.removeFirst()
+                s = s.trimmingCharacters(in: .whitespaces)
+            }
+            return s.isEmpty ? nil : s
+        }
+        var candidate = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return nil }
+        let wasClipped = candidate.hasSuffix("…")
+        if wasClipped {
+            candidate.removeLast()
+        }
+        guard let data = candidate.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        return buildPendingQuestion(from: dict, toolUseId: msg.toolUseId ?? msg.id, truncated: wasClipped)
+    }
+
+    private static func parseOptions(_ raw: Any?) -> [PendingQuestionOption] {
+        guard let arr = raw as? [Any] else { return [] }
+        var result: [PendingQuestionOption] = []
+        for elem in arr {
+            if let str = elem as? String {
+                let label = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !label.isEmpty {
+                    result.append(PendingQuestionOption(label: label, description: nil))
+                }
+            } else if let obj = elem as? [String: Any] {
+                let label = ["label", "text", "title", "value"]
+                    .compactMap { obj[$0] as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty })
+                guard let label else { continue }
+                let desc = ["description", "detail"]
+                    .compactMap { obj[$0] as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty })
+                result.append(PendingQuestionOption(label: label, description: desc))
+            }
+        }
+        return result
+    }
+
+    private static func parseMultiSelect(_ dict: [String: Any]) -> Bool {
+        for key in ["multiSelect", "multi_select", "is_multi_select", "isMultiSelect"] {
+            if let flag = dict[key] as? Bool { return flag }
+        }
+        return false
+    }
+
+    private static func parseQuestionItem(_ dict: [String: Any]) -> PendingQuestionItem? {
+        let prompt = ["question", "prompt", "title"]
+            .compactMap { dict[$0] as? String }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let header = (dict["header"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHeader = (header?.isEmpty == false) ? header : nil
+        let options = parseOptions(dict["options"])
+        guard !prompt.isEmpty || !options.isEmpty else { return nil }
+        return PendingQuestionItem(
+            question: prompt,
+            header: cleanHeader,
+            options: options,
+            multiSelect: parseMultiSelect(dict)
+        )
+    }
+
+    private static func buildPendingQuestion(
+        from dict: [String: Any],
+        toolUseId: String?,
+        truncated: Bool
+    ) -> PendingQuestion? {
+        var items: [PendingQuestionItem] = []
+        if let rawList = dict["questions"] as? [[String: Any]] {
+            items = rawList.compactMap(parseQuestionItem)
+        }
+        if items.isEmpty, let single = parseQuestionItem(dict) {
+            items = [single]
+        }
+        guard let first = items.first else { return nil }
+        return PendingQuestion(
+            toolUseId: toolUseId,
+            question: first.question,
+            header: first.header,
+            options: first.options,
+            multiSelect: first.multiSelect,
+            questions: items,
+            truncated: truncated,
+            source: "activity_tool_call"
+        )
+    }
+}
+
 struct ChatTranscriptSnapshot: Equatable {
     let entries: [ChatTranscriptEntry]
     let liveThinking: Bool
     let latestPlan: TaskPlanSnapshot?
     let liveActivityLabel: String
+    var livePendingQuestion: PendingQuestion? = nil
 }
 
 enum ChatTranscriptBuilder {
@@ -1253,6 +1397,7 @@ enum ChatTranscriptBuilder {
         case noise(injectedPromptBytes: Int?)
         case thinking(String)
         case plan(TaskPlanSnapshot)
+        case question(PendingQuestion)
         case user(String)
         case tool(ExecutionStepKind, title: String, detail: String?)
         case assistant(String, isFinal: Bool)
@@ -1264,6 +1409,10 @@ enum ChatTranscriptBuilder {
         }
         let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
         return TaskPlanParser.parse(trimmed) != nil
+    }
+
+    static func isQuestionMessage(_ msg: ActivityMessage) -> Bool {
+        QuestionToolParser.parse(msg) != nil
     }
 
     static func isEphemeralExecutionMessage(_ msg: ActivityMessage, includePlan: Bool) -> Bool {
@@ -1280,7 +1429,7 @@ enum ChatTranscriptBuilder {
             case "reasoning", "tool_result":
                 return true
             case "tool_call":
-                if isPlanMessage(msg) {
+                if isPlanMessage(msg) || isQuestionMessage(msg) {
                     return includePlan
                 }
                 return true
@@ -1304,7 +1453,7 @@ enum ChatTranscriptBuilder {
         switch role {
         case .thinking, .tool:
             return true
-        case .plan:
+        case .plan, .question:
             return includePlan
         case .noise, .user, .assistant:
             return false
@@ -1348,6 +1497,9 @@ enum ChatTranscriptBuilder {
         var pendingAssistant: (id: String, text: String, prepared: MarkdownContent?, date: Date?, isFinal: Bool, truncated: Bool)?
         var lastWasThinking = false
         var latestPlan: TaskPlanSnapshot? = nil
+        var livePendingQuestion: PendingQuestion? = nil
+        var activeQuestionToolUseID: String? = nil
+        var questionToolUseIDs: Set<String> = []
         var liveActivityLabel = "Starting session..."
         var expectedInjectedBytes: Int? = nil
         var expectUserPromptNext = false
@@ -1402,6 +1554,26 @@ enum ChatTranscriptBuilder {
         }
 
         for msg in messages {
+            if msg.eventKind == "provider.tmux.input_injected" ||
+                msg.eventKind == "provider.engine.input_received" ||
+                msg.eventKind == "provider.engine.waiting_input_cleared" {
+                livePendingQuestion = nil
+                activeQuestionToolUseID = nil
+            }
+            if msg.itemType == "tool_result" {
+                if let tid = msg.toolUseId, questionToolUseIDs.contains(tid) {
+                    if activeQuestionToolUseID == nil || activeQuestionToolUseID == tid {
+                        livePendingQuestion = nil
+                        activeQuestionToolUseID = nil
+                    }
+                    continue
+                }
+                if livePendingQuestion != nil && (msg.toolUseId == nil || activeQuestionToolUseID == nil) {
+                    livePendingQuestion = nil
+                    activeQuestionToolUseID = nil
+                }
+            }
+
             let role = classify(
                 msg,
                 expectUserPrompt: expectUserPromptNext,
@@ -1419,6 +1591,8 @@ enum ChatTranscriptBuilder {
             case .thinking(let summary):
                 expectUserPromptNext = false
                 expectedInjectedBytes = nil
+                livePendingQuestion = nil
+                activeQuestionToolUseID = nil
                 stampLastThinkingDuration(until: msg.date)
                 flushAssistant()
                 lastWasThinking = true
@@ -1438,7 +1612,9 @@ enum ChatTranscriptBuilder {
                 flushAssistant()
                 lastWasThinking = false
                 latestPlan = snapshot
-                liveActivityLabel = "Updating plan..."
+                if livePendingQuestion == nil {
+                    liveActivityLabel = "Updating plan..."
+                }
                 appendStep(ExecutionStep(
                     id: msg.id,
                     kind: .plan,
@@ -1447,9 +1623,23 @@ enum ChatTranscriptBuilder {
                     rawText: msg.text,
                     date: msg.date
                 ))
+            case .question(let parsedQuestion):
+                expectUserPromptNext = false
+                expectedInjectedBytes = nil
+                stampLastThinkingDuration(until: msg.date)
+                flushAssistant()
+                lastWasThinking = false
+                livePendingQuestion = parsedQuestion
+                if let tid = parsedQuestion.toolUseId, !tid.isEmpty {
+                    activeQuestionToolUseID = tid
+                    questionToolUseIDs.insert(tid)
+                }
+                liveActivityLabel = "等待你的选择…"
             case .user(let text):
                 expectUserPromptNext = false
                 expectedInjectedBytes = nil
+                livePendingQuestion = nil
+                activeQuestionToolUseID = nil
                 stampLastThinkingDuration(until: msg.date)
                 lastWasThinking = false
                 flushGroup()
@@ -1468,19 +1658,26 @@ enum ChatTranscriptBuilder {
             case .tool(let kind, let title, let detail):
                 expectUserPromptNext = false
                 expectedInjectedBytes = nil
+                if kind == .result && livePendingQuestion != nil {
+                    livePendingQuestion = nil
+                    activeQuestionToolUseID = nil
+                    continue
+                }
                 stampLastThinkingDuration(until: msg.date)
                 lastWasThinking = false
                 flushAssistant()
-                switch kind {
-                case .command: liveActivityLabel = "Running command..."
-                case .read: liveActivityLabel = "Reading files..."
-                case .search: liveActivityLabel = "Searching codebase..."
-                case .edit: liveActivityLabel = "Editing files..."
-                case .tool: liveActivityLabel = "Running tool..."
-                case .result: liveActivityLabel = "Analyzing output..."
-                case .error: liveActivityLabel = "Handling error..."
-                case .thinking: liveActivityLabel = "Thinking..."
-                case .plan: liveActivityLabel = "Updating plan..."
+                if livePendingQuestion == nil {
+                    switch kind {
+                    case .command: liveActivityLabel = "Running command..."
+                    case .read: liveActivityLabel = "Reading files..."
+                    case .search: liveActivityLabel = "Searching codebase..."
+                    case .edit: liveActivityLabel = "Editing files..."
+                    case .tool: liveActivityLabel = "Running tool..."
+                    case .result: liveActivityLabel = "Analyzing output..."
+                    case .error: liveActivityLabel = "Handling error..."
+                    case .thinking: liveActivityLabel = "Thinking..."
+                    case .plan: liveActivityLabel = "Updating plan..."
+                    }
                 }
                 appendStep(ExecutionStep(
                     id: msg.id,
@@ -1493,6 +1690,8 @@ enum ChatTranscriptBuilder {
             case .assistant(let rawText, let isFinal):
                 expectUserPromptNext = false
                 expectedInjectedBytes = nil
+                livePendingQuestion = nil
+                activeQuestionToolUseID = nil
                 stampLastThinkingDuration(until: msg.date)
                 lastWasThinking = false
                 liveActivityLabel = isFinal ? "Completed" : "Generating response..."
@@ -1603,7 +1802,8 @@ enum ChatTranscriptBuilder {
             entries: entries,
             liveThinking: lastWasThinking,
             latestPlan: latestPlan,
-            liveActivityLabel: liveActivityLabel
+            liveActivityLabel: liveActivityLabel,
+            livePendingQuestion: isTerminal ? nil : livePendingQuestion
         )
     }
 
@@ -1730,6 +1930,9 @@ enum ChatTranscriptBuilder {
             if let planSnapshot = TaskPlanParser.parse(trimmed) {
                 return .plan(planSnapshot)
             }
+            if let questionSnapshot = QuestionToolParser.parse(msg) {
+                return .question(questionSnapshot)
+            }
             if let parsed = parseInlineToolLine(plainFirstLine, fullText: trimmed) {
                 return .tool(parsed.kind, title: parsed.title, detail: parsed.detail)
             }
@@ -1819,6 +2022,9 @@ enum ChatTranscriptBuilder {
             "tmux unavailable",
             "result received",
             "prompt accepted",
+            "waiting for operator input",
+            "operator input injected",
+            "operator input resolved",
         ]
         if lifecyclePrefixes.contains(where: { lifecycleCandidate.hasPrefix($0) }) {
             return .noise(injectedPromptBytes: nil)
@@ -1833,6 +2039,9 @@ enum ChatTranscriptBuilder {
         // Structured plan updates (`**Plan**` or `**Tool · update_steps**` / `TodoWrite`)
         if lowerKind != "result", let planSnapshot = TaskPlanParser.parse(trimmed) {
             return .plan(planSnapshot)
+        }
+        if lowerKind != "result", let questionSnapshot = QuestionToolParser.parse(msg) {
+            return .question(questionSnapshot)
         }
 
         if lowerKind == "user" || lowerKind == "prompt" {

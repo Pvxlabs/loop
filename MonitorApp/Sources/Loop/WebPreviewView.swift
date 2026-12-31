@@ -757,6 +757,11 @@ private struct PreviewTargetPillButton: View {
                     LayerSpinner(color: DS.Palette.running)
                         .frame(width: 10, height: 10)
                         .frame(width: 12, height: 12)
+                } else if let task, (task.stage == "WAITING_INPUT" || task.pendingQuestion != nil) {
+                    Image(systemName: "questionmark.circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DS.Palette.warning)
+                        .frame(width: 12, height: 12)
                 } else if let task {
                     let status = store.status(of: task)
                     StatusGlyphView(
@@ -836,7 +841,11 @@ private struct PreviewTargetPillButton: View {
 
         if let ref = boundTaskRef {
             if !isSplit {
-                addAction("在左侧分屏查看对话", symbol: "rectangle.split.2x1") {
+                let waitingChoice = task.map { $0.stage == "WAITING_INPUT" || $0.pendingQuestion != nil } ?? false
+                addAction(
+                    waitingChoice ? "查看待确认选项（左侧分屏）" : "在左侧分屏查看对话",
+                    symbol: waitingChoice ? "questionmark.circle" : "rectangle.split.2x1"
+                ) {
                     var tx = Transaction()
                     tx.disablesAnimations = true
                     tx.animation = nil

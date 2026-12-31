@@ -307,15 +307,25 @@ struct TaskComposerCard: View {
         webPreview.hasActiveComposableContext
     }
 
+    private var isWaitingForUserInput: Bool {
+        guard pendingAssignedTaskRefForActiveThread == nil,
+              case .followUp(let task, _) = mode,
+              isFollowUpTurnBusy else { return false }
+        return task.stage == "WAITING_INPUT" || task.pendingQuestion != nil
+    }
+
     private var hasContentToSend: Bool {
         hasNonEmptyText || !attachments.isEmpty || hasWebAnnotationContext
     }
 
     private var canSend: Bool {
-        hasContentToSend &&
-        !isSubmissionInFlight &&
-        !dispatch.isSubmitting &&
-        !isFollowUpTurnBusy
+        if isWaitingForUserInput {
+            return hasNonEmptyText && !isSubmissionInFlight && !dispatch.isSubmitting
+        }
+        return hasContentToSend &&
+            !isSubmissionInFlight &&
+            !dispatch.isSubmitting &&
+            !isFollowUpTurnBusy
     }
 
     /// Circular send button lights up with theme accent color as soon as the
@@ -478,7 +488,7 @@ struct TaskComposerCard: View {
                         text: $text,
                         dynamicHeight: $editorHeight,
                         isFocused: $isEditorFocused,
-                        placeholder: "回复 \(task.providerDisplayName)…",
+                        placeholder: isWaitingForUserInput ? "输入回复或选择上方选项…" : "回复 \(task.providerDisplayName)…",
                         minHeight: 28,
                         maxHeight: 168,
                         verticalInset: 5,
@@ -698,7 +708,7 @@ struct TaskComposerCard: View {
     }
 
     private var sendButton: some View {
-        let runningMode = isFollowUpTurnBusy
+        let runningMode = isFollowUpTurnBusy && !(isWaitingForUserInput && hasNonEmptyText)
         let stoppedMode = !runningMode && isFollowUpTurnStopped && !hasContentToSend
         let isActionMode = runningMode || stoppedMode
         let buttonDisabled: Bool = {
@@ -1166,6 +1176,41 @@ struct TaskComposerCard: View {
             : []
         let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
 
+        if isWaitingForUserInput,
+           case .followUp(let waitingTask, _) = mode {
+            guard !content.isEmpty, !isSubmissionInFlight, !dispatch.isSubmitting else { return }
+            let draftText = text
+            let submittedTargetIdentity = currentTargetIdentity
+            let submissionID = UUID()
+            targetTracker.currentKey = submittedTargetIdentity
+            targetTracker.inFlightSubmissionID = submissionID
+            isSubmissionInFlight = true
+            dispatch.submitError = nil
+            text = ""
+            Task {
+                do {
+                    let target = turnStore.resolveTarget(for: waitingTask)
+                    _ = try await DispatchClient.sendInput(target: target, taskRef: waitingTask.taskRef, input: content)
+                    if targetTracker.inFlightSubmissionID == submissionID {
+                        targetTracker.inFlightSubmissionID = nil
+                        isSubmissionInFlight = false
+                    }
+                    store.wakePolling()
+                    await store.refresh()
+                } catch {
+                    if targetTracker.inFlightSubmissionID == submissionID {
+                        targetTracker.inFlightSubmissionID = nil
+                        isSubmissionInFlight = false
+                    }
+                    dispatch.submitError = error.localizedDescription
+                    if targetTracker.currentKey == submittedTargetIdentity {
+                        text = Self.mergeFailedDraftText(draftText: draftText, currentText: text)
+                    }
+                }
+            }
+            return
+        }
+
         guard (!content.isEmpty || !attachments.isEmpty || hasWebContext),
               !isSubmissionInFlight,
               !dispatch.isSubmitting,
@@ -1615,11 +1660,21 @@ struct PaneComposerView: View {
             ["QUEUED", "DISPATCHING", "RUNNING"].contains(task.state)
     }
 
+    private var isWaitingForUserInput: Bool {
+        guard pendingAssignedTaskRefForTarget == nil,
+              let task = targetTask,
+              isFollowUpTurnBusy else { return false }
+        return task.stage == "WAITING_INPUT" || task.pendingQuestion != nil
+    }
+
     private var placeholder: String {
         if let customPlaceholder, !customPlaceholder.isEmpty {
             return customPlaceholder
         }
         guard let task = targetTask else { return "输入新指令…" }
+        if isWaitingForUserInput {
+            return "输入回复或选择上方选项…"
+        }
         return "回复 \(task.providerDisplayName)…"
     }
 
@@ -1632,7 +1687,10 @@ struct PaneComposerView: View {
     }
 
     private var canSend: Bool {
-        hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting && !isFollowUpTurnBusy && !isTargetResolving
+        if isWaitingForUserInput {
+            return hasNonEmptyText && !isSubmissionInFlight && !dispatch.isSubmitting && !isTargetResolving
+        }
+        return hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting && !isFollowUpTurnBusy && !isTargetResolving
     }
 
     private var isSendHighlighted: Bool {
@@ -1854,7 +1912,7 @@ struct PaneComposerView: View {
     }
 
     private var sendButton: some View {
-        let runningMode = isFollowUpTurnBusy
+        let runningMode = isFollowUpTurnBusy && !(isWaitingForUserInput && hasNonEmptyText)
         let stoppedMode = !runningMode && isFollowUpTurnStopped && !hasContentToSend
         let buttonDisabled: Bool = {
             if runningMode { return isCancellingActiveTask }
@@ -1962,6 +2020,40 @@ struct PaneComposerView: View {
             ? webPreview.consoleErrors(for: capturedTabID)
             : []
         let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
+
+        if isWaitingForUserInput, let waitingTask = targetTask {
+            guard !content.isEmpty, canSend else { return }
+            let draftText = text
+            let submittedTargetIdentity = currentTargetIdentity
+            let submissionID = UUID()
+            targetTracker.currentKey = submittedTargetIdentity
+            targetTracker.inFlightSubmissionID = submissionID
+            isSubmissionInFlight = true
+            dispatch.submitError = nil
+            text = ""
+            Task {
+                do {
+                    let target = turnStore.resolveTarget(for: waitingTask)
+                    _ = try await DispatchClient.sendInput(target: target, taskRef: waitingTask.taskRef, input: content)
+                    if targetTracker.inFlightSubmissionID == submissionID {
+                        targetTracker.inFlightSubmissionID = nil
+                        isSubmissionInFlight = false
+                    }
+                    store.wakePolling()
+                    await store.refresh()
+                } catch {
+                    if targetTracker.inFlightSubmissionID == submissionID {
+                        targetTracker.inFlightSubmissionID = nil
+                        isSubmissionInFlight = false
+                    }
+                    dispatch.submitError = error.localizedDescription
+                    if targetTracker.currentKey == submittedTargetIdentity {
+                        text = TaskComposerCard.mergeFailedDraftText(draftText: draftText, currentText: text)
+                    }
+                }
+            }
+            return
+        }
 
         guard (!content.isEmpty || !attachments.isEmpty || hasWebContext), canSend else { return }
         let consumedPinIDs = Set(capturedPins.map(\.id))

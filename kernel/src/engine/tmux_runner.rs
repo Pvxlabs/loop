@@ -2853,8 +2853,8 @@ fn reattach_claude(
     let mut cancel_sent = false;
     let mut cancel_deadline: Option<Instant> = None;
     let mut last_activity = Instant::now();
-    let mut question_seen: Option<String> = None;
-    let mut question_dismissed = false;
+    let mut question_seen = already_answered_unresolved_question_id(store, &task.task_ref);
+    let mut question_dismissed = question_seen.is_some();
     let initial_pane_pid = tmux::pane_state(&config.tmux_bin, session)
         .ok()
         .and_then(|state| state.pane_pid);
@@ -3278,8 +3278,8 @@ fn reattach_agy(
     let mut last_activity = Instant::now();
     let mut cancel_sent = false;
     let mut cancel_deadline: Option<Instant> = None;
-    let mut question_seen: Option<String> = None;
-    let mut question_dismissed = false;
+    let mut question_seen = already_answered_unresolved_question_id(store, &task.task_ref);
+    let mut question_dismissed = question_seen.is_some();
 
     let terminal = 'outer: loop {
         if !cancel_sent && store.is_cancel_requested(&task.task_ref)? {
@@ -3497,6 +3497,58 @@ fn reattach_agy(
         &model::now(),
     );
     finish_terminal(store, task, execution_ref, terminal)
+}
+
+/// When an engine restart occurs right after `loop_send_input` answered a
+/// question tool call (before the provider flushed the matching `tool_result`
+/// to disk), return that `tool_use_id` so `reattach_*` does not re-park the
+/// already-answered prompt. Unanswered questions return `None` and auto-heal
+/// to `WAITING_INPUT` on the first poll.
+fn already_answered_unresolved_question_id(store: &Store, task_ref: &str) -> Option<String> {
+    if store.pending_question(task_ref).ok().flatten().is_some() {
+        return None;
+    }
+    let events = store.recent_events(task_ref, 32).ok()?;
+    let mut saw_operator_input = false;
+    let mut resolved_ids = std::collections::HashSet::new();
+    for event in events.iter().rev() {
+        match event.kind.as_str() {
+            "provider.tmux.input_injected" | "provider.engine.input_received" => {
+                saw_operator_input = true;
+            }
+            "provider.user.tool_result" => {
+                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&event.payload)
+                    && let Some(id) = payload
+                        .get("tool_use_id")
+                        .or_else(|| payload.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                {
+                    resolved_ids.insert(id.to_owned());
+                }
+            }
+            "provider.assistant.tool_use" => {
+                let Ok(payload) = serde_json::from_str::<serde_json::Value>(&event.payload) else {
+                    continue;
+                };
+                let Some(name) = payload.get("name").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if !transcript::is_question_tool(name) {
+                    continue;
+                };
+                let id = payload
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if id.is_empty() || resolved_ids.contains(id) {
+                    return None;
+                }
+                return saw_operator_input.then(|| id.to_owned());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Outcome of a provider `end_turn` after checking for live background work.

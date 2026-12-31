@@ -752,16 +752,20 @@ fn tag_value(block: &str, tag: &str) -> Option<String> {
 }
 
 /// Tool names that block the turn on an operator answer. Claude uses
-/// `AskUserQuestion`; `agy` uses `ask_user`; Loop's cross-CLI unified tool is
-/// `loop_ask_user`. The other spellings cover MCP-prefixed variants and
-/// compatible CLIs.
+/// `AskUserQuestion`; `agy` uses `ask_question` / `ask_user`; Loop's cross-CLI
+/// unified tool is `loop_ask_user`. The other spellings cover MCP-prefixed
+/// variants and compatible CLIs.
 pub(crate) fn is_question_tool(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let leaf = lower.rsplit(['.', ':']).next().unwrap_or(lower.as_str());
     let leaf = leaf.rsplit("__").next().unwrap_or(leaf);
     matches!(
         leaf,
-        "askuserquestion"
+        "ask_question"
+            | "askquestion"
+            | "ask_questions"
+            | "askquestions"
+            | "askuserquestion"
             | "ask_user_question"
             | "ask_user"
             | "askuser"
@@ -800,13 +804,26 @@ fn question_options(value: &Value) -> Vec<Value> {
         .iter()
         .take(MAX_OPTIONS)
         .filter_map(|item| match item {
-            Value::String(label) => Some(json!({
-                "label": clip(label, 500),
-                "description": Value::Null,
-            })),
+            Value::String(label) => {
+                let trimmed = label.trim();
+                (!trimmed.is_empty()).then(|| {
+                    json!({
+                        "label": clip(trimmed, 500),
+                        "description": Value::Null,
+                    })
+                })
+            }
             Value::Object(map) => {
-                let label = map.get("label").and_then(Value::as_str).unwrap_or("");
-                let description = map.get("description").and_then(Value::as_str).unwrap_or("");
+                let label = ["label", "text", "title", "value"]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str))
+                    .map(str::trim)
+                    .unwrap_or("");
+                let description = ["description", "detail"]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str))
+                    .map(str::trim)
+                    .unwrap_or("");
                 (!label.is_empty()).then(|| {
                     json!({
                         "label": clip(label, 500),
@@ -824,12 +841,16 @@ fn question_options(value: &Value) -> Vec<Value> {
 }
 
 fn question_entry(item: &Value) -> Option<Value> {
-    let text = item
-        .get("question")
-        .and_then(Value::as_str)
-        .or_else(|| item.get("prompt").and_then(Value::as_str))
+    let text = ["question", "prompt", "title"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_str))
+        .map(str::trim)
         .unwrap_or("");
-    let header = item.get("header").and_then(Value::as_str).unwrap_or("");
+    let header = item
+        .get("header")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     let options = question_options(item.get("options").unwrap_or(&Value::Null));
     if text.is_empty() && options.is_empty() {
         return None;
@@ -837,6 +858,8 @@ fn question_entry(item: &Value) -> Option<Value> {
     let multi = item
         .get("multiSelect")
         .or_else(|| item.get("multi_select"))
+        .or_else(|| item.get("is_multi_select"))
+        .or_else(|| item.get("isMultiSelect"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     Some(json!({
@@ -1070,8 +1093,34 @@ mod tests {
         assert_eq!(question["options"][1]["label"], "No");
         assert_eq!(question["questions"].as_array().unwrap().len(), 1);
         assert!(is_question_tool("AskUserQuestion"));
+        assert!(is_question_tool("ask_question"));
+        assert!(is_question_tool("default_api:ask_question"));
         assert!(is_question_tool("mcp__loop__ask_user_question"));
         assert!(!is_question_tool("Read"));
+    }
+
+    #[test]
+    fn agy_ask_question_with_is_multi_select_and_string_options_is_normalized() {
+        let input = json!({
+            "questions": [{
+                "question": "如何处理 Webhook Key 显示与按钮？",
+                "is_multi_select": true,
+                "options": [
+                    "(Recommended) 前后端一起改",
+                    "仅前端移除该按钮",
+                    "保留轮换功能但优化展示"
+                ]
+            }]
+        });
+        let q = normalize_question_payload(Some("agy_step_34_0"), &input, Some("agy_transcript"))
+            .expect("agy ask_question payload should normalize");
+        assert_eq!(q["tool_use_id"], "agy_step_34_0");
+        assert_eq!(q["source"], "agy_transcript");
+        assert_eq!(q["question"], "如何处理 Webhook Key 显示与按钮？");
+        assert_eq!(q["multi_select"], true);
+        assert_eq!(q["options"].as_array().map(Vec::len), Some(3));
+        assert_eq!(q["options"][0]["label"], "(Recommended) 前后端一起改");
+        assert_eq!(q["questions"][0]["multi_select"], true);
     }
 
     #[test]

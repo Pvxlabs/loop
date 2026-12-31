@@ -533,7 +533,8 @@ private struct ActivityContentView: View {
             let planKey = sec.transcript.latestPlan.map {
                 "\($0.completedCount)/\($0.totalCount):\($0.activeStep?.id ?? -1)"
             } ?? "noplan"
-            let qKey = sec.turn.pendingQuestion?.toolUseId ?? (sec.turn.pendingQuestion != nil ? "q" : "")
+            let effectiveQuestion = sec.turn.pendingQuestion ?? (sec.isRunning ? sec.transcript.livePendingQuestion : nil)
+            let qKey = effectiveQuestion?.toolUseId ?? (effectiveQuestion != nil ? "q" : "")
             return "\(sec.id):\(sec.isRunning):\(sec.turn.stage):\(qKey):\(count):\(lastID):\(lastLen):\(planKey):\(sec.transcript.liveActivityLabel):\(sec.turn.exactResult?.receivedAt ?? "")"
         }
         return parts.joined(separator: ";") + "|pending:\(activePendingFollowUp?.id ?? "none")"
@@ -750,8 +751,11 @@ private struct ActivityContentView: View {
                 ))
             }
 
+            let effectivePendingQuestion = section.turn.pendingQuestion
+                ?? (section.isRunning ? section.transcript.livePendingQuestion : nil)
+
             if section.isRunning,
-               let pendingQuestion = section.turn.pendingQuestion,
+               let pendingQuestion = effectivePendingQuestion,
                !pendingQuestion.effectiveQuestions.isEmpty {
                 rows.append(.pendingQuestion(
                     id: "pending-question:\(section.id):\(pendingQuestion.toolUseId ?? pendingQuestion.question)",
@@ -793,8 +797,8 @@ private struct ActivityContentView: View {
             }
 
             if section.isRunning {
-                let waitingForUser = section.turn.stage == "WAITING_INPUT" || section.turn.pendingQuestion != nil
-                if !waitingForUser || section.turn.pendingQuestion == nil {
+                let waitingForUser = section.turn.stage == "WAITING_INPUT" || effectivePendingQuestion != nil
+                if !waitingForUser || effectivePendingQuestion == nil {
                     let hasAgentOutput = entries.contains {
                         switch $0 {
                         case .assistant, .executionGroup: return true
@@ -1159,7 +1163,8 @@ private struct ActivityContentView: View {
     @ViewBuilder
     private func turnLivePlanAndStatus(for section: RenderedTurnSection) -> some View {
         if section.isRunning {
-            let waitingForUser = section.turn.stage == "WAITING_INPUT" || section.turn.pendingQuestion != nil
+            let effectivePendingQuestion = section.turn.pendingQuestion ?? section.transcript.livePendingQuestion
+            let waitingForUser = section.turn.stage == "WAITING_INPUT" || effectivePendingQuestion != nil
             let entries = section.transcript.entries
             let hasAgentOutput = entries.contains {
                 switch $0 {
@@ -1183,7 +1188,7 @@ private struct ActivityContentView: View {
                 }
                 return section.transcript.liveActivityLabel
             }()
-            if !waitingForUser || section.turn.pendingQuestion == nil {
+            if !waitingForUser || effectivePendingQuestion == nil {
                 LivePlanProgressView(
                     plan: section.transcript.latestPlan,
                     statusText: statusText

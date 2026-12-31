@@ -903,6 +903,7 @@ impl Runtime {
         if !self.enabled {
             return Err("TMUX_UNAVAILABLE".into());
         }
+        let _ = exit_copy_mode(&self.bin, session);
         let path = write_input(dir, task_ref, text)?;
         let digest = model::sha(task_ref.as_bytes());
         let buffer = format!("loop-input-{}", &digest[..12]);
@@ -913,6 +914,422 @@ impl Runtime {
         let _ = std::fs::remove_file(&path);
         Ok(text.len())
     }
+
+    /// Deliver an operator answer into Antigravity CLI's Bubble Tea
+    /// `AskQuestionModel` (`ask_question` tool).
+    ///
+    /// Unlike raw prompt stdin, `AskQuestionModel` ignores arbitrary pasted
+    /// text when `IsWritingIn == false` (where a trailing `Enter` would
+    /// accidentally pick Option 1). Instead:
+    /// - Single-select preset choice `idx` (`0..9`): sends digit `'1'..'9'`,
+    ///   which immediately calls `handleEnter()` -> `advanceOrSubmit()` without
+    ///   an extra `Enter`.
+    /// - Multi-select preset choices: toggles each choice digit `'1'..'9'`,
+    ///   then sends `Enter`.
+    /// - Free-form / custom text: selects row `N + 1` (`Write-in...`) to enter
+    ///   `IsWritingIn = true`, pastes single-line text via a 0600 buffer, and
+    ///   submits with `Enter`.
+    pub fn inject_agy_question_answer(
+        &self,
+        task_ref: &str,
+        session: &str,
+        dir: &Path,
+        question_json: &serde_json::Value,
+        raw_input: &str,
+    ) -> Result<usize> {
+        if !self.enabled {
+            return Err("TMUX_UNAVAILABLE".into());
+        }
+        let steps = plan_agy_question_steps(question_json, raw_input)?;
+        let _ = exit_copy_mode(&self.bin, session);
+        let digest = model::sha(task_ref.as_bytes());
+
+        for (step_idx, step) in steps.iter().enumerate() {
+            match step {
+                AgyQuestionStep::SelectSingle { zero_based_idx } => {
+                    if *zero_based_idx < 9 {
+                        send_key(&self.bin, session, &(zero_based_idx + 1).to_string())?;
+                    } else {
+                        for _ in 0..*zero_based_idx {
+                            send_down(&self.bin, session)?;
+                        }
+                        send_enter(&self.bin, session)?;
+                    }
+                }
+                AgyQuestionStep::SelectMulti { zero_based_indices } => {
+                    if zero_based_indices.iter().all(|idx| *idx < 9) {
+                        for idx in zero_based_indices {
+                            send_key(&self.bin, session, &(idx + 1).to_string())?;
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        send_enter(&self.bin, session)?;
+                    } else {
+                        let mut cursor = 0usize;
+                        for &idx in zero_based_indices {
+                            while cursor < idx {
+                                send_down(&self.bin, session)?;
+                                cursor += 1;
+                            }
+                            send_key(&self.bin, session, "Space")?;
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        send_enter(&self.bin, session)?;
+                    }
+                }
+                AgyQuestionStep::WriteIn {
+                    write_in_zero_based_idx,
+                    text,
+                } => {
+                    if *write_in_zero_based_idx < 9 {
+                        send_key(
+                            &self.bin,
+                            session,
+                            &(write_in_zero_based_idx + 1).to_string(),
+                        )?;
+                    } else {
+                        for _ in 0..*write_in_zero_based_idx {
+                            send_down(&self.bin, session)?;
+                        }
+                        send_enter(&self.bin, session)?;
+                    }
+                    thread::sleep(Duration::from_millis(35));
+                    let file_name = format!("{task_ref}.agy_q_{step_idx}.input");
+                    let path = write_secure_text(dir, &file_name, text)?;
+                    let buffer = format!("loop-agyq-{}-{step_idx}", &digest[..10]);
+                    let load_res = load_buffer(&self.bin, &buffer, &path);
+                    let paste_res = if load_res.is_ok() {
+                        paste_buffer(&self.bin, &buffer, session)
+                    } else {
+                        load_res
+                    };
+                    let _ = std::fs::remove_file(&path);
+                    paste_res?;
+                    thread::sleep(Duration::from_millis(25));
+                    send_enter(&self.bin, session)?;
+                }
+            }
+            if step_idx + 1 < steps.len() {
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+        Ok(raw_input.len())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgyQuestionStep {
+    SelectSingle {
+        zero_based_idx: usize,
+    },
+    SelectMulti {
+        zero_based_indices: Vec<usize>,
+    },
+    WriteIn {
+        write_in_zero_based_idx: usize,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct AgyPromptQuestion {
+    question: String,
+    header: Option<String>,
+    options: Vec<String>,
+    multi_select: bool,
+}
+
+fn extract_agy_prompt_questions(question_json: &serde_json::Value) -> Vec<AgyPromptQuestion> {
+    let parse_options = |raw: Option<&serde_json::Value>| -> Vec<String> {
+        raw.and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|opt| {
+                        opt.as_str()
+                            .map(str::trim)
+                            .or_else(|| {
+                                opt.get("label")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::trim)
+                            })
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    if let Some(arr) = question_json
+        .get("questions")
+        .and_then(serde_json::Value::as_array)
+        && !arr.is_empty()
+    {
+        let parsed: Vec<AgyPromptQuestion> = arr
+            .iter()
+            .map(|item| AgyPromptQuestion {
+                question: item
+                    .get("question")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+                header: item
+                    .get("header")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                options: parse_options(item.get("options")),
+                multi_select: item
+                    .get("multiSelect")
+                    .or_else(|| item.get("multi_select"))
+                    .or_else(|| item.get("is_multi_select"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            })
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    vec![AgyPromptQuestion {
+        question: question_json
+            .get("question")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        header: question_json
+            .get("header")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        options: parse_options(question_json.get("options")),
+        multi_select: question_json
+            .get("multiSelect")
+            .or_else(|| question_json.get("multi_select"))
+            .or_else(|| question_json.get("is_multi_select"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    }]
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.replace("\r\n", " ")
+        .replace(['\n', '\r'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn match_single_option_index(options: &[String], candidate: &str) -> Option<usize> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || options.is_empty() {
+        return None;
+    }
+    if let Ok(one_based) = trimmed.parse::<usize>()
+        && (1..=options.len()).contains(&one_based)
+    {
+        return Some(one_based - 1);
+    }
+    if let Some(idx) = options.iter().position(|opt| opt.trim() == trimmed) {
+        return Some(idx);
+    }
+    options
+        .iter()
+        .position(|opt| opt.trim().eq_ignore_ascii_case(trimmed))
+}
+
+fn match_multi_select_indices(options: &[String], candidate: &str) -> Option<Vec<usize>> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || options.is_empty() {
+        return None;
+    }
+    // 1. All comma/space-separated 1-based numeric indices (e.g. "1, 3" or "2").
+    let numeric_tokens: Vec<&str> = trimmed
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !numeric_tokens.is_empty()
+        && numeric_tokens.iter().all(|tok| {
+            tok.parse::<usize>()
+                .is_ok_and(|n| (1..=options.len()).contains(&n))
+        })
+    {
+        let mut indices: Vec<usize> = numeric_tokens
+            .iter()
+            .filter_map(|tok| tok.parse::<usize>().ok().map(|n| n - 1))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        return (!indices.is_empty()).then_some(indices);
+    }
+
+    // 2. Greedy longest-label matching separated by ", " so option labels that
+    //    themselves contain commas still parse unambiguously.
+    let mut order: Vec<usize> = (0..options.len()).collect();
+    order.sort_by_key(|&idx| std::cmp::Reverse(options[idx].trim().len()));
+
+    let mut rest = trimmed;
+    let mut picked: Vec<usize> = Vec::new();
+    while !rest.is_empty() {
+        let mut matched = false;
+        for &idx in &order {
+            let label = options[idx].trim();
+            if label.is_empty() {
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix(label) {
+                let after_trimmed = after.trim_start();
+                if after_trimmed.is_empty() {
+                    picked.push(idx);
+                    rest = "";
+                    matched = true;
+                    break;
+                }
+                if let Some(next_rest) = after_trimmed.strip_prefix(',') {
+                    let next_clean = next_rest.trim_start();
+                    if !next_clean.is_empty() {
+                        picked.push(idx);
+                        rest = next_clean;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            return None;
+        }
+    }
+    picked.sort_unstable();
+    picked.dedup();
+    (!picked.is_empty()).then_some(picked)
+}
+
+fn plan_single_agy_question(item: &AgyPromptQuestion, raw_answer: &str) -> AgyQuestionStep {
+    let trimmed = raw_answer.trim();
+    if !item.multi_select {
+        if let Some(idx) = match_single_option_index(&item.options, trimmed) {
+            return AgyQuestionStep::SelectSingle {
+                zero_based_idx: idx,
+            };
+        }
+    } else if let Some(indices) = match_multi_select_indices(&item.options, trimmed) {
+        return AgyQuestionStep::SelectMulti {
+            zero_based_indices: indices,
+        };
+    }
+    AgyQuestionStep::WriteIn {
+        write_in_zero_based_idx: item.options.len(),
+        text: sanitize_single_line(trimmed),
+    }
+}
+
+/// Pure planner translating an operator answer string (from `PendingQuestionCardView`
+/// or the bottom composer) into exact Bubble Tea keystrokes for `agy`'s `ask_question`.
+pub fn plan_agy_question_steps(
+    question_json: &serde_json::Value,
+    raw_input: &str,
+) -> Result<Vec<AgyQuestionStep>> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("INPUT_EMPTY".into());
+    }
+    let items = extract_agy_prompt_questions(question_json);
+    if items.len() <= 1 {
+        return Ok(vec![plan_single_agy_question(&items[0], trimmed)]);
+    }
+
+    let mut answers_by_q: Vec<Option<String>> = vec![None; items.len()];
+    let mut extra_lines: Vec<String> = Vec::new();
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut matched_q = false;
+        for (q_idx, item) in items.iter().enumerate() {
+            if answers_by_q[q_idx].is_some() {
+                continue;
+            }
+            let num_prefix = format!("{}. ", q_idx + 1);
+            let Some(after_num) = line.strip_prefix(&num_prefix) else {
+                continue;
+            };
+            let title = if !item.question.is_empty() {
+                item.question.as_str()
+            } else if let Some(h) = item.header.as_deref() {
+                h
+            } else {
+                ""
+            };
+            let extracted = if !title.is_empty()
+                && let Some(rest) = after_num.strip_prefix(title)
+                && let Some(ans) = rest.strip_prefix(": ")
+            {
+                ans.trim()
+            } else if let Some((_, ans)) = after_num.split_once(": ") {
+                ans.trim()
+            } else {
+                after_num.trim()
+            };
+            if !extracted.is_empty() {
+                answers_by_q[q_idx] = Some(extracted.to_owned());
+                matched_q = true;
+                break;
+            }
+        }
+        if !matched_q {
+            extra_lines.push(line.to_owned());
+        }
+    }
+
+    let extra_note = sanitize_single_line(&extra_lines.join(" "));
+    if answers_by_q.iter().all(Option::is_none) {
+        // Free-form single reply typed into the bottom composer for a multi-question modal.
+        let fallback = sanitize_single_line(trimmed);
+        return Ok(items
+            .iter()
+            .map(|item| AgyQuestionStep::WriteIn {
+                write_in_zero_based_idx: item.options.len(),
+                text: fallback.clone(),
+            })
+            .collect());
+    }
+
+    if !extra_note.is_empty()
+        && let Some(last_slot) = answers_by_q.last_mut()
+    {
+        match last_slot {
+            Some(existing) => {
+                existing.push_str(" — ");
+                existing.push_str(&extra_note);
+            }
+            None => {
+                *last_slot = Some(extra_note.clone());
+            }
+        }
+    }
+
+    let fallback_note = if !extra_note.is_empty() {
+        extra_note
+    } else {
+        sanitize_single_line(trimmed)
+    };
+    Ok(items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let ans = answers_by_q[idx].as_deref().unwrap_or(&fallback_note);
+            plan_single_agy_question(item, ans)
+        })
+        .collect())
 }
 
 /// Small helper for evidence payloads.
@@ -1346,5 +1763,125 @@ esac
             "protected sessions must never be killed: {}",
             fake.killed_log()
         );
+    }
+
+    #[test]
+    fn agy_question_planner_and_tmux_injection_handle_single_multi_and_write_in() {
+        let single_q = json!({
+            "tool_use_id": "agy_step_34_0",
+            "source": "agy",
+            "questions": [{
+                "question": "如何处理 Webhook Key 显示与按钮？",
+                "multiSelect": false,
+                "options": [
+                    {"label": "(Recommended) 前后端一起改"},
+                    {"label": "仅前端移除该按钮"},
+                    {"label": "保留轮换功能但优化展示"}
+                ]
+            }]
+        });
+
+        // 1. Exact option label -> single key '2' (no extra Enter).
+        assert_eq!(
+            plan_agy_question_steps(&single_q, "仅前端移除该按钮").unwrap(),
+            vec![AgyQuestionStep::SelectSingle { zero_based_idx: 1 }]
+        );
+        // 2. 1-based numeric shortcut -> single key '3'.
+        assert_eq!(
+            plan_agy_question_steps(&single_q, "3").unwrap(),
+            vec![AgyQuestionStep::SelectSingle { zero_based_idx: 2 }]
+        );
+        // 3. Free-form custom reply -> Write-in row 4 (zero_based_idx = 3) + text.
+        assert_eq!(
+            plan_agy_question_steps(&single_q, "先改成抽屉内二次点击展开\n并保留审计日志").unwrap(),
+            vec![AgyQuestionStep::WriteIn {
+                write_in_zero_based_idx: 3,
+                text: "先改成抽屉内二次点击展开 并保留审计日志".into(),
+            }]
+        );
+
+        // 4. Multi-select with commas inside an option label + multi-question card payload.
+        let multi_q = json!({
+            "questions": [
+                {
+                    "question": "选择部署节点",
+                    "multiSelect": true,
+                    "options": [
+                        {"label": "imac, air (macOS)"},
+                        {"label": "p620 (Linux Hub)"},
+                        {"label": "tokyo-prod"}
+                    ]
+                },
+                {
+                    "question": "是否立即重启服务？",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "立即重启"},
+                        {"label": "仅编译不重启"}
+                    ]
+                }
+            ]
+        });
+        let card_payload =
+            "1. 选择部署节点: imac, air (macOS), tokyo-prod\n2. 是否立即重启服务？: 仅编译不重启";
+        assert_eq!(
+            plan_agy_question_steps(&multi_q, card_payload).unwrap(),
+            vec![
+                AgyQuestionStep::SelectMulti {
+                    zero_based_indices: vec![0, 2],
+                },
+                AgyQuestionStep::SelectSingle { zero_based_idx: 1 },
+            ]
+        );
+
+        // 5. Verify exact tmux command sequence via FakeTmux.
+        let fake = FakeTmux::new();
+        let session = "loop-agy-ask";
+        fake.seed_session(
+            session,
+            Some("tsk_agy_ask"),
+            Some(OWNER),
+            Some("0"),
+            None,
+            false,
+            0,
+        );
+        let runtime = Runtime {
+            bin: fake.bin.clone(),
+            enabled: true,
+            env: Vec::new(),
+        };
+        let input_dir = fake.state.join("inputs");
+        runtime
+            .inject_agy_question_answer(
+                "tsk_agy_ask_000000000000",
+                session,
+                &input_dir,
+                &single_q,
+                "仅前端移除该按钮",
+            )
+            .unwrap();
+        let log_single = std::fs::read_to_string(fake.state.join("tmux.log")).unwrap();
+        assert!(log_single.contains("send-keys -t =loop-agy-ask: 2"));
+        assert!(
+            !log_single.contains("send-keys -t =loop-agy-ask: Enter"),
+            "single-select digit shortcut must not append an extra Enter: {log_single}"
+        );
+
+        std::fs::write(fake.state.join("tmux.log"), "").unwrap();
+        runtime
+            .inject_agy_question_answer(
+                "tsk_agy_ask_000000000000",
+                session,
+                &input_dir,
+                &single_q,
+                "自定义方案说明",
+            )
+            .unwrap();
+        let log_write_in = std::fs::read_to_string(fake.state.join("tmux.log")).unwrap();
+        assert!(log_write_in.contains("send-keys -t =loop-agy-ask: 4"));
+        assert!(log_write_in.contains("load-buffer -b loop-agyq-"));
+        assert!(log_write_in.contains("paste-buffer -p -d -b loop-agyq-"));
+        assert!(log_write_in.contains("send-keys -t =loop-agy-ask: Enter"));
     }
 }

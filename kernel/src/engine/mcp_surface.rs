@@ -1356,14 +1356,13 @@ impl Surface {
             return Err("TASK_NOT_RUNNING".into());
         }
         let waiting_input = task.stage == model::STAGE_WAITING_INPUT;
-        let pending_json = task
-            .pending_question
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-        let is_direct_ask =
-            pending_json.as_ref().and_then(|q| q["source"].as_str()) == Some("loop_ask_user");
+        let effective_pending_json = self.resolve_pending_question(&task);
+        let is_direct_ask = effective_pending_json
+            .as_ref()
+            .and_then(|q| q["source"].as_str())
+            == Some("loop_ask_user");
         if is_direct_ask {
-            let question_id = pending_json
+            let question_id = effective_pending_json
                 .as_ref()
                 .and_then(|q| q["tool_use_id"].as_str());
             let bytes = input.len();
@@ -1386,7 +1385,9 @@ impl Surface {
                 "stage": current.as_ref().map(|row| row.stage.clone()),
             }));
         }
-        if tmux_runner::is_read_only_task(Some(&self.store), &task) {
+        if tmux_runner::is_read_only_task(Some(&self.store), &task)
+            && !(waiting_input && effective_pending_json.is_some())
+        {
             return Err("TASK_READ_ONLY".into());
         }
         let session = task
@@ -1397,9 +1398,26 @@ impl Surface {
         if inspection["alive"] != true || inspection["pane_dead"] == true {
             return Err("TMUX_SESSION_NOT_ALIVE".into());
         }
-        let bytes = self
-            .tmux
-            .inject_text(&task.task_ref, &session, &self.input_dir(), input)?;
+        let (bytes, delivery) = if task.provider == "agy"
+            && let Some(ref question_json) = effective_pending_json
+        {
+            (
+                self.tmux.inject_agy_question_answer(
+                    &task.task_ref,
+                    &session,
+                    &self.input_dir(),
+                    question_json,
+                    input,
+                )?,
+                "agy_ask_question",
+            )
+        } else {
+            (
+                self.tmux
+                    .inject_text(&task.task_ref, &session, &self.input_dir(), input)?,
+                "tmux_paste",
+            )
+        };
         let digest = model::sha(input.as_bytes());
         let cleared = self
             .store
@@ -1407,7 +1425,7 @@ impl Surface {
         let current = self.store.get_task(&task.task_ref)?;
         Ok(json!({
             "task_ref": task.task_ref,
-            "delivery": "tmux_paste",
+            "delivery": delivery,
             "tmux_session": session,
             "attach_command": attach_command(&session),
             "bytes": bytes,
@@ -1418,6 +1436,68 @@ impl Surface {
             "state": current.as_ref().map(|row| row.state.clone()),
             "stage": current.as_ref().map(|row| row.stage.clone()),
         }))
+    }
+
+    /// Resolve the active structured question for `task`, falling back to the
+    /// latest unanswered `ask_question` / `AskUserQuestion` `tool_use` event
+    /// when the task stream observed the tool call slightly ahead of
+    /// `tasks.pending_question`.
+    fn resolve_pending_question(&self, task: &model::TaskRow) -> Option<Value> {
+        if let Some(parsed) = task
+            .pending_question
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        {
+            return Some(parsed);
+        }
+        let events = self.store.recent_events(&task.task_ref, 40).ok()?;
+        let mut resolved_ids = std::collections::HashSet::new();
+        for event in events.iter().rev() {
+            match event.kind.as_str() {
+                "provider.tmux.input_injected" | "provider.engine.input_received" => {
+                    return None;
+                }
+                "provider.user.tool_result" => {
+                    if let Ok(payload) = serde_json::from_str::<Value>(&event.payload)
+                        && let Some(id) = payload
+                            .get("tool_use_id")
+                            .or_else(|| payload.get("id"))
+                            .and_then(Value::as_str)
+                    {
+                        resolved_ids.insert(id.to_owned());
+                    }
+                }
+                "provider.assistant.tool_use" => {
+                    let Ok(payload) = serde_json::from_str::<Value>(&event.payload) else {
+                        continue;
+                    };
+                    let Some(name) = payload.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !crate::engine::transcript::is_question_tool(name) {
+                        continue;
+                    }
+                    let tool_id = payload.get("id").and_then(Value::as_str);
+                    if tool_id.is_some_and(|id| resolved_ids.contains(id)) {
+                        return None;
+                    }
+                    let Some(input_val) = payload.get("input") else {
+                        continue;
+                    };
+                    let source = payload
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .or(Some(task.provider.as_str()));
+                    if let Some(normalized) = crate::engine::transcript::normalize_question_payload(
+                        tool_id, input_val, source,
+                    ) {
+                        return Some(normalized);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// `loop_peek_pane`: a read-only, redacted view of the pane tail. It never
