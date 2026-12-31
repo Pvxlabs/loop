@@ -43,18 +43,21 @@ struct WorkspaceTabStrip: View {
     @ObservedObject var workspace: WorkspaceStore
     let layout: Layout
     let flushLeadingEdge: Bool
+    let webPreviewTitleRevision: UInt64
     @State private var hoveredTabID: UUID?
 
     init(
         store: MonitorStore,
         workspace: WorkspaceStore,
         layout: Layout? = nil,
-        flushLeadingEdge: Bool = true
+        flushLeadingEdge: Bool = true,
+        webPreviewTitleRevision: UInt64 = 0
     ) {
         _store = ObservedObject(wrappedValue: store)
         _workspace = ObservedObject(wrappedValue: workspace)
         self.layout = layout ?? Self.computeLayout(tabCount: workspace.tabs.count, availableWidth: .greatestFiniteMagnitude)
         self.flushLeadingEdge = flushLeadingEdge
+        self.webPreviewTitleRevision = webPreviewTitleRevision
     }
 
     var body: some View {
@@ -88,6 +91,7 @@ struct WorkspaceTabStrip: View {
     }
 
     private var tabRow: some View {
+        _ = webPreviewTitleRevision
         let tabs = workspace.tabs
         return HStack(spacing: -Layout.overlap) {
             ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
@@ -849,10 +853,19 @@ struct WorkspacePaneView: View {
                 .saturation(isDimmed ? 0.35 : 1.0)
                 .opacity(isDimmed ? 0.50 : 1.0)
         } else if pane.target.isWebPreview {
+            let siblingHasComposer: Bool = {
+                guard isSplit else { return false }
+                let sibling = (side == .left) ? workspace.activeTab.right : workspace.activeTab.left
+                guard let siblingTarget = sibling?.target else { return false }
+                return siblingTarget.isNewChat || siblingTarget.taskRef != nil
+            }()
             WebPreviewView(
+                store: store,
                 workspace: workspace,
+                paneID: pane.id,
                 side: side,
                 isSplit: isSplit,
+                siblingHasComposer: siblingHasComposer,
                 onFocusPane: { focusWithoutAnimation() }
             )
         } else if let section = pane.target.settingsSection {

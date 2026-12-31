@@ -189,7 +189,7 @@ enum WebLocalPortScanner {
 
 @MainActor
 private final class WebTabSessionController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
-    let tabID: UUID
+    var tabID: UUID
     let webView: WKWebView
     weak var store: WebPreviewStore?
     private var observations: [NSKeyValueObservation] = []
@@ -424,11 +424,14 @@ final class WebPreviewStore: ObservableObject {
     @Published var activeTabID: UUID
     @Published private(set) var isInspectMode: Bool = false
     @Published private(set) var pinsByTab: [UUID: [PinnedDOMElement]] = [:]
+    @Published private(set) var boundTaskRefByTab: [UUID: String] = [:]
+    @Published private(set) var titleRevision: UInt64 = 0
     @Published var attachConsoleErrors: Bool = false
     @Published private(set) var listeningLocalPorts: [Int] = []
     @Published private(set) var isProbingPorts: Bool = false
 
     private var controllersByTab: [UUID: WebTabSessionController] = [:]
+    private var boundPaneTabIDs: Set<UUID> = []
 
     init() {
         let first = WebBrowserTab()
@@ -457,6 +460,38 @@ final class WebPreviewStore: ObservableObject {
 
     var hasActiveComposableContext: Bool {
         !activePins.isEmpty || shouldAttachActiveConsoleErrors
+    }
+
+    func tab(for id: UUID) -> WebBrowserTab {
+        tabs.first(where: { $0.id == id }) ?? activeTab
+    }
+
+    func pins(for id: UUID) -> [PinnedDOMElement] {
+        pinsByTab[id] ?? []
+    }
+
+    func consoleErrors(for id: UUID) -> [WebConsoleEntry] {
+        tabs.first(where: { $0.id == id })?.consoleErrors ?? []
+    }
+
+    func shouldAttachConsoleErrors(for id: UUID) -> Bool {
+        attachConsoleErrors && !consoleErrors(for: id).isEmpty
+    }
+
+    func hasComposableContext(for id: UUID) -> Bool {
+        !pins(for: id).isEmpty || shouldAttachConsoleErrors(for: id)
+    }
+
+    func boundTaskRef(for id: UUID) -> String? {
+        boundTaskRefByTab[id]
+    }
+
+    func bindTask(_ taskRef: String, to id: UUID) {
+        boundTaskRefByTab[id] = taskRef
+    }
+
+    func unbindTask(for id: UUID) {
+        boundTaskRefByTab.removeValue(forKey: id)
     }
 
     static func activeHandoffContextBlock() -> String? {
@@ -505,6 +540,102 @@ final class WebPreviewStore: ObservableObject {
         return tab.id
     }
 
+    func ensureTab(id: UUID) {
+        if tabs.contains(where: { $0.id == id }) {
+            boundPaneTabIDs.insert(id)
+            return
+        }
+        if tabs.count == 1, !boundPaneTabIDs.contains(tabs[0].id) {
+            let old = tabs[0]
+            let replacement = WebBrowserTab(
+                id: id,
+                title: old.title,
+                urlString: old.urlString,
+                resolvedURL: old.resolvedURL,
+                isLoading: old.isLoading,
+                estimatedProgress: old.estimatedProgress,
+                canGoBack: old.canGoBack,
+                canGoForward: old.canGoForward,
+                errorMessage: old.errorMessage,
+                viewportPreset: old.viewportPreset,
+                consoleErrors: old.consoleErrors
+            )
+            if let controller = controllersByTab.removeValue(forKey: old.id) {
+                controller.tabID = id
+                controllersByTab[id] = controller
+            }
+            if let pins = pinsByTab.removeValue(forKey: old.id) {
+                pinsByTab[id] = pins
+            }
+            if let boundRef = boundTaskRefByTab.removeValue(forKey: old.id) {
+                boundTaskRefByTab[id] = boundRef
+            }
+            tabs = [replacement]
+            activeTabID = id
+            boundPaneTabIDs.insert(id)
+            titleRevision &+= 1
+            return
+        }
+        tabs.append(WebBrowserTab(id: id))
+        boundPaneTabIDs.insert(id)
+        titleRevision &+= 1
+    }
+
+    func activateTab(id: UUID) {
+        ensureTab(id: id)
+        if activeTabID != id {
+            selectTab(id)
+        }
+    }
+
+    func reconcileOpenPaneTabs(keeping openPaneIDs: Set<UUID>) {
+        if openPaneIDs.isEmpty {
+            for (_, controller) in controllersByTab {
+                controller.teardown()
+            }
+            controllersByTab.removeAll()
+            pinsByTab.removeAll()
+            boundTaskRefByTab.removeAll()
+            boundPaneTabIDs.removeAll()
+            let placeholder = WebBrowserTab()
+            tabs = [placeholder]
+            activeTabID = placeholder.id
+            if isInspectMode {
+                isInspectMode = false
+            }
+            titleRevision &+= 1
+            return
+        }
+
+        if openPaneIDs.count == 1,
+           let soleOpenID = openPaneIDs.first,
+           tabs.count == 1,
+           !boundPaneTabIDs.contains(tabs[0].id) {
+            ensureTab(id: soleOpenID)
+            return
+        }
+
+        let staleIDs = tabs.map(\.id).filter { !openPaneIDs.contains($0) }
+        for staleID in staleIDs {
+            if let controller = controllersByTab.removeValue(forKey: staleID) {
+                controller.teardown()
+            }
+            pinsByTab.removeValue(forKey: staleID)
+            boundTaskRefByTab.removeValue(forKey: staleID)
+            boundPaneTabIDs.remove(staleID)
+        }
+        tabs.removeAll { !openPaneIDs.contains($0.id) }
+        for openID in openPaneIDs where !tabs.contains(where: { $0.id == openID }) {
+            tabs.append(WebBrowserTab(id: openID))
+            boundPaneTabIDs.insert(openID)
+        }
+        if !tabs.contains(where: { $0.id == activeTabID }), let first = tabs.first {
+            activeTabID = first.id
+            syncInspectModeToActiveWebView()
+        }
+        titleRevision &+= 1
+    }
+
     func selectTab(_ id: UUID) {
         guard tabs.contains(where: { $0.id == id }), activeTabID != id else { return }
         let previousID = activeTabID
@@ -521,13 +652,15 @@ final class WebPreviewStore: ObservableObject {
             controller.teardown()
         }
         pinsByTab.removeValue(forKey: id)
+        boundTaskRefByTab.removeValue(forKey: id)
+        boundPaneTabIDs.remove(id)
 
         if tabs.count == 1 {
             let replacement = WebBrowserTab()
             tabs = [replacement]
             activeTabID = replacement.id
             isInspectMode = false
-            refreshListeningPorts()
+            titleRevision &+= 1
             return
         }
 
@@ -537,6 +670,7 @@ final class WebPreviewStore: ObservableObject {
             activeTabID = tabs[nextIdx].id
             syncInspectModeToActiveWebView()
         }
+        titleRevision &+= 1
     }
 
     // MARK: Navigation & Viewport
@@ -556,6 +690,7 @@ final class WebPreviewStore: ObservableObject {
         tabs[idx].urlString = normalized.absoluteString
         tabs[idx].resolvedURL = normalized
         tabs[idx].errorMessage = nil
+        titleRevision &+= 1
 
         if previousURL?.absoluteString != normalized.absoluteString {
             pinsByTab[tabID] = []
@@ -570,28 +705,31 @@ final class WebPreviewStore: ObservableObject {
         }
     }
 
-    func goBack() {
-        guard let view = controllersByTab[activeTabID]?.webView, view.canGoBack else { return }
+    func goBack(in targetTabID: UUID? = nil) {
+        let tabID = targetTabID ?? activeTabID
+        guard let view = controllersByTab[tabID]?.webView, view.canGoBack else { return }
         view.goBack()
     }
 
-    func goForward() {
-        guard let view = controllersByTab[activeTabID]?.webView, view.canGoForward else { return }
+    func goForward(in targetTabID: UUID? = nil) {
+        let tabID = targetTabID ?? activeTabID
+        guard let view = controllersByTab[tabID]?.webView, view.canGoForward else { return }
         view.goForward()
     }
 
-    func reloadOrStop() {
-        let tab = activeTab
-        if let controller = controllersByTab[tab.id] {
-            if tab.isLoading {
+    func reloadOrStop(in targetTabID: UUID? = nil) {
+        let tabID = targetTabID ?? activeTabID
+        let current = tab(for: tabID)
+        if let controller = controllersByTab[current.id] {
+            if current.isLoading {
                 controller.webView.stopLoading()
             } else if controller.webView.url != nil {
                 controller.webView.reload()
-            } else if let resolved = tab.resolvedURL {
-                navigate(to: resolved.absoluteString, in: tab.id)
+            } else if let resolved = current.resolvedURL {
+                navigate(to: resolved.absoluteString, in: current.id)
             }
-        } else if let resolved = tab.resolvedURL {
-            navigate(to: resolved.absoluteString, in: tab.id)
+        } else if let resolved = current.resolvedURL {
+            navigate(to: resolved.absoluteString, in: current.id)
         }
     }
 
@@ -601,8 +739,9 @@ final class WebPreviewStore: ObservableObject {
         tabs[idx].viewportPreset = preset
     }
 
-    func openInExternalBrowser() {
-        guard let url = activeTab.resolvedURL ?? WebURLNormalizer.normalize(activeTab.urlString) else {
+    func openInExternalBrowser(in targetTabID: UUID? = nil) {
+        let current = tab(for: targetTabID ?? activeTabID)
+        guard let url = current.resolvedURL ?? WebURLNormalizer.normalize(current.urlString) else {
             return
         }
         NSWorkspace.shared.open(url)
@@ -610,12 +749,19 @@ final class WebPreviewStore: ObservableObject {
 
     // MARK: Element Inspect & Pin Management
 
-    func toggleInspectMode() {
-        setInspectMode(!isInspectMode)
+    func toggleInspectMode(in targetTabID: UUID? = nil) {
+        if let targetTabID {
+            activateTab(id: targetTabID)
+        }
+        setInspectMode(!isInspectMode, in: targetTabID)
     }
 
-    func setInspectMode(_ enabled: Bool) {
-        guard activeTab.resolvedURL != nil || !enabled else { return }
+    func setInspectMode(_ enabled: Bool, in targetTabID: UUID? = nil) {
+        if let targetTabID, enabled {
+            activateTab(id: targetTabID)
+        }
+        let target = tab(for: targetTabID ?? activeTabID)
+        guard target.resolvedURL != nil || !enabled else { return }
         if isInspectMode != enabled {
             isInspectMode = enabled
         }
@@ -738,10 +884,13 @@ final class WebPreviewStore: ObservableObject {
         }
     }
 
-    func clearActiveConsoleErrors() {
-        guard let idx = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+    func clearActiveConsoleErrors(for targetTabID: UUID? = nil) {
+        let tabID = targetTabID ?? activeTabID
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         tabs[idx].consoleErrors.removeAll()
-        attachConsoleErrors = false
+        if tabID == activeTabID {
+            attachConsoleErrors = false
+        }
     }
 
     // MARK: Annotated Snapshot Capture
@@ -885,7 +1034,10 @@ final class WebPreviewStore: ObservableObject {
 
     fileprivate func handleTitleUpdate(tabID: UUID, title: String) {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
-        tabs[idx].title = title
+        if tabs[idx].title != title {
+            tabs[idx].title = title
+            titleRevision &+= 1
+        }
     }
 
     func recordConsoleError(_ entry: WebConsoleEntry, for targetTabID: UUID? = nil) {
@@ -898,6 +1050,7 @@ final class WebPreviewStore: ObservableObject {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }), let url else { return }
         tabs[idx].resolvedURL = url
         tabs[idx].urlString = url.absoluteString
+        titleRevision &+= 1
     }
 
     fileprivate func handleLoadingUpdate(tabID: UUID, isLoading: Bool) {
@@ -943,6 +1096,7 @@ final class WebPreviewStore: ObservableObject {
         tabs[idx].canGoBack = canGoBack
         tabs[idx].canGoForward = canGoForward
         tabs[idx].isLoading = false
+        titleRevision &+= 1
         if tabID == activeTabID && isInspectMode {
             syncInspectModeToActiveWebView()
         }

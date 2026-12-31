@@ -3,120 +3,157 @@ import SwiftUI
 import WebKit
 
 /// Codex Desktop & Linear-grade embedded browser pane with zero-pollution Shadow DOM
-/// element inspection, multi-tab session persistence, and responsive viewport presets.
+/// element inspection, single-pane Design Preview Development Mode, and docked task composer.
 struct WebPreviewView: View {
-    let workspace: WorkspaceStore
+    @ObservedObject var store: MonitorStore
+    @ObservedObject var workspace: WorkspaceStore
+    @EnvironmentObject private var dispatch: DispatchStore
     @EnvironmentObject private var webPreview: WebPreviewStore
 
+    let paneID: UUID
     let side: PaneSide
     let isSplit: Bool
+    var siblingHasComposer: Bool = false
     var onFocusPane: () -> Void = {}
 
     @State private var addressInput: String = ""
-    @State private var emptyStateInput: String = ""
     @FocusState private var isAddressFocused: Bool
-    @FocusState private var isEmptyAddressFocused: Bool
-    @State private var newSubTabHovering = false
     @State private var swapHovering = false
     @State private var closeSplitHovering = false
     @State private var inspectHovering = false
     @State private var consoleHovering = false
     @State private var viewportHovering = false
+    @State private var targetPillHovering = false
 
     private static let inspectBlue = Color(red: 0.23, green: 0.51, blue: 0.96)
 
-    private var activeTab: WebBrowserTab {
-        webPreview.activeTab
+    private var currentTab: WebBrowserTab {
+        webPreview.tab(for: paneID)
+    }
+
+    private var boundTaskRef: String? {
+        webPreview.boundTaskRef(for: paneID)
+    }
+
+    private var resolvedBoundTask: ObservedTask? {
+        guard let ref = boundTaskRef else { return nil }
+        return workspace.resolve(target: .thread(taskRef: ref, executionRef: nil), store: store)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            subTabStrip
-            Rectangle()
-                .fill(DS.Palette.divider)
-                .frame(height: 1)
-
             navigationToolbar
             Rectangle()
                 .fill(DS.Palette.divider)
                 .frame(height: 1)
 
             previewBody
+
+            if !siblingHasComposer {
+                Rectangle()
+                    .fill(DS.Palette.divider)
+                    .frame(height: 1)
+
+                bottomComposerDock
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DS.Palette.surface)
         .onAppear {
-            syncAddressFieldFromActiveTab()
-            webPreview.refreshListeningPorts()
+            webPreview.activateTab(id: paneID)
+            syncAddressFieldFromCurrentTab()
+            if currentTab.resolvedURL == nil {
+                DispatchQueue.main.async {
+                    isAddressFocused = true
+                }
+            }
         }
-        .onChange(of: webPreview.activeTabID) { _, _ in
-            syncAddressFieldFromActiveTab()
+        .onChange(of: paneID) { _, newPaneID in
+            webPreview.activateTab(id: newPaneID)
+            syncAddressFieldFromCurrentTab()
+            if webPreview.tab(for: newPaneID).resolvedURL == nil {
+                DispatchQueue.main.async {
+                    isAddressFocused = true
+                }
+            }
         }
-        .onChange(of: activeTab.urlString) { _, newValue in
+        .onChange(of: currentTab.urlString) { _, newValue in
             if !isAddressFocused {
                 addressInput = newValue
             }
         }
     }
 
-    private func syncAddressFieldFromActiveTab() {
-        addressInput = activeTab.urlString
+    private func syncAddressFieldFromCurrentTab() {
+        addressInput = currentTab.urlString
     }
 
-    // MARK: - Layer 1: Browser Sub-Tab Bar + Integrated Split Controls
+    // MARK: - Top Navigation Toolbar (Single Compact Bar)
 
-    private var subTabStrip: some View {
-        HStack(spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(webPreview.tabs) { tab in
-                        WebBrowserSubTabChip(
-                            tab: tab,
-                            isActive: tab.id == webPreview.activeTabID,
-                            canClose: webPreview.tabs.count > 1 || tab.resolvedURL != nil,
-                            onSelect: {
-                                onFocusPane()
-                                withAnimation(.snappy(duration: 0.12)) {
-                                    webPreview.selectTab(tab.id)
-                                }
-                            },
-                            onClose: {
-                                onFocusPane()
-                                withAnimation(.snappy(duration: 0.12)) {
-                                    webPreview.closeTab(tab.id)
-                                }
-                            }
-                        )
-                    }
+    private var navigationToolbar: some View {
+        let tab = currentTab
+        let pinCount = webPreview.pins(for: paneID).count
+        let errorCount = tab.consoleErrors.count
 
-                    Button {
-                        onFocusPane()
-                        withAnimation(.snappy(duration: 0.12)) {
-                            _ = webPreview.newTab()
-                        }
-                        isAddressFocused = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(newSubTabHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                            .frame(width: 24, height: 24)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(newSubTabHovering ? DS.Palette.hover : Color.clear)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .onHover { newSubTabHovering = $0 }
-                    .help("新建预览标签页")
+        return HStack(spacing: 5) {
+            HStack(spacing: 2) {
+                WebToolbarIconButton(
+                    systemName: "chevron.left",
+                    size: 11.5,
+                    disabled: !tab.canGoBack,
+                    help: "后退"
+                ) {
+                    onFocusPane()
+                    webPreview.activateTab(id: paneID)
+                    webPreview.goBack(in: paneID)
                 }
-                .padding(.vertical, 5)
+
+                WebToolbarIconButton(
+                    systemName: "chevron.right",
+                    size: 11.5,
+                    disabled: !tab.canGoForward,
+                    help: "前进"
+                ) {
+                    onFocusPane()
+                    webPreview.activateTab(id: paneID)
+                    webPreview.goForward(in: paneID)
+                }
+
+                WebToolbarIconButton(
+                    systemName: tab.isLoading ? "xmark" : "arrow.clockwise",
+                    size: 11.5,
+                    disabled: tab.resolvedURL == nil && !tab.isLoading,
+                    help: tab.isLoading ? "停止加载" : "刷新"
+                ) {
+                    onFocusPane()
+                    webPreview.activateTab(id: paneID)
+                    webPreview.reloadOrStop(in: paneID)
+                }
             }
 
-            Spacer(minLength: 4)
+            inspectModeCapsule(pinCount: pinCount, hasLoadedPage: tab.resolvedURL != nil)
+
+            addressBarField(tab: tab)
+
+            viewportPresetMenu(current: tab.viewportPreset)
+
+            consoleErrorCapsule(errorCount: errorCount, tab: tab)
+
+            WebToolbarIconButton(
+                systemName: "arrow.up.right.square",
+                size: 12,
+                disabled: tab.resolvedURL == nil,
+                help: "在系统浏览器中打开"
+            ) {
+                webPreview.openInExternalBrowser(in: paneID)
+            }
 
             if isSplit {
+                Rectangle()
+                    .fill(DS.Palette.divider)
+                    .frame(width: 1, height: 14)
+                    .padding(.horizontal, 2)
+
                 HStack(spacing: 2) {
                     Button {
                         var tx = Transaction()
@@ -127,7 +164,7 @@ struct WebPreviewView: View {
                         Image(systemName: "arrow.left.arrow.right")
                             .font(.system(size: 11, weight: .regular))
                             .foregroundStyle(swapHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                            .frame(width: 26, height: 26)
+                            .frame(width: 25, height: 25)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .fill(swapHovering ? DS.Palette.hover : Color.clear)
@@ -148,7 +185,7 @@ struct WebPreviewView: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .regular))
                             .foregroundStyle(closeSplitHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                            .frame(width: 26, height: 26)
+                            .frame(width: 25, height: 25)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .fill(closeSplitHovering ? DS.Palette.hover : Color.clear)
@@ -162,76 +199,13 @@ struct WebPreviewView: View {
                 }
             }
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 10)
-        .frame(height: DS.Metric.paneHeaderHeight)
-        .background(DS.Palette.surface)
-    }
-
-    // MARK: - Layer 2: Navigation, Inspect Pill, Address Bar, Viewport & Console
-
-    private var navigationToolbar: some View {
-        let tab = activeTab
-        let pinCount = webPreview.activePins.count
-        let errorCount = tab.consoleErrors.count
-
-        return HStack(spacing: 5) {
-            HStack(spacing: 2) {
-                WebToolbarIconButton(
-                    systemName: "chevron.left",
-                    size: 11.5,
-                    disabled: !tab.canGoBack,
-                    help: "后退"
-                ) {
-                    onFocusPane()
-                    webPreview.goBack()
-                }
-
-                WebToolbarIconButton(
-                    systemName: "chevron.right",
-                    size: 11.5,
-                    disabled: !tab.canGoForward,
-                    help: "前进"
-                ) {
-                    onFocusPane()
-                    webPreview.goForward()
-                }
-
-                WebToolbarIconButton(
-                    systemName: tab.isLoading ? "xmark" : "arrow.clockwise",
-                    size: 11.5,
-                    disabled: tab.resolvedURL == nil && !tab.isLoading,
-                    help: tab.isLoading ? "停止加载" : "刷新"
-                ) {
-                    onFocusPane()
-                    webPreview.reloadOrStop()
-                }
-            }
-
-            inspectModeCapsule(pinCount: pinCount, hasLoadedPage: tab.resolvedURL != nil)
-
-            addressBarField(tab: tab)
-
-            viewportPresetMenu(current: tab.viewportPreset)
-
-            consoleErrorCapsule(errorCount: errorCount)
-
-            WebToolbarIconButton(
-                systemName: "arrow.up.right.square",
-                size: 12,
-                disabled: tab.resolvedURL == nil,
-                help: "在系统浏览器中打开"
-            ) {
-                webPreview.openInExternalBrowser()
-            }
-        }
         .padding(.horizontal, 10)
         .frame(height: 36)
         .background(DS.Palette.surface)
     }
 
     private func inspectModeCapsule(pinCount: Int, hasLoadedPage: Bool) -> some View {
-        let armed = webPreview.isInspectMode
+        let armed = webPreview.isInspectMode && webPreview.activeTabID == paneID
         let hasPins = pinCount > 0
         let fgColor: Color = {
             if !hasLoadedPage { return DS.Palette.textTertiary }
@@ -253,7 +227,7 @@ struct WebPreviewView: View {
         return Button {
             onFocusPane()
             withAnimation(.snappy(duration: 0.10)) {
-                webPreview.toggleInspectMode()
+                webPreview.toggleInspectMode(in: paneID)
             }
         } label: {
             HStack(spacing: 4.5) {
@@ -293,7 +267,8 @@ struct WebPreviewView: View {
                     .focused($isAddressFocused)
                     .onSubmit {
                         onFocusPane()
-                        webPreview.navigate(to: addressInput)
+                        webPreview.activateTab(id: paneID)
+                        webPreview.navigate(to: addressInput, in: paneID)
                         isAddressFocused = false
                     }
 
@@ -346,7 +321,7 @@ struct WebPreviewView: View {
             ForEach(WebViewportPreset.allCases) { preset in
                 Button {
                     withAnimation(.snappy(duration: 0.12)) {
-                        webPreview.setViewportPreset(preset)
+                        webPreview.setViewportPreset(preset, for: paneID)
                     }
                 } label: {
                     if preset == current {
@@ -393,7 +368,7 @@ struct WebPreviewView: View {
         .help("视口尺寸：\(current.title)")
     }
 
-    private func consoleErrorCapsule(errorCount: Int) -> some View {
+    private func consoleErrorCapsule(errorCount: Int, tab: WebBrowserTab) -> some View {
         let hasErrors = errorCount > 0
         let attached = webPreview.attachConsoleErrors && hasErrors
         let fgColor: Color = {
@@ -413,13 +388,14 @@ struct WebPreviewView: View {
         }()
         let tooltip: String = {
             guard hasErrors else { return "Console 无报错" }
-            let latest = activeTab.consoleErrors.last?.message ?? ""
+            let latest = tab.consoleErrors.last?.message ?? ""
             let stateText = attached ? "已勾选随指令附带（点击取消）" : "点击勾选随指令附带 Console 报错"
             return latest.isEmpty ? stateText : "\(stateText)\n最新：\(latest)"
         }()
 
         return Button {
             onFocusPane()
+            webPreview.activateTab(id: paneID)
             guard hasErrors else { return }
             withAnimation(.snappy(duration: 0.10)) {
                 webPreview.attachConsoleErrors.toggle()
@@ -451,7 +427,7 @@ struct WebPreviewView: View {
                     webPreview.attachConsoleErrors.toggle()
                 }
                 Button("复制 Console 报错") {
-                    let text = activeTab.consoleErrors
+                    let text = tab.consoleErrors
                         .map { "[\($0.level)] \($0.message)\($0.source.map { " (\($0))" } ?? "")" }
                         .joined(separator: "\n")
                     let pb = NSPasteboard.general
@@ -460,47 +436,56 @@ struct WebPreviewView: View {
                 }
                 Divider()
                 Button("清空报错记录") {
-                    webPreview.clearActiveConsoleErrors()
+                    webPreview.clearActiveConsoleErrors(for: paneID)
                 }
             }
         }
     }
 
-    // MARK: - Layer 3: Preview Body (Empty Port Launcher vs Live WKWebView Canvas)
+    // MARK: - Preview Canvas (Clean Blank Surface vs Live WKWebView)
 
     @ViewBuilder
     private var previewBody: some View {
-        let tab = activeTab
-        if tab.resolvedURL == nil {
-            emptyAddressState
-        } else {
-            VStack(spacing: 0) {
-                if let err = tab.errorMessage, !err.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.circle")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(DS.Palette.error)
-                        Text(err)
-                            .font(DS.Font.meta)
-                            .foregroundStyle(DS.Palette.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 8)
+        let tab = currentTab
+        VStack(spacing: 0) {
+            if let err = tab.errorMessage, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DS.Palette.error)
+                    Text(err)
+                        .font(DS.Font.meta)
+                        .foregroundStyle(DS.Palette.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    if tab.resolvedURL != nil {
                         Button("重试") {
-                            webPreview.reloadOrStop()
+                            webPreview.reloadOrStop(in: paneID)
                         }
                         .buttonStyle(.plain)
                         .font(DS.Font.metaEmphasis)
                         .foregroundStyle(DS.Palette.accent)
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 28)
-                    .background(DS.Palette.error.opacity(0.07))
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(DS.Palette.error.opacity(0.18)).frame(height: 1)
-                    }
                 }
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(DS.Palette.error.opacity(0.07))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(DS.Palette.error.opacity(0.18)).frame(height: 1)
+                }
+            }
 
+            if tab.resolvedURL == nil {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(DS.Palette.surface)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onFocusPane()
+                        webPreview.activateTab(id: paneID)
+                    }
+            } else {
                 GeometryReader { geo in
                     let constrainedWidth: CGFloat? = {
                         guard let targetWidth = tab.viewportPreset.fixedWidth,
@@ -533,192 +518,207 @@ struct WebPreviewView: View {
                     .background(constrainedWidth != nil ? DS.Palette.canvas : DS.Palette.surface)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var emptyAddressState: some View {
-        VStack(spacing: 14) {
-            Spacer(minLength: 24)
+    // MARK: - Docked Bottom Task Composer
 
-            HStack(spacing: 8) {
-                Image(systemName: "globe")
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(DS.Palette.textTertiary)
+    private var bottomComposerDock: some View {
+        let task = resolvedBoundTask
+        let resolving = (boundTaskRef != nil && task == nil)
+        let threadKey = task.map { store.threadIdentity(for: $0) } ?? "design-preview-new::\(paneID.uuidString)"
 
-                TextField("输入网址或端口（如 :3403）", text: $emptyStateInput)
-                    .textFieldStyle(.plain)
-                    .font(DS.Font.mono(12.5))
-                    .foregroundStyle(DS.Palette.textPrimary)
-                    .focused($isEmptyAddressFocused)
-                    .onSubmit {
-                        submitEmptyAddress()
-                    }
-
-                Button {
-                    submitEmptyAddress()
-                } label: {
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(
-                            emptyStateInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? DS.Palette.textTertiary
-                                : Color.white
-                        )
-                        .frame(width: 24, height: 24)
-                        .background(
-                            Circle().fill(
-                                emptyStateInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    ? DS.Palette.surface
-                                    : DS.Palette.accent
-                            )
-                        )
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .disabled(emptyStateInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        return PaneComposerView(
+            store: store,
+            targetTask: task,
+            explicitWebTabID: paneID,
+            isTargetResolving: resolving,
+            trailingAccessory: AnyView(previewTargetPill(task: task, isResolving: resolving)),
+            onTaskCreated: { createdRef in
+                webPreview.bindTask(createdRef, to: paneID)
+            },
+            onFocus: {
+                onFocusPane()
+                webPreview.activateTab(id: paneID)
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 6)
-            .frame(maxWidth: 380)
-            .frame(height: 36)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(DS.Palette.surfaceSecondary)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isEmptyAddressFocused ? DS.Palette.accent.opacity(0.55) : DS.Palette.border,
-                        lineWidth: 1
-                    )
-            )
-
-            if let errorMessage = activeTab.errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
-                    .font(DS.Font.micro)
-                    .foregroundStyle(DS.Palette.error)
-                    .lineLimit(1)
-            }
-
-            HStack(spacing: 6) {
-                ForEach(webPreview.listeningLocalPorts, id: \.self) { port in
-                    LocalPortQuickPill(port: port) {
-                        onFocusPane()
-                        emptyStateInput = ""
-                        webPreview.navigate(to: ":\(port)")
-                    }
-                }
-
-                Button {
-                    webPreview.refreshListeningPorts()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .regular))
-                        .foregroundStyle(DS.Palette.textTertiary)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            Circle().fill(DS.Palette.surfaceSecondary)
-                        )
-                        .overlay(
-                            Circle().strokeBorder(DS.Palette.border.opacity(0.8), lineWidth: 1)
-                        )
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .disabled(webPreview.isProbingPorts)
-                .help("探测本机活跃端口")
-            }
-
-            Spacer(minLength: 24)
-        }
-        .padding(.horizontal, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        .id(threadKey)
         .background(DS.Palette.surface)
     }
 
-    private func submitEmptyAddress() {
-        let raw = emptyStateInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-        onFocusPane()
-        webPreview.navigate(to: raw)
-        if activeTab.resolvedURL != nil {
-            emptyStateInput = ""
+    private var availableTargetProjects: [String] {
+        switch dispatch.selectedTarget {
+        case .local:
+            return dispatch.localProjects
+        case .ssh:
+            return dispatch.currentHostProfile?.recentProjects ?? []
         }
     }
-}
 
-// MARK: - Browser Sub-Tab Chip & Small Controls
+    private func previewTargetPill(task: ObservedTask?, isResolving: Bool) -> some View {
+        let recentThreads = Array(workspace.sidebarThreads(store: store).prefix(8))
+        let selectedProjectName: String? = {
+            let trimmed = dispatch.selectedProject.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return (trimmed as NSString).lastPathComponent
+        }()
 
-private struct WebBrowserSubTabChip: View {
-    let tab: WebBrowserTab
-    let isActive: Bool
-    let canClose: Bool
-    let onSelect: () -> Void
-    let onClose: () -> Void
-
-    @State private var hovering = false
-    @State private var closeHovering = false
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if tab.isLoading {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.62)
-                    .frame(width: 11, height: 11)
-            } else {
-                Image(systemName: tab.resolvedURL == nil ? "plus.square.on.square" : "globe")
-                    .font(.system(size: 10.5, weight: .regular))
-                    .foregroundStyle(isActive ? DS.Palette.textSecondary : DS.Palette.textTertiary)
-            }
-
-            Text(tab.displayTitle)
-                .interfaceFont(size: 11.5, weight: isActive ? .medium : .regular)
-                .foregroundStyle(isActive ? DS.Palette.textPrimary : (hovering ? DS.Palette.textPrimary : DS.Palette.textSecondary))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 140, alignment: .leading)
-
-            if canClose {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(closeHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
-                        .frame(width: 15, height: 15)
-                        .background(
-                            Circle()
-                                .fill(closeHovering ? Color.primary.opacity(0.10) : Color.clear)
-                        )
-                        .contentShape(Circle())
+        return Menu {
+            if let ref = boundTaskRef {
+                if !isSplit {
+                    Button {
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        tx.animation = nil
+                        withTransaction(tx) {
+                            workspace.splitDesignPreviewWithConversation(taskRef: ref)
+                        }
+                    } label: {
+                        Label("在左侧分屏查看对话", systemImage: "rectangle.split.2x1")
+                    }
                 }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .opacity(isActive || hovering ? 1 : 0)
-                .onHover { closeHovering = $0 }
-                .help("关闭子标签")
+                if let task {
+                    Button {
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        tx.animation = nil
+                        withTransaction(tx) {
+                            workspace.open(task: task, store: store, placement: .newTab)
+                        }
+                    } label: {
+                        Label("在新标签页查看对话", systemImage: "plus.square.on.square")
+                    }
+                }
+                Divider()
+                Button {
+                    webPreview.unbindTask(for: paneID)
+                } label: {
+                    Label("切换为新建任务", systemImage: "plus.bubble")
+                }
+            } else {
+                Section("运行主机") {
+                    Button {
+                        dispatch.selectedTarget = .local
+                        Task { await dispatch.probeSelectedTargetIfNeeded() }
+                    } label: {
+                        Label(
+                            "此计算机",
+                            systemImage: dispatch.selectedTarget == .local ? "checkmark" : "laptopcomputer"
+                        )
+                    }
+                    ForEach(dispatch.hosts) { host in
+                        Button {
+                            dispatch.selectedTarget = .ssh(alias: host.alias)
+                            Task { await dispatch.probeSelectedTargetIfNeeded() }
+                        } label: {
+                            let selected = dispatch.selectedTarget == .ssh(alias: host.alias)
+                            Label(host.alias, systemImage: selected ? "checkmark" : "network")
+                        }
+                    }
+                }
+
+                let projects = availableTargetProjects
+                if !projects.isEmpty {
+                    Menu("工作目录") {
+                        Button {
+                            dispatch.selectedProject = ""
+                        } label: {
+                            Label(
+                                "自动路由",
+                                systemImage: dispatch.selectedProject.isEmpty ? "checkmark" : "sparkles"
+                            )
+                        }
+                        Divider()
+                        ForEach(projects, id: \.self) { path in
+                            let leaf = (path as NSString).lastPathComponent
+                            Button {
+                                dispatch.selectedProject = path
+                            } label: {
+                                Label(
+                                    leaf,
+                                    systemImage: dispatch.selectedProject == path ? "checkmark" : "folder"
+                                )
+                            }
+                        }
+                    }
+                }
             }
+
+            if !recentThreads.isEmpty {
+                Divider()
+                Menu("关联已有会话") {
+                    ForEach(recentThreads) { thread in
+                        Button {
+                            webPreview.bindTask(thread.task.taskRef, to: paneID)
+                        } label: {
+                            let isCurrent = task.map { store.threadIdentity(for: $0) == thread.id } ?? false
+                            Label(
+                                thread.title,
+                                systemImage: isCurrent ? "checkmark" : "bubble.left.and.bubble.right"
+                            )
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4.5) {
+                if let task {
+                    StatusGlyphView(
+                        glyph: store.status(of: task).glyph,
+                        color: store.status(of: task).color,
+                        size: 9
+                    )
+                    Text(store.threadTitle(for: task))
+                        .interfaceFont(size: 11, weight: .medium)
+                        .foregroundStyle(targetPillHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 132, alignment: .leading)
+                } else if isResolving {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 10, height: 10)
+                    Text("连接中…")
+                        .interfaceFont(size: 11, weight: .regular)
+                        .foregroundStyle(DS.Palette.textSecondary)
+                        .lineLimit(1)
+                } else {
+                    Image(systemName: dispatch.selectedTarget.isSSH ? "network" : "laptopcomputer")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(targetPillHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                    Text(
+                        selectedProjectName.map { "\(dispatch.selectedTarget.displayName) · \($0)" }
+                            ?? dispatch.selectedTarget.displayName
+                    )
+                    .interfaceFont(size: 11, weight: .regular)
+                    .foregroundStyle(targetPillHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 140, alignment: .leading)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(DS.Palette.textTertiary)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(
+                Capsule()
+                    .fill(targetPillHovering ? Color.primary.opacity(0.06) : Color.clear)
+            )
+            .contentShape(Capsule())
         }
-        .padding(.leading, 8)
-        .padding(.trailing, canClose ? 5 : 8)
-        .frame(height: 25)
-        .background(
-            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                .fill(isActive ? DS.Palette.selection : (hovering ? DS.Palette.hover : Color.clear))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                .strokeBorder(isActive ? DS.Palette.border : Color.clear, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .onHover { inside in
-            hovering = inside
-            if !inside { closeHovering = false }
-        }
-        .help(tab.urlString.isEmpty ? tab.displayTitle : "\(tab.displayTitle)\n\(tab.urlString)")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { targetPillHovering = $0 }
+        .help(task != nil ? "当前关联会话（点击可分屏查看或切换为新任务）" : "目标运行主机与工作目录")
     }
 }
+
+// MARK: - Compact Toolbar Icon Button
 
 private struct WebToolbarIconButton: View {
     let systemName: String
@@ -751,42 +751,6 @@ private struct WebToolbarIconButton: View {
         .onHover { hovering = $0 }
         .help(help)
         .accessibilityLabel(help)
-    }
-}
-
-private struct LocalPortQuickPill: View {
-    let port: Int
-    let action: () -> Void
-
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(DS.Palette.success)
-                    .frame(width: 5.5, height: 5.5)
-                Text(":\(port)")
-                    .font(DS.Font.mono(11, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(hovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background(
-                Capsule()
-                    .fill(hovering ? DS.Palette.hover : DS.Palette.surfaceSecondary)
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(hovering ? DS.Palette.accent.opacity(0.38) : DS.Palette.border, lineWidth: 1)
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .onHover { hovering = $0 }
-        .help("打开 http://localhost:\(port)")
     }
 }
 

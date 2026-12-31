@@ -115,6 +115,9 @@ struct MonitorRootView: View {
                     webPreview.setInspectMode(false)
                 }
             }
+            .onChange(of: workspace.openWebPreviewPaneIDs) { _, openIDs in
+                webPreview.reconcileOpenPaneTabs(keeping: openIDs)
+            }
         }
         .background(FullSizeContentConfigurator())
         .background {
@@ -207,7 +210,8 @@ struct MonitorRootView: View {
                             store: store,
                             workspace: workspace,
                             layout: layout,
-                            flushLeadingEdge: pinnedSidebar
+                            flushLeadingEdge: pinnedSidebar,
+                            webPreviewTitleRevision: webPreview.titleRevision
                         )
                         .padding(.top, 9)
                         .padding(.leading, leadingInset)
@@ -241,18 +245,15 @@ struct MonitorRootView: View {
                     .accessibilityLabel("新建 Loop")
 
                     ToolbarIconButton(system: "globe", size: 13,
-                                      help: "网页预览  ⌘⇧B",
+                                      help: "新建设计预览标签页  ⌘⇧B",
                                       active: workspace.activeTabHasWebPreview) {
-                        let hadPreview = workspace.activeTabHasWebPreview
                         var tx = Transaction()
                         tx.disablesAnimations = true
                         tx.animation = nil
-                        withTransaction(tx) {
-                            workspace.toggleWebPreview()
+                        let paneID = withTransaction(tx) {
+                            workspace.openDesignPreviewTab()
                         }
-                        if hadPreview && !workspace.activeTabHasWebPreview && webPreview.isInspectMode {
-                            webPreview.setInspectMode(false)
-                        }
+                        webPreview.activateTab(id: paneID)
                     }
                     .keyboardShortcut("b", modifiers: [.command, .shift])
                     .accessibilityLabel("网页预览")

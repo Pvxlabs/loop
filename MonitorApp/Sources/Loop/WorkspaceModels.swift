@@ -250,6 +250,31 @@ final class WorkspaceStore: ObservableObject {
         activeTab.left.target.isWebPreview || activeTab.right?.target.isWebPreview == true
     }
 
+    var isActiveTabDesignPreview: Bool {
+        activeTab.left.target.isWebPreview && activeTab.right == nil
+    }
+
+    var openWebPreviewPaneIDs: Set<UUID> {
+        var ids = Set<UUID>()
+        for tab in tabs {
+            if tab.left.target.isWebPreview {
+                ids.insert(tab.left.id)
+            }
+            if let right = tab.right, right.target.isWebPreview {
+                ids.insert(right.id)
+            }
+        }
+        if isSettingsMode, targetBeforeSettings?.isWebPreview == true {
+            let tab = activeTab
+            if tab.focusedSide == .right, let right = tab.right {
+                ids.insert(right.id)
+            } else {
+                ids.insert(tab.left.id)
+            }
+        }
+        return ids
+    }
+
     // MARK: Window layout
 
     func updateWindowWidth(_ width: CGFloat) {
@@ -290,6 +315,32 @@ final class WorkspaceStore: ObservableObject {
 
         switch placement {
         case .currentPane:
+            if isActiveTabDesignPreview {
+                let identity = store.threadIdentity(for: task)
+                if let existingTabIdx = tabs.firstIndex(where: { candidate in
+                    if let l = resolve(target: candidate.left.target, store: store),
+                       store.threadIdentity(for: l) == identity {
+                        return true
+                    }
+                    if let rPane = candidate.right,
+                       let r = resolve(target: rPane.target, store: store),
+                       store.threadIdentity(for: r) == identity {
+                        return true
+                    }
+                    return false
+                }) {
+                    var matchedTab = tabs[existingTabIdx]
+                    _ = focusIfAlreadyOpen(task, store: store, in: &matchedTab)
+                    tabs[existingTabIdx] = matchedTab
+                    activeTabID = matchedTab.id
+                } else {
+                    let newWorkspaceTab = WorkspaceTab(left: WorkspacePane(target: target), focusedSide: .left)
+                    tabs.append(newWorkspaceTab)
+                    activeTabID = newWorkspaceTab.id
+                }
+                reconcileSidebarForLayout()
+                return
+            }
             updateActiveTab { tab in
                 if self.focusIfAlreadyOpen(task, store: store, in: &tab) { return }
                 self.setFocusedPane(&tab, target: target)
@@ -335,6 +386,33 @@ final class WorkspaceStore: ObservableObject {
     func openWebPreview(placement: PanePlacement = .rightSplit) {
         isSettingsMode = false
         openSystemTarget(.webPreview, placement: placement)
+    }
+
+    /// Opens a dedicated full-canvas single-pane `.webPreview` workspace tab (Design Preview Mode).
+    @discardableResult
+    func openDesignPreviewTab() -> UUID {
+        if isSettingsMode {
+            isSettingsMode = false
+        }
+        let pane = WorkspacePane(target: .webPreview)
+        let tab = WorkspaceTab(left: pane, right: nil, focusedSide: .left)
+        tabs.append(tab)
+        activeTabID = tab.id
+        reconcileSidebarForLayout()
+        return pane.id
+    }
+
+    /// Splits an active single-pane Design Preview tab so the bound conversation appears on the left
+    /// while the existing `.webPreview` pane (preserving its UUID and live WKWebView) moves to the right.
+    func splitDesignPreviewWithConversation(taskRef: String) {
+        updateActiveTab { tab in
+            guard tab.left.target.isWebPreview, tab.right == nil else { return }
+            let previewPane = tab.left
+            tab.left = WorkspacePane(target: .thread(taskRef: taskRef, executionRef: nil))
+            tab.right = previewPane
+            tab.focusedSide = .right
+        }
+        reconcileSidebarForLayout()
     }
 
     /// Toggles the `.webPreview` pane in the active workspace tab symmetrically (closing it whether
@@ -410,6 +488,17 @@ final class WorkspaceStore: ObservableObject {
     private func openSystemTarget(_ target: PaneTarget, placement: PanePlacement) {
         switch placement {
         case .currentPane:
+            if !target.isWebPreview && !target.isSettings && isActiveTabDesignPreview {
+                if let existing = tabs.first(where: { !$0.hasSplit && $0.left.target == target }) {
+                    activeTabID = existing.id
+                } else {
+                    let tab = WorkspaceTab(left: WorkspacePane(target: target), focusedSide: .left)
+                    tabs.append(tab)
+                    activeTabID = tab.id
+                }
+                reconcileSidebarForLayout()
+                return
+            }
             updateActiveTab { tab in
                 if target.isWebPreview {
                     if tab.left.target.isWebPreview {
@@ -623,10 +712,27 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    func paneTitle(_ pane: WorkspacePane, store: MonitorStore) -> String {
+        if pane.target.isWebPreview,
+           let webTab = WebPreviewStore.current?.tabs.first(where: { $0.id == pane.id }) {
+            let trimmed = webTab.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+            if let host = webTab.resolvedURL?.host, !host.isEmpty {
+                if let port = webTab.resolvedURL?.port {
+                    return "\(host):\(port)"
+                }
+                return host
+            }
+        }
+        return threadTitle(for: pane.target, store: store)
+    }
+
     func tabTitle(_ tab: WorkspaceTab, store: MonitorStore) -> String {
-        let left = threadTitle(for: tab.left.target, store: store)
+        let left = paneTitle(tab.left, store: store)
         guard let right = tab.right else { return left }
-        return "\(left) · \(threadTitle(for: right.target, store: store))"
+        return "\(left) · \(paneTitle(right, store: store))"
     }
 
     /// Thread identity currently shown by the focused pane, resolved once per sidebar render.
@@ -693,6 +799,7 @@ final class WorkspaceStore: ObservableObject {
     /// Mirrors the reader's selection into the focused pane. Thread identity is compared
     /// first so a selection change never replaces a pane that already shows that thread.
     private func syncFromSelection(_ ref: String?, store: MonitorStore) {
+        if isActiveTabDesignPreview { return }
         guard let ref else {
             if focusedTarget.isNewChat || focusedTarget.isFlywheel || focusedTarget.isMemory || focusedTarget.isArchives || focusedTarget.isWebPreview || focusedTarget.isSettings { return }
             setFocusedTarget(.newChat)

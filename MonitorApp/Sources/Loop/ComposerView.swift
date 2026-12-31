@@ -1488,6 +1488,10 @@ struct PaneComposerView: View {
     @Environment(\.isWorkspacePaneDimmed) private var isPaneDimmed
 
     let targetTask: ObservedTask?
+    let explicitWebTabID: UUID?
+    let customPlaceholder: String?
+    let isTargetResolving: Bool
+    let trailingAccessory: AnyView?
     var onTaskCreated: (String) -> Void = { _ in }
     var onFocus: () -> Void = {}
 
@@ -1508,12 +1512,24 @@ struct PaneComposerView: View {
         Self.submissionTargetIdentity(for: targetTask, in: store)
     }
 
+    private var effectiveWebTabID: UUID {
+        explicitWebTabID ?? webPreview.activeTabID
+    }
+
     init(store: MonitorStore,
          targetTask: ObservedTask?,
+         explicitWebTabID: UUID? = nil,
+         customPlaceholder: String? = nil,
+         isTargetResolving: Bool = false,
+         trailingAccessory: AnyView? = nil,
          onTaskCreated: @escaping (String) -> Void = { _ in },
          onFocus: @escaping () -> Void = {}) {
         _store = ObservedObject(wrappedValue: store)
         self.targetTask = targetTask
+        self.explicitWebTabID = explicitWebTabID
+        self.customPlaceholder = customPlaceholder
+        self.isTargetResolving = isTargetResolving
+        self.trailingAccessory = trailingAccessory
         self.onTaskCreated = onTaskCreated
         self.onFocus = onFocus
     }
@@ -1531,6 +1547,9 @@ struct PaneComposerView: View {
     }
 
     private var placeholder: String {
+        if let customPlaceholder, !customPlaceholder.isEmpty {
+            return customPlaceholder
+        }
         guard let task = targetTask else { return "输入新指令…" }
         return "回复 \(task.providerDisplayName)…"
     }
@@ -1540,11 +1559,11 @@ struct PaneComposerView: View {
     }
 
     private var hasContentToSend: Bool {
-        hasNonEmptyText || !attachments.isEmpty || webPreview.hasActiveComposableContext
+        hasNonEmptyText || !attachments.isEmpty || webPreview.hasComposableContext(for: effectiveWebTabID)
     }
 
     private var canSend: Bool {
-        hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting && !isFollowUpTurnBusy
+        hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting && !isFollowUpTurnBusy && !isTargetResolving
     }
 
     private var isSendHighlighted: Bool {
@@ -1652,9 +1671,10 @@ struct PaneComposerView: View {
 
     private var composerRow: some View {
         let isMultiline = editorHeight > 36
+        let targetWebTabID = effectiveWebTabID
         return VStack(alignment: .leading, spacing: 6) {
-            if webPreview.hasActiveComposableContext {
-                WebPreviewPinStrip(webPreview: webPreview)
+            if webPreview.hasComposableContext(for: targetWebTabID) {
+                WebPreviewPinStrip(webPreview: webPreview, tabID: targetWebTabID)
                     .padding(.horizontal, 4)
                     .padding(.top, 2)
             }
@@ -1687,6 +1707,11 @@ struct PaneComposerView: View {
                     }
                 )
                 .frame(height: editorHeight)
+
+                if let trailingAccessory {
+                    trailingAccessory
+                        .padding(.bottom, isMultiline ? 1 : 0)
+                }
 
                 ModelEffortSelectorButton(
                     dispatch: dispatch,
@@ -1851,12 +1876,14 @@ struct PaneComposerView: View {
 
     private func submit() {
         let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let capturedTab = webPreview.activeTab
-        let capturedTabID = capturedTab.id
+        let capturedTabID = effectiveWebTabID
+        let capturedTab = webPreview.tab(for: capturedTabID)
         let capturedPageURL = capturedTab.resolvedURL?.absoluteString ?? capturedTab.urlString
         let capturedViewport = capturedTab.viewportPreset
-        let capturedPins = webPreview.activePins
-        let capturedConsoleErrors = webPreview.shouldAttachActiveConsoleErrors ? webPreview.activeConsoleErrors : []
+        let capturedPins = webPreview.pins(for: capturedTabID)
+        let capturedConsoleErrors = webPreview.shouldAttachConsoleErrors(for: capturedTabID)
+            ? webPreview.consoleErrors(for: capturedTabID)
+            : []
         let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
 
         guard (!content.isEmpty || !attachments.isEmpty || hasWebContext), canSend else { return }
@@ -2761,21 +2788,23 @@ private struct ComposerAttachmentStrip: View {
 
 struct WebPreviewPinStrip: View {
     @ObservedObject var webPreview: WebPreviewStore
+    var tabID: UUID? = nil
     @State private var clearHovering = false
 
     private static let badgeBlue = Color(red: 0.15, green: 0.39, blue: 0.92)
 
     var body: some View {
-        let pins = webPreview.activePins
-        let attachConsole = webPreview.shouldAttachActiveConsoleErrors
-        let consoleCount = webPreview.activeConsoleErrors.count
+        let resolvedTabID = tabID ?? webPreview.activeTabID
+        let pins = webPreview.pins(for: resolvedTabID)
+        let attachConsole = webPreview.shouldAttachConsoleErrors(for: resolvedTabID)
+        let consoleCount = webPreview.consoleErrors(for: resolvedTabID).count
 
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(pins) { pin in
                     WebPreviewPinChip(pin: pin, badgeColor: Self.badgeBlue) {
                         withAnimation(.snappy(duration: 0.10)) {
-                            webPreview.removePin(id: pin.id)
+                            webPreview.removePin(id: pin.id, in: resolvedTabID)
                         }
                     }
                 }
@@ -2791,7 +2820,7 @@ struct WebPreviewPinStrip: View {
                 if !pins.isEmpty {
                     Button {
                         withAnimation(.snappy(duration: 0.10)) {
-                            webPreview.clearActivePins()
+                            webPreview.clearPins(for: resolvedTabID)
                         }
                     } label: {
                         Text("清空")

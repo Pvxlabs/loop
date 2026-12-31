@@ -552,17 +552,20 @@ final class WebPreviewTests: XCTestCase {
         XCTAssertTrue(webView.window === window)
         XCTAssertGreaterThan(webView.frame.width, 500)
 
-        // Opening a second workspace tab with web preview and switching back must re-attach cleanly
+        // Opening a second workspace tab with web preview allocates its own independent WKWebView,
+        // and switching back to the first workspace tab restores the original WKWebView cleanly.
         let firstWorkspaceTabID = workspace.activeTabID
-        workspace.newTab()
+        let secondPaneID = workspace.openDesignPreviewTab()
+        webPreview.activateTab(id: secondPaneID)
+        webPreview.navigate(to: htmlURL.absoluteString, in: secondPaneID)
+        let secondWebView = webPreview.webView(for: secondPaneID)
+        XCTAssertFalse(secondWebView === webView, "Each Design Preview workspace tab must isolate its own WKWebView")
         pumpLayout()
-        workspace.toggleWebPreview()
-        pumpLayout()
-        XCTAssertTrue(webView.window === window, "Second workspace tab must claim shared WKWebView cleanly")
+        XCTAssertTrue(secondWebView.window === window, "Second Design Preview tab must mount its own WKWebView cleanly")
 
         workspace.selectTab(firstWorkspaceTabID)
         pumpLayout()
-        XCTAssertTrue(webView.window === window, "Returning to first workspace tab must re-claim WKWebView cleanly")
+        XCTAssertTrue(webView.window === window, "Returning to first workspace tab must re-claim its WKWebView cleanly")
     }
 
     func testSplitHandleClampedFractionMonotonicWithoutLocalOffsetOscillation() {
@@ -583,5 +586,93 @@ final class WebPreviewTests: XCTestCase {
             DS.Metric.splitFractionMax,
             accuracy: 0.0001
         )
+    }
+
+    @MainActor
+    func testOpenDesignPreviewTabSinglePaneModeAndBottomComposerProtection() throws {
+        let suiteName = "LoopTests.DesignPreviewMode.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let htmlURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-design-preview-\(UUID().uuidString).html")
+        try "<!doctype html><html><head><title>Terminal Design</title></head><body><h1>UI</h1></body></html>"
+            .write(to: htmlURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: htmlURL) }
+
+        let monitor = MonitorStore()
+        let workspace = WorkspaceStore(defaults: defaults)
+        let dispatch = DispatchStore(defaults: defaults)
+        let supervisor = SupervisorStore()
+        let webPreview = WebPreviewStore()
+
+        XCTAssertEqual(workspace.tabs.count, 1)
+        XCTAssertFalse(workspace.isActiveTabDesignPreview)
+
+        // 1. Clicking Globe opens a new single-pane Design Preview tab
+        let previewPaneID = workspace.openDesignPreviewTab()
+        webPreview.activateTab(id: previewPaneID)
+        XCTAssertEqual(workspace.tabs.count, 2)
+        XCTAssertTrue(workspace.isActiveTabDesignPreview)
+        XCTAssertFalse(workspace.activeTabHasSplit)
+        XCTAssertEqual(workspace.activeTab.left.id, previewPaneID)
+        XCTAssertEqual(workspace.tabTitle(workspace.activeTab, store: monitor), "Preview")
+
+        // 2. Navigating updates the top Chrome tab title to host/title and preserves tab when MonitorStore selection changes
+        webPreview.navigate(to: ":3403", in: previewPaneID)
+        XCTAssertEqual(workspace.tabTitle(workspace.activeTab, store: monitor), "localhost:3403")
+        webPreview.navigate(to: htmlURL.absoluteString, in: previewPaneID)
+
+        let previewTabID = workspace.activeTabID
+        monitor.beginSelection("tsk_ui_design_round_1")
+        workspace.followSelection(store: monitor)
+        XCTAssertEqual(workspace.activeTabID, previewTabID, "Submitting a task from bottom composer must not navigate away from Design Preview tab")
+        XCTAssertTrue(workspace.isActiveTabDesignPreview)
+
+        // 3. Binding a task to the preview pane tracks follow-up continuity and supports splitting conversation on left
+        webPreview.bindTask("tsk_ui_design_round_1", to: previewPaneID)
+        XCTAssertEqual(webPreview.boundTaskRef(for: previewPaneID), "tsk_ui_design_round_1")
+
+        // 4. Mount single-pane Design Preview in NSWindow to verify WKWebView + bottom PaneComposerView layout without sub-tab strip or center URL box
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let root = WorkspaceCanvasView(store: monitor, workspace: workspace)
+            .environmentObject(dispatch)
+            .environmentObject(supervisor)
+            .environmentObject(webPreview)
+        let hosting = NSHostingView(rootView: root)
+        window.contentView = hosting
+        window.orderFront(nil)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+
+        let webView = webPreview.webView(for: previewPaneID)
+        XCTAssertTrue(webView.window === window)
+        XCTAssertGreaterThan(webView.frame.width, 900, "Single-pane Design Preview must span full canvas width")
+        // Toolbar (36pt) + bottom PaneComposerView (~52pt) reduce webView height below full 800pt window height
+        XCTAssertLessThan(webView.frame.height, 740, "Bottom task composer must dock cleanly beneath the single-pane preview canvas")
+        XCTAssertGreaterThan(webView.frame.height, 550)
+
+        // 5. Splitting Design Preview with conversation moves live WKWebView to right pane without losing window attachment
+        workspace.splitDesignPreviewWithConversation(taskRef: "tsk_ui_design_round_1")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertTrue(workspace.activeTabHasSplit)
+        XCTAssertEqual(workspace.activeTab.left.target, .thread(taskRef: "tsk_ui_design_round_1", executionRef: nil))
+        XCTAssertEqual(workspace.activeTab.right?.id, previewPaneID)
+        XCTAssertTrue(webView.window === window)
+
+        // 6. Reconciling after closing tab tears down stale controller cleanly
+        workspace.closeTab(previewTabID)
+        webPreview.reconcileOpenPaneTabs(keeping: workspace.openWebPreviewPaneIDs)
+        XCTAssertNil(webPreview.boundTaskRef(for: previewPaneID))
     }
 }
