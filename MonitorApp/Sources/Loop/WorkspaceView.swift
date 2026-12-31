@@ -579,6 +579,7 @@ struct WorkspacePaneView: View {
     @ObservedObject var store: MonitorStore
     let workspace: WorkspaceStore
     @EnvironmentObject private var dispatch: DispatchStore
+    @EnvironmentObject private var webPreview: WebPreviewStore
     @ObservedObject private var turnMetaStore = ConversationTurnStore.shared
 
     let side: PaneSide
@@ -823,13 +824,25 @@ struct WorkspacePaneView: View {
 
     // MARK: Content
 
+    private var siblingWebPreviewPaneID: UUID? {
+        guard isSplit else { return nil }
+        let sibling = (side == .left) ? workspace.activeTab.right : workspace.activeTab.left
+        guard let sibling, sibling.target.isWebPreview else { return nil }
+        return sibling.id
+    }
+
     @ViewBuilder
     private var content: some View {
         if pane.target.isNewChat {
+            let previewPaneID = siblingWebPreviewPaneID
             NewPaneChatView(
                 store: store,
                 workspace: workspace,
+                siblingWebPreviewPaneID: previewPaneID,
                 onCreated: { ref in
+                    if let previewPaneID {
+                        webPreview.bindTask(ref, to: previewPaneID)
+                    }
                     var tx = Transaction()
                     tx.disablesAnimations = true
                     tx.animation = nil
@@ -992,10 +1005,16 @@ struct WorkspacePaneView: View {
                     .id(store.activitySource + "::" + threadID)
                 }
 
+                let previewPaneID = siblingWebPreviewPaneID
                 PaneComposerView(
                     store: store,
                     targetTask: latest,
+                    explicitWebTabID: previewPaneID,
+                    entrySurface: previewPaneID.map { .designPreview(paneID: $0, isSplit: true) } ?? .standardConversation,
                     onTaskCreated: { ref in
+                        if let previewPaneID {
+                            webPreview.bindTask(ref, to: previewPaneID)
+                        }
                         workspace.openCreatedTask(ref, side: side, store: store)
                     },
                     onFocus: { workspace.focus(side) }
@@ -1097,6 +1116,7 @@ private struct NewChatLaunchState: Equatable {
 private struct NewPaneChatView: View {
     @ObservedObject var store: MonitorStore
     let workspace: WorkspaceStore
+    var siblingWebPreviewPaneID: UUID? = nil
     @EnvironmentObject private var dispatch: DispatchStore
     @EnvironmentObject private var webPreview: WebPreviewStore
     let onCreated: (String) -> Void
@@ -1153,10 +1173,10 @@ private struct NewPaneChatView: View {
                                     PreparedNewTaskSubmission(
                                         finalPrompt: prompt,
                                         finalAttachments: attachments,
-                                        rawDraftText: prompt,
+                                        rawDraftText: WebPreviewPromptFormatter.cleanUserPrompt(from: prompt),
                                         rawDraftAttachments: attachments,
                                         submittedBinding: dispatch.currentNewTaskSubmissionBinding(),
-                                        webTabID: nil,
+                                        webTabID: siblingWebPreviewPaneID,
                                         consumedPinIDs: [],
                                         consumedConsoleErrorIDs: []
                                     )
@@ -1165,7 +1185,8 @@ private struct NewPaneChatView: View {
                             onSubmitPreparedNewTask: { prepared in
                                 beginInPlaceLaunch(prepared)
                             },
-                            restoredDraft: restoredDraft
+                            restoredDraft: restoredDraft,
+                            entrySurface: siblingWebPreviewPaneID.map { .designPreview(paneID: $0, isSplit: true) } ?? .standardConversation
                         )
                         .matchedGeometryEffect(id: "new-chat-composer", in: launchNS)
                         .frame(maxWidth: 580)
@@ -1187,7 +1208,8 @@ private struct NewPaneChatView: View {
 
     private func beginInPlaceLaunch(_ prepared: PreparedNewTaskSubmission) {
         let trimmedPrompt = prepared.finalPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let basePrompt = trimmedPrompt.isEmpty ? "请查看并处理以下附件：" : trimmedPrompt
+        let cleanText = WebPreviewPromptFormatter.cleanUserPrompt(from: trimmedPrompt)
+        let basePrompt = cleanText.isEmpty ? "请查看并处理以下附件：" : cleanText
         let displayPrompt = ComposerAttachment.composeDisplayPrompt(
             text: basePrompt,
             attachments: prepared.finalAttachments

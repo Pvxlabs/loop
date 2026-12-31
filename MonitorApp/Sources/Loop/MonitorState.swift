@@ -2581,7 +2581,8 @@ extension ObservedTask {
                      pendingQuestion: pendingQuestion,
                      jobs: jobs, capsuleId: capsuleId, capsuleName: capsuleName,
                      callbackChat: callbackChat, readOnly: readOnly,
-                     workspaceIsolation: workspaceIsolation)
+                     workspaceIsolation: workspaceIsolation,
+                     webPreviewCommand: webPreviewCommand)
     }
 
     /// Replaces only the managed jobs snapshot; every other field stays as observed.
@@ -2606,7 +2607,8 @@ extension ObservedTask {
                      pendingQuestion: pendingQuestion,
                      jobs: newJobs, capsuleId: capsuleId, capsuleName: capsuleName,
                      callbackChat: callbackChat, readOnly: readOnly,
-                     workspaceIsolation: workspaceIsolation)
+                     workspaceIsolation: workspaceIsolation,
+                     webPreviewCommand: webPreviewCommand)
     }
 
     /// Semantic equality ignoring server wall-clock `observedAt` and unused `elapsedSeconds`
@@ -2659,7 +2661,8 @@ extension ObservedTask {
             capsuleName == other.capsuleName &&
             callbackChat == other.callbackChat &&
             readOnly == other.readOnly &&
-            workspaceIsolation == other.workspaceIsolation
+            workspaceIsolation == other.workspaceIsolation &&
+            webPreviewCommand == other.webPreviewCommand
     }
 }
 

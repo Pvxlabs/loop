@@ -73,7 +73,7 @@ enum TaskTitleFormatter {
             return str.isEmpty ? nil : str
         }
 
-        // Strip trailing `[Attachments]` or `📎` metadata block before distilling the topic
+        // Remove trailing `[Attachments]`, `📎`, or `[Loop Entry Context]` metadata before distilling the topic
         if let attRange = text.range(of: "\n[Attachments]") ?? text.range(of: "[Attachments]") {
             let head = String(text[..<attRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !head.isEmpty { text = head }
@@ -82,6 +82,7 @@ enum TaskTitleFormatter {
             let head = String(text[..<clipRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !head.isEmpty { text = head }
         }
+        text = WebPreviewPromptFormatter.cleanUserPrompt(from: text)
 
         // 1. Unwrap <USER_REQUEST>...</USER_REQUEST> if present
         if let open = text.range(of: "<USER_REQUEST>") {

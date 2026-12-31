@@ -289,6 +289,124 @@ struct PinnedDOMElement: Identifiable, Equatable, Hashable, Codable, Sendable {
     }
 }
 
+// MARK: - Visited Page History & UI Entry Surface
+
+struct WebVisitHistoryItem: Identifiable, Equatable, Hashable, Codable, Sendable {
+    static let maxStoredItems = 50
+    static let recentDisplayLimit = 5
+
+    var id: String { canonicalKey }
+    let canonicalKey: String
+    var urlString: String
+    var title: String
+    var lastVisitedAt: Date
+    var visitCount: Int
+
+    init(
+        canonicalKey: String,
+        urlString: String,
+        title: String = "",
+        lastVisitedAt: Date = Date(),
+        visitCount: Int = 1
+    ) {
+        self.canonicalKey = canonicalKey
+        self.urlString = urlString
+        self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lastVisitedAt = lastVisitedAt
+        self.visitCount = max(1, visitCount)
+    }
+
+    static func canonicalIdentity(for url: URL) -> String? {
+        let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let lowerScheme = url.scheme?.lowercased() ?? ""
+        if lowerScheme == "about" || lowerScheme == "javascript" || lowerScheme == "vbscript" || lowerScheme == "data" {
+            return nil
+        }
+        if url.isFileURL {
+            return url.standardizedFileURL.path
+        }
+        guard var comp = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return raw
+        }
+        comp.scheme = comp.scheme?.lowercased()
+        comp.host = comp.host?.lowercased()
+        comp.fragment = nil
+        if comp.path == "/" {
+            comp.path = ""
+        }
+        return comp.string ?? raw
+    }
+
+    var searchQuery: String? {
+        guard let url = URL(string: urlString),
+              let host = url.host?.lowercased(),
+              (host == "www.google.com" || host == "google.com"),
+              url.path == "/search",
+              let comp = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let q = comp.queryItems?.first(where: { $0.name == "q" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !q.isEmpty else {
+            return nil
+        }
+        return q
+    }
+
+    var isSearchEntry: Bool {
+        searchQuery != nil
+    }
+
+    var isLocalDevEntry: Bool {
+        guard let url = URL(string: urlString) else { return false }
+        if url.isFileURL { return true }
+        guard let host = url.host?.lowercased() else { return false }
+        return WebURLNormalizer.shouldDefaultToHTTP(host: host)
+    }
+
+    var symbolName: String {
+        if isSearchEntry { return "magnifyingglass" }
+        if isLocalDevEntry { return "terminal" }
+        return "globe"
+    }
+
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        if let q = searchQuery {
+            return q
+        }
+        return displaySubtitle
+    }
+
+    var displaySubtitle: String {
+        if searchQuery != nil {
+            return "Google Search"
+        }
+        guard let url = URL(string: urlString) else { return urlString }
+        if url.isFileURL {
+            return url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+        }
+        var out = url.host ?? urlString
+        if let port = url.port {
+            out += ":\(port)"
+        }
+        let path = url.path
+        if !path.isEmpty && path != "/" {
+            out += path
+        }
+        if let query = url.query, !query.isEmpty {
+            out += "?\(query)"
+        }
+        return out
+    }
+}
+
+enum LoopEntrySurface: Equatable, Sendable {
+    case standardConversation
+    case designPreview(paneID: UUID, isSplit: Bool)
+}
+
 // MARK: - URL Normalizer
 
 enum WebURLNormalizer {
@@ -442,6 +560,88 @@ enum WebURLNormalizer {
             nums.append(value)
         }
         return (nums[0], nums[1], nums[2], nums[3])
+    }
+
+    /// Smart address bar & Search entry resolver: routes valid URLs, localhost/intranet hosts,
+    /// file paths, and port shorthands directly while turning search keywords or multi-word
+    /// queries into a Google Search URL inside the embedded Design Preview.
+    static func normalizeOrSearch(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") {
+            return nil
+        }
+        if looksLikeBarePortShorthand(trimmed) {
+            return normalizePortShorthand(trimmed)
+        }
+        if isDirectNavigationCandidate(trimmed), let direct = normalize(trimmed) {
+            return direct
+        }
+        return searchURL(for: trimmed)
+    }
+
+    static func searchURL(for rawQuery: String) -> URL? {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var comp = URLComponents()
+        comp.scheme = "https"
+        comp.host = "www.google.com"
+        comp.path = "/search"
+        comp.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+        return comp.url
+    }
+
+    private static func isDirectNavigationCandidate(_ trimmed: String) -> Bool {
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
+            return true
+        }
+        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            return false
+        }
+        if hasExplicitScheme(trimmed) {
+            return true
+        }
+        if normalizePortShorthand(trimmed) != nil {
+            return true
+        }
+        if trimmed.hasPrefix("[") && trimmed.contains("]") {
+            return true
+        }
+        let boundary = trimmed.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
+        let authority = String(trimmed[..<boundary])
+        guard !authority.isEmpty else { return false }
+
+        if let colonIdx = authority.lastIndex(of: ":") {
+            let hostPart = String(authority[..<colonIdx])
+            let portPart = String(authority[authority.index(after: colonIdx)...])
+            if !hostPart.isEmpty,
+               !portPart.isEmpty,
+               portPart.count <= 5,
+               portPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+               let port = Int(portPart),
+               (1...65535).contains(port),
+               hostPart.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "." || $0 == "_") }) {
+                return true
+            }
+        }
+
+        let lowerAuthority = authority.lowercased()
+        if lowerAuthority == "localhost" || lowerAuthority.hasSuffix(".localhost") || lowerAuthority.hasSuffix(".local") {
+            return true
+        }
+        if parseIPv4Octets(lowerAuthority) != nil {
+            return true
+        }
+        let labels = lowerAuthority.split(separator: ".", omittingEmptySubsequences: false)
+        if labels.count >= 2,
+           labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy { ch in ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-") } }),
+           let tld = labels.last,
+           tld.count >= 2,
+           tld.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            return true
+        }
+        return false
     }
 }
 
@@ -638,5 +838,101 @@ enum WebPreviewPromptFormatter {
         guard limit > 1, input.count > limit else { return input }
         let idx = input.index(input.startIndex, offsetBy: limit - 1)
         return String(input[..<idx]) + "…"
+    }
+
+    // MARK: - Multi-Entry-Point Intent Context (`[Loop Entry Context]`)
+
+    static let entryContextHeader = "[Loop Entry Context]"
+
+    static func formatEntryContextBlock(
+        entrySurface: LoopEntrySurface,
+        pageURL: String?,
+        viewportPreset: WebViewportPreset = .responsive
+    ) -> String? {
+        guard case .designPreview(let paneID, let isSplit) = entrySurface else {
+            return nil
+        }
+        let cleanURL = pageURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let currentPage = cleanURL.isEmpty ? "blank" : cleanURL
+        let layoutMode = isSplit ? "split_pane" : "single_pane"
+        let paneToken = paneID.uuidString.lowercased()
+        return [
+            entryContextHeader,
+            "- Entry Surface: Design Preview Mode (layout: \(layoutMode), pane_id: \(paneToken))",
+            "- Current Preview Page: \(currentPage) (Viewport: \(viewportPreset.promptLabel))",
+            "- Preview Control: You can directly navigate, switch viewport, or reload this embedded Design Preview browser pane via `loop-job preview open <url_or_port_or_query> --pane \(paneToken) [--viewport desktop|tablet|mobile]`, `loop-job preview reload --pane \(paneToken)`, or `loop-job preview viewport <desktop|tablet|mobile> --pane \(paneToken)`. When the user asks to open or preview a page/app here, verify or start the dev server if needed and run `loop-job preview open ... --pane \(paneToken)` directly instead of launching an external system browser."
+        ].joined(separator: "\n")
+    }
+
+    static func composeSubmissionPrompt(
+        userText: String,
+        entrySurface: LoopEntrySurface = .standardConversation,
+        pageURL: String?,
+        viewportPreset: WebViewportPreset = .responsive,
+        pins: [PinnedDOMElement] = [],
+        consoleErrors: [WebConsoleEntry] = [],
+        hasAnnotatedSnapshot: Bool = false
+    ) -> String {
+        let base: String
+        if !pins.isEmpty || !consoleErrors.isEmpty {
+            base = composePrompt(
+                userText: userText,
+                pageURL: pageURL,
+                viewportPreset: viewportPreset,
+                pins: pins,
+                consoleErrors: consoleErrors,
+                hasAnnotatedSnapshot: hasAnnotatedSnapshot
+            )
+        } else {
+            base = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let entryBlock = formatEntryContextBlock(
+            entrySurface: entrySurface,
+            pageURL: pageURL,
+            viewportPreset: viewportPreset
+        ) else {
+            return base
+        }
+        if base.isEmpty {
+            return entryBlock
+        }
+        return "\(base)\n\n\(entryBlock)"
+    }
+
+    static func cleanUserPrompt(from raw: String) -> String {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        guard let headerIdx = lines.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces) == entryContextHeader
+        }) else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let head = lines[..<headerIdx]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var endIdx = headerIdx + 1
+        while endIdx < lines.count {
+            let trimmedLine = lines[endIdx].trimmingCharacters(in: .whitespaces)
+            if trimmedLine == "[Attachments]" || trimmedLine.hasPrefix("📎 ") {
+                break
+            }
+            if trimmedLine.isEmpty {
+                let nextNonEmpty = lines[(endIdx + 1)...].first {
+                    !$0.trimmingCharacters(in: .whitespaces).isEmpty
+                }?.trimmingCharacters(in: .whitespaces)
+                if let nextNonEmpty, !nextNonEmpty.hasPrefix("- ") {
+                    endIdx += 1
+                    break
+                }
+            }
+            endIdx += 1
+        }
+        let tail = endIdx < lines.count
+            ? lines[endIdx...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        if head.isEmpty { return tail }
+        if tail.isEmpty { return head }
+        return "\(head)\n\n\(tail)"
     }
 }

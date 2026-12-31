@@ -379,13 +379,15 @@ pub const MANAGED_EVENT_PER_TASK: usize = 2_000;
 /// External sessions merged into the first `list_tasks` page.
 pub const EXTERNAL_LIST_LIMIT: usize = 50;
 
+pub const WEB_PREVIEW_EVENT_KIND: &str = "ui.web_preview";
+
 const PROTECTED_MANAGED_EVENT_SQL: &str = "(kind LIKE 'task.%' OR kind LIKE 'execution.%' \
     OR kind LIKE 'engine.%' OR kind IN ('provider.result','provider.tmux.launch',\
     'provider.tmux.resume','provider.tmux.started','provider.tmux.pane_dead',\
     'provider.tmux.input_injected','provider.tmux.prompt_submit_retry',\
     'provider.tmux.start_retry','provider.engine.waiting_input',\
     'provider.engine.input_received','provider.hook.session_start','provider.hook.stop',\
-    'memory.expanded','memory.settled'))";
+    'memory.expanded','memory.settled','ui.web_preview'))";
 
 /// Columns added after `engine-1`. `Store::open` replays these with
 /// `ALTER TABLE ... ADD COLUMN` inside an IMMEDIATE transaction so an existing
@@ -1599,7 +1601,7 @@ impl Store {
     /// of non-rendered telemetry (such as `job.progress` ticks emitted while a
     /// background workload finishes after `provider.result`) can fill the entire
     /// `LIMIT 40` window and make a completed conversation appear blank.
-    const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking','provider.assistant.message','provider.assistant.content','provider.assistant.tool_use','provider.user.tool_result','provider.user.message','provider.result','provider.error','provider.interrupted','provider.stalled','provider.session.init','provider.turn.accepted','task.started','execution.started','provider.tmux.started','provider.tmux.launch','provider.tmux.resume','provider.resume.fallback','provider.tmux.trust_accepted','provider.tmux.prompt_injected','provider.tmux.prompt_submit_retry','provider.tmux.start_retry','provider.tmux.cancel_requested','provider.tmux.pane_dead','provider.tmux.unavailable','provider.hook.session_start','provider.hook.stop','engine.cancel.requested')";
+    const ACTIVITY_EVENT_KIND_FILTER: &str = "kind IN ('provider.assistant.thinking','provider.assistant.message','provider.assistant.content','provider.assistant.tool_use','provider.user.tool_result','provider.user.message','provider.result','provider.error','provider.interrupted','provider.stalled','provider.session.init','provider.turn.accepted','task.started','execution.started','provider.tmux.started','provider.tmux.launch','provider.tmux.resume','provider.resume.fallback','provider.tmux.trust_accepted','provider.tmux.prompt_injected','provider.tmux.prompt_submit_retry','provider.tmux.start_retry','provider.tmux.cancel_requested','provider.tmux.pane_dead','provider.tmux.unavailable','provider.hook.session_start','provider.hook.stop','engine.cancel.requested','ui.web_preview')";
 
     const EPHEMERAL_EXECUTION_KINDS: &str =
         "'provider.assistant.thinking','provider.assistant.tool_use','provider.user.tool_result'";
@@ -3057,6 +3059,82 @@ impl Store {
             params![now, task_ref],
         ))?;
         Ok(())
+    }
+
+    /// Record an agent-initiated `Loop.app` Design Preview navigation/reload/viewport command.
+    pub fn record_web_preview_command(
+        &self,
+        task_ref: &str,
+        execution_ref: Option<&str>,
+        action: &str,
+        url: Option<&str>,
+        pane_id: Option<&str>,
+        viewport: Option<&str>,
+    ) -> Result<Value> {
+        let clean_action = match action.trim().to_ascii_lowercase().as_str() {
+            "open" => "open",
+            "reload" | "refresh" => "reload",
+            "viewport" => "viewport",
+            _ => return Err("PREVIEW_ACTION_INVALID".into()),
+        };
+        let clean_url = url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if clean_action == "open" && clean_url.is_none() {
+            return Err("PREVIEW_URL_REQUIRED".into());
+        }
+        let clean_viewport = match viewport.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "desktop" | "responsive" => Some("responsive".to_owned()),
+                "tablet" | "768" => Some("tablet".to_owned()),
+                "mobile" | "390" => Some("mobile".to_owned()),
+                _ => return Err("PREVIEW_VIEWPORT_INVALID".into()),
+            },
+        };
+        if clean_action == "viewport" && clean_viewport.is_none() {
+            return Err("PREVIEW_VIEWPORT_REQUIRED".into());
+        }
+        let clean_pane = pane_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let command_id = format!("wp_{}", model::random_hex(16)?);
+        let now = model::now();
+        let payload = json!({
+            "command_id": command_id,
+            "action": clean_action,
+            "url": clean_url,
+            "pane_id": clean_pane,
+            "viewport": clean_viewport,
+            "issued_at": now,
+        });
+        let mut connection = self.lock()?;
+        let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let updated = db(transaction.execute(
+            "UPDATE tasks SET last_progress_at = ?1, updated_at = ?1 WHERE task_ref = ?2",
+            params![now, task_ref],
+        ))?;
+        if updated == 0 {
+            return Err("TASK_NOT_FOUND".into());
+        }
+        insert_event(
+            &transaction,
+            task_ref,
+            execution_ref,
+            WEB_PREVIEW_EVENT_KIND,
+            "exact",
+            Some(&now),
+            &payload,
+        )?;
+        db(transaction.commit())?;
+        Ok(payload)
+    }
+
+    /// Return the latest Design Preview UI command emitted by a task, if any.
+    pub fn latest_web_preview_command(&self, task_ref: &str) -> Result<Option<Value>> {
+        self.latest_event_payload(task_ref, WEB_PREVIEW_EVENT_KIND)
     }
 
     /// Park a running task on a structured interactive question.

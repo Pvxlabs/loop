@@ -118,6 +118,7 @@ struct MonitorRootView: View {
             .onChange(of: workspace.openWebPreviewPaneIDs) { _, openIDs in
                 webPreview.reconcileOpenPaneTabs(keeping: openIDs)
             }
+            .modifier(RemotePreviewCommandObserver(store: store, workspace: workspace, webPreview: webPreview))
         }
         .background(FullSizeContentConfigurator())
         .background {
@@ -518,6 +519,30 @@ struct PanelShape: InsettableShape {
         var copy = self
         copy.inset += amount
         return copy
+    }
+}
+
+private struct RemotePreviewCommandObserver: ViewModifier {
+    @ObservedObject var store: MonitorStore
+    let workspace: WorkspaceStore
+    let webPreview: WebPreviewStore
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(store.$active) { active in
+                webPreview.processRemotePreviewCommands(
+                    tasks: active + store.recent,
+                    monitor: store,
+                    workspace: workspace
+                )
+            }
+            .onReceive(store.$recent) { recent in
+                webPreview.processRemotePreviewCommands(
+                    tasks: store.active + recent,
+                    monitor: store,
+                    workspace: workspace
+                )
+            }
     }
 }
 

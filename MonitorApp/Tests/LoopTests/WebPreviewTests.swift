@@ -723,4 +723,240 @@ final class WebPreviewTests: XCTestCase {
         """
         XCTAssertEqual(TaskTitleFormatter.distill(legacyBoilerplate), "主按钮改为紧凑胶囊样式")
     }
+
+    // MARK: - Search Address Bar, Top-5 Browsing History, Entry Context & Live Agent Preview Control
+
+    func testNormalizeOrSearchPreservesLocalDevTargetsAndRoutesQueriesToSearch() throws {
+        XCTAssertEqual(WebPreviewView.addressBarPlaceholder, "Search or enter website name")
+
+        // Direct dev ports, localhost, intranet host:port, and dotted domains open directly
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch(":3003/terminal")?.host, "localhost")
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch(":3003/terminal")?.port, 3003)
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch("3403")?.port, 3403)
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch("localhost:3003")?.port, 3003)
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch("p620:3403")?.host, "p620")
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch("p620:3403")?.scheme, "http")
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch("linear.app")?.host, "linear.app")
+        XCTAssertEqual(WebURLNormalizer.normalizeOrSearch("linear.app")?.scheme, "https")
+
+        // Invalid bare port & script schemes stay rejected
+        XCTAssertNil(WebURLNormalizer.normalizeOrSearch(":99999"))
+        XCTAssertNil(WebURLNormalizer.normalizeOrSearch("javascript:alert(1)"))
+
+        // Multi-word queries, CJK text, and bare non-localhost keywords route to Google Search
+        for query in ["Terminal dev", "网页预览 元素指向", "swiftui"] {
+            let url = try XCTUnwrap(WebURLNormalizer.normalizeOrSearch(query))
+            XCTAssertEqual(url.scheme, "https")
+            XCTAssertEqual(url.host, "www.google.com")
+            XCTAssertEqual(url.path, "/search")
+            let comp = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            XCTAssertEqual(comp.queryItems?.first(where: { $0.name == "q" })?.value, query)
+        }
+    }
+
+    @MainActor
+    func testPersistentVisitHistoryDeduplicatesCapsAtFiftyAndExposesRecentFive() throws {
+        let suiteName = "loop.tests.webpreview.history.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = WebPreviewStore(defaults: defaults)
+        XCTAssertTrue(store.visitHistory.isEmpty)
+        XCTAssertTrue(store.recentFiveHistory.isEmpty)
+
+        let base = Date(timeIntervalSince1970: 1_700_100_000)
+        for idx in 1...55 {
+            let port = 3000 + idx
+            let url = try XCTUnwrap(WebURLNormalizer.normalize(":\(port)"))
+            store.recordHistoryVisit(
+                url: url,
+                title: "Service \(idx)",
+                visitedAt: base.addingTimeInterval(Double(idx)),
+                bumpCount: true
+            )
+        }
+
+        XCTAssertEqual(store.visitHistory.count, WebVisitHistoryItem.maxStoredItems)
+        XCTAssertEqual(store.recentFiveHistory.count, 5)
+        XCTAssertEqual(
+            store.recentFiveHistory.map(\.displayTitle),
+            ["Service 55", "Service 54", "Service 53", "Service 52", "Service 51"]
+        )
+
+        // Re-visiting Service 52 bumps it to #1 and increments visitCount without duplicating
+        let revisitURL = try XCTUnwrap(WebURLNormalizer.normalize(":3052"))
+        store.recordHistoryVisit(
+            url: revisitURL,
+            title: "Terminal Dev Console",
+            visitedAt: base.addingTimeInterval(999),
+            bumpCount: true
+        )
+        XCTAssertEqual(store.visitHistory.count, 50)
+        XCTAssertEqual(store.recentFiveHistory.first?.displayTitle, "Terminal Dev Console")
+        XCTAssertEqual(store.recentFiveHistory.first?.visitCount, 2)
+        XCTAssertEqual(store.recentHistory(matching: "terminal", limit: 5).map(\.displayTitle), ["Terminal Dev Console"])
+
+        // Reloading from UserDefaults preserves the exact top-5 history across app launches
+        let reloaded = WebPreviewStore(defaults: defaults)
+        XCTAssertEqual(reloaded.recentFiveHistory.count, 5)
+        XCTAssertEqual(reloaded.recentFiveHistory.first?.displayTitle, "Terminal Dev Console")
+
+        // Removing one item and clearing history persist cleanly
+        if let firstID = reloaded.recentFiveHistory.first?.id {
+            reloaded.removeHistoryItem(id: firstID)
+        }
+        XCTAssertEqual(reloaded.recentFiveHistory.first?.displayTitle, "Service 55")
+        reloaded.clearHistory()
+        XCTAssertTrue(reloaded.visitHistory.isEmpty)
+        XCTAssertTrue(WebPreviewStore(defaults: defaults).visitHistory.isEmpty)
+    }
+
+    func testEntryContextFormattingAndLeakFreeUserPromptCleaning() {
+        let paneID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let rawUserText = "在这个设计预览窗口打开 Terminal dev 的页面"
+
+        // Standard conversation injects zero entry context
+        XCTAssertEqual(
+            WebPreviewPromptFormatter.composeSubmissionPrompt(
+                userText: rawUserText,
+                entrySurface: .standardConversation,
+                pageURL: nil
+            ),
+            rawUserText
+        )
+
+        // Design Preview injects structured `[Loop Entry Context]` with pane_id & `loop-job preview` instructions
+        let previewWire = WebPreviewPromptFormatter.composeSubmissionPrompt(
+            userText: rawUserText,
+            entrySurface: .designPreview(paneID: paneID, isSplit: false),
+            pageURL: "",
+            viewportPreset: .responsive
+        )
+        XCTAssertTrue(previewWire.contains("[Loop Entry Context]"))
+        XCTAssertTrue(previewWire.contains("layout: single_pane, pane_id: 11111111-2222-3333-4444-555555555555"))
+        XCTAssertTrue(previewWire.contains("Current Preview Page: blank"))
+        XCTAssertTrue(previewWire.contains("loop-job preview open"))
+
+        // UI bubbles, TaskTitleFormatter, and ChatTranscriptBuilder strip `[Loop Entry Context]` completely
+        XCTAssertEqual(WebPreviewPromptFormatter.cleanUserPrompt(from: previewWire), rawUserText)
+        XCTAssertEqual(TaskTitleFormatter.distill(previewWire), "在这个设计预览窗口打开 Terminal dev 的页面")
+        XCTAssertEqual(ChatTranscriptBuilder.stripInjectedLoopPromptPrefix(previewWire), rawUserText)
+
+        // Trailing attachment blocks remain intact when `[Loop Entry Context]` is stripped
+        let withAttachments = "\(previewWire)\n\n📎 screenshot.png"
+        XCTAssertEqual(
+            WebPreviewPromptFormatter.cleanUserPrompt(from: withAttachments),
+            "\(rawUserText)\n\n📎 screenshot.png"
+        )
+    }
+
+    @MainActor
+    func testProcessRemotePreviewCommandsDrivesTargetPaneAndSuppressesHistoricalReplay() throws {
+        let suiteName = "loop.tests.webpreview.remotecmd.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let launchDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let iso = ISO8601DateFormatter()
+        let oldTimestamp = iso.string(from: launchDate.addingTimeInterval(-120))
+        let liveTimestamp = iso.string(from: launchDate.addingTimeInterval(5))
+
+        let monitor = MonitorStore()
+        let workspace = WorkspaceStore(defaults: defaults)
+        let webPreview = WebPreviewStore(defaults: defaults, launchDate: launchDate)
+
+        let paneID = workspace.openDesignPreviewTab()
+        webPreview.activateTab(id: paneID)
+
+        func makeTask(ref: String, command: WebPreviewCommand) throws -> ObservedTask {
+            let payload: [String: Any] = [
+                "schema_version": "1",
+                "task_ref": ref,
+                "execution_ref": "exe_1",
+                "project": "/Users/tinzleung/github/Terminal",
+                "title": "打开 Terminal dev 页面",
+                "host": "imac",
+                "state": "RUNNING",
+                "stage": "RUNNING",
+                "execution_state": "RUNNING",
+                "execution_stage": "RUNNING",
+                "model": ["logical": "gemini-4-neon-high", "resolved": "gemini-4-neon-high"],
+                "current_activity": ["kind": "event", "label": "Design Preview updated"],
+                "timestamps": ["observed_at": liveTimestamp],
+                "codex_running": true,
+                "retry_required": false,
+                "mutation_boundary": [
+                    "observer_read_only": true,
+                    "allowed_actions": [],
+                    "authority_status": "LIVE",
+                ],
+                "routing": [
+                    "host": ["identifier": "imac", "status": "BOUND"],
+                    "surface": ["identifier": "tmux", "status": "BOUND"],
+                    "provider": ["identifier": "agy", "status": "BOUND"],
+                    "transport": ["identifier": "local", "status": "BOUND"],
+                ],
+                "phases": [],
+                "progress_basis": "none",
+                "recent_events": [
+                    "items": [],
+                    "next_cursor": "0",
+                    "has_more": false,
+                    "coverage": "complete",
+                ],
+                "host_operations": [],
+                "host_operations_has_more": false,
+                "artifacts": [],
+                "artifacts_status": "none",
+                "menu_state": "active",
+                "web_preview_command": [
+                    "command_id": command.commandId,
+                    "action": command.action,
+                    "url": command.url as Any,
+                    "pane_id": command.paneId as Any,
+                    "viewport": command.viewport as Any,
+                    "issued_at": command.issuedAt as Any,
+                ],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(ObservedTask.self, from: data)
+        }
+
+        // 1. Historical command older than app launchDate must be suppressed (never replayed on startup)
+        let historicalTask = try makeTask(
+            ref: "tsk_hist_1",
+            command: WebPreviewCommand(
+                commandId: "wp_old_001",
+                action: "open",
+                url: ":3999",
+                paneId: paneID.uuidString.lowercased(),
+                viewport: "mobile",
+                issuedAt: oldTimestamp
+            )
+        )
+        webPreview.processRemotePreviewCommands(tasks: [historicalTask], monitor: monitor, workspace: workspace)
+        XCTAssertNil(webPreview.tab(for: paneID).resolvedURL)
+        XCTAssertEqual(webPreview.tab(for: paneID).viewportPreset, .responsive)
+
+        // 2. Fresh live command opens target URL + updates viewport + binds taskRef to the Design Preview pane
+        let liveTask = try makeTask(
+            ref: "tsk_live_2",
+            command: WebPreviewCommand(
+                commandId: "wp_live_002",
+                action: "open",
+                url: ":3003/terminal",
+                paneId: paneID.uuidString.lowercased(),
+                viewport: "tablet",
+                issuedAt: liveTimestamp
+            )
+        )
+        webPreview.processRemotePreviewCommands(tasks: [historicalTask, liveTask], monitor: monitor, workspace: workspace)
+        XCTAssertEqual(webPreview.tab(for: paneID).resolvedURL?.port, 3003)
+        XCTAssertEqual(webPreview.tab(for: paneID).resolvedURL?.path, "/terminal")
+        XCTAssertEqual(webPreview.tab(for: paneID).viewportPreset, .tablet)
+        XCTAssertEqual(webPreview.boundTaskRef(for: paneID), "tsk_live_2")
+        XCTAssertEqual(webPreview.recentFiveHistory.first?.urlString, webPreview.tab(for: paneID).urlString)
+    }
 }

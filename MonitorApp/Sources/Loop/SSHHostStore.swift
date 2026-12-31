@@ -825,7 +825,7 @@ final class ConversationTurnStore: ObservableObject {
         createdAt: String? = nil
     ) {
         let cleanRef = taskRef.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrompt = WebPreviewPromptFormatter.cleanUserPrompt(from: prompt)
         guard !cleanRef.isEmpty else { return }
 
         var current = entries[cleanRef] ?? ConversationTurnMeta(
@@ -933,6 +933,7 @@ final class ConversationTurnStore: ObservableObject {
                 var changed = false
                 for (ref, item) in fetched {
                     var merged = item
+                    merged.prompt = WebPreviewPromptFormatter.cleanUserPrompt(from: merged.prompt)
                     if merged.host == nil { merged.host = hostByRef[ref] }
                     if self.entries[ref] != merged {
                         self.entries[ref] = merged
@@ -2602,7 +2603,11 @@ final class DispatchStore: ObservableObject {
             ? "附件 · \(attachments.first?.name ?? "文件")"
             : nil
         let nowISO = ISO8601DateFormatter().string(from: Date())
-        let displayPrompt = ComposerAttachment.composeDisplayPrompt(text: basePrompt, attachments: attachments)
+        let cleanDisplayBase = WebPreviewPromptFormatter.cleanUserPrompt(from: basePrompt)
+        let displayPrompt = ComposerAttachment.composeDisplayPrompt(
+            text: cleanDisplayBase.isEmpty ? "请查看并处理以下附件：" : cleanDisplayBase,
+            attachments: attachments
+        )
 
         do {
             let staged = try await DispatchClient.stageAttachments(attachments, target: selectedTarget)
@@ -2613,7 +2618,7 @@ final class DispatchStore: ObservableObject {
             let localHost = ConversationTurnStore.localHostShortName()
             if selectedCLI.lowercased() == "auto" {
                 let route = await DispatchClient.resolveAutoRoute(
-                    prompt: basePrompt,
+                    prompt: cleanDisplayBase.isEmpty ? basePrompt : cleanDisplayBase,
                     workspace: workspace.isEmpty ? nil : workspace,
                     project: projectName,
                     host: selectedTarget.isSSH ? selectedTarget.displayName : localHost
@@ -2734,7 +2739,11 @@ final class DispatchStore: ObservableObject {
         guard !trimmedPrompt.isEmpty || !attachments.isEmpty else { return nil }
 
         let basePrompt = trimmedPrompt.isEmpty ? "请查看并处理以下附件：" : trimmedPrompt
-        let displayPrompt = ComposerAttachment.composeDisplayPrompt(text: basePrompt, attachments: attachments)
+        let cleanDisplayBase = WebPreviewPromptFormatter.cleanUserPrompt(from: basePrompt)
+        let displayPrompt = ComposerAttachment.composeDisplayPrompt(
+            text: cleanDisplayBase.isEmpty ? "请查看并处理以下附件：" : cleanDisplayBase,
+            attachments: attachments
+        )
         let resolvedThreadID = threadIdentity ?? monitor.threadIdentity(for: task)
         let target = targetForTask(task)
         let provider = normalizedProvider(for: task)

@@ -1963,7 +1963,7 @@ enum ChatTranscriptBuilder {
                 text = subLines[(yourTaskIdx + 1)...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        return text
+        return WebPreviewPromptFormatter.cleanUserPrompt(from: text)
     }
 
     private static func unwrapPastedContent(_ text: String) -> String? {

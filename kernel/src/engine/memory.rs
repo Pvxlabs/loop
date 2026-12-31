@@ -1621,6 +1621,8 @@ pub const ACTIVE_MEMORY_CAPSULE_PREFIX: &str = "[Active Memory Capsule:";
 pub const LIVE_REPO_FACTS_HEADER: &str = "[Live Repo Facts (FACTS.md)]";
 /// Section header injected with deterministic 2-level workspace directory skeleton.
 pub const WORKSPACE_LAYOUT_HEADER: &str = "[Workspace Layout]";
+/// Trailing UI entry-point context block injected by `Loop.app` surfaces (e.g. Design Preview Mode).
+pub const ENTRY_CONTEXT_HEADER: &str = "[Loop Entry Context]";
 
 /// Concise unified runtime contract injected into fresh task prompts so agents in any
 /// workspace converge onto `loop-exp` / `loop-job`, live `FACTS.md`, and Repo Steward hygiene.
@@ -1628,6 +1630,7 @@ pub const RUNTIME_CAPABILITIES_BLOCK: &str = "\
 [Loop Runtime Capabilities]
 - Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--preflight \"<1-shard/dry-run smoke cmd>\"] [--detach] -- <cmd>` (gate multi-minute 20-core runs with `--preflight` so CLI/schema bugs fail fast before registering a job; auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE`). Query/compare/annotate history via `loop-exp list|show|compare|note`.
 - Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--preflight \"<fast smoke cmd>\"] [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
+- Design Preview browser (`loop-job preview`): to open, switch, or reload a local dev server or web page directly inside Loop.app's embedded Design Preview window (from any chat or Design Preview entry point), run `loop-job preview open <url_or_port> [--pane <uuid>] [--viewport desktop|tablet|mobile]` (e.g. `loop-job preview open :3003`) or `loop-job preview reload [--pane <uuid>]`; never invoke macOS `open` to launch an external browser unless explicitly requested.
 - Live repo snapshot (`[Live Repo Facts (FACTS.md)]`): automatically maintained in the background by Loop (JEV fact-change gate + DeepSeek in-place rewrite). Trust the paths, core modules, versions, and conclusions in `FACTS.md` to skip cold-start repo exploration (avoid redundant `ls`/`find` scans); do NOT manually append dated logs to `FACTS.md`, and do NOT put volatile runtime state into `AGENTS.md`.
 - Repo Steward & worktree hygiene: develop directly in your assigned workspace by default; NEVER create ad-hoc `git worktree` directories (e.g. `.claude/worktrees/`) on your own. If you need branch isolation in the main repo and want Loop to automatically archive to `/cold`, merge back into `main`, and delete the branch upon task completion, name the branch `loop-auto/<slug>` and leave the working tree clean/committed; use ordinary branch names (`fix/*`, `feat/*`) only when you intentionally want to keep the branch for manual review. If Loop assigned you an isolated worktree, leave changes clean/committed before finishing—Loop's Repo Steward automatically archives non-empty worktrees to `/cold` before merging back to the main branch and removing the worktree.
 - Structured & binary artifact inspection (`loop-pi-kit` on Pi CLI): always call `inspect_artifact` before writing `jq`/Python queries against unfamiliar `.json`, `.jsonl`, `.zst`, `.omfm`, `.osig`, or `.film` files so you never guess nested keys or zstd streaming frame headers, and batch multi-file read-only probes via `codemode`; prefer workspace `.venv/bin/python` when present.
@@ -1639,6 +1642,7 @@ pub const RUNTIME_CAPABILITIES_BLOCK_NON_PI: &str = "\
 [Loop Runtime Capabilities]
 - Experiment & backtest spine (`loop-exp`): launch all backtests, replays (`hft-replay`/`orion-sim`), parameter sweeps, OOS checks, and model training via `loop-exp run --name \"<title>\" --tag <tag> --hypothesis \"<text>\" [--preflight \"<1-shard/dry-run smoke cmd>\"] [--detach] -- <cmd>` (gate multi-minute 20-core runs with `--preflight` so CLI/schema bugs fail fast before registering a job; auto-provisions `LOOP_EXP_PROGRESS_FILE` & `LOOP_EXP_METRICS_FILE`). Query/compare/annotate history via `loop-exp list|show|compare|note`.
 - Generic long-job spine (`loop-job`): use `loop-job run --name \"<title>\" [--preflight \"<fast smoke cmd>\"] [--detach] -- <cmd>` ONLY for genuinely long non-experiment tasks (>60s cold release builds, bulk data preprocessing, tape sealing, ops); run fast unit tests (`cargo check`, `cargo test --lib`) and short scripts directly in synchronous shell instead of wrapping them in `loop-job`. Reuse `loop-exp` / `loop-job` instead of ad-hoc polling loops or separate status files.
+- Design Preview browser (`loop-job preview`): to open, switch, or reload a local dev server or web page directly inside Loop.app's embedded Design Preview window (from any chat or Design Preview entry point), run `loop-job preview open <url_or_port> [--pane <uuid>] [--viewport desktop|tablet|mobile]` (e.g. `loop-job preview open :3003`) or `loop-job preview reload [--pane <uuid>]`; never invoke macOS `open` to launch an external browser unless explicitly requested.
 - Live repo snapshot (`[Live Repo Facts (FACTS.md)]`): automatically maintained in the background by Loop (JEV fact-change gate + DeepSeek in-place rewrite). Trust the paths, core modules, versions, and conclusions in `FACTS.md` to skip cold-start repo exploration (avoid redundant `ls`/`find` scans); do NOT manually append dated logs to `FACTS.md`, and do NOT put volatile runtime state into `AGENTS.md`.
 - Repo Steward & worktree hygiene: develop directly in your assigned workspace by default; NEVER create ad-hoc `git worktree` directories (e.g. `.claude/worktrees/`) on your own. If you need branch isolation in the main repo and want Loop to automatically archive to `/cold`, merge back into `main`, and delete the branch upon task completion, name the branch `loop-auto/<slug>` and leave the working tree clean/committed; use ordinary branch names (`fix/*`, `feat/*`) only when you intentionally want to keep the branch for manual review. If Loop assigned you an isolated worktree, leave changes clean/committed before finishing—Loop's Repo Steward automatically archives non-empty worktrees to `/cold` before merging back to the main branch and removing the worktree.
 - Artifact & script hygiene: call `loop_inspect_artifact` (or shell `loop-job inspect <path>`) before writing Python/`jq`/Rust queries against unfamiliar `.json`, `.jsonl`, `.zst`, `.parquet`, `.sqlite3`, `.omfm`, or `.film` artifacts so you never guess dict-vs-list layouts or self-embedded `*_sha256` fields; prefer workspace `.venv/bin/python` with quoted heredocs (`python3 - <<'PY' ... PY`) instead of `python3 -c` one-liners.
@@ -1749,6 +1753,10 @@ pub fn render_compact_runtime_capabilities(provider: Option<&str>, read_only: bo
                 .to_owned(),
         );
     }
+    lines.push(
+        "- Design Preview: drive Loop.app's preview pane via `loop-job preview open <url|port> [--pane <id>]` or `loop-job preview reload` (avoid OS `open`)."
+            .to_owned(),
+    );
     lines.join("\n")
 }
 
@@ -4447,6 +4455,12 @@ pub fn strip_injected_memory_prefix(prompt: &str) -> &str {
         && let Some((_, end)) = rfind_standalone_line_marker(rest, "[Your Task]")
     {
         rest = rest[end..].trim();
+    }
+    if let Some((entry_start, _)) = find_standalone_line_marker(rest, ENTRY_CONTEXT_HEADER, 0) {
+        let head = rest[..entry_start].trim_end();
+        if !head.is_empty() {
+            rest = head;
+        }
     }
     rest
 }

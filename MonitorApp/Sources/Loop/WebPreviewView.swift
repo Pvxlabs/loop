@@ -48,21 +48,47 @@ struct WebPreviewView: View {
         return workspace.resolve(target: .thread(taskRef: ref, executionRef: nil), store: store)
     }
 
+    static let addressBarPlaceholder = "Search or enter website name"
+
+    private var addressFilterQuery: String {
+        let currentURL = currentTab.urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !draft.isEmpty && draft != currentURL {
+            return draft
+        }
+        return ""
+    }
+
+    private var shouldShowLoadedPageSuggestions: Bool {
+        currentTab.resolvedURL != nil &&
+        isAddressFocused &&
+        !webPreview.recentHistory(matching: addressFilterQuery, limit: WebVisitHistoryItem.recentDisplayLimit).isEmpty
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            GlassEffectContainer(spacing: 8) {
-                navigationToolbar
-                    .frame(height: Self.toolbarBarHeight)
-                    .loopGlassSurface(cornerRadius: DS.Glass.cornerRadius, elevated: false)
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                GlassEffectContainer(spacing: 8) {
+                    navigationToolbar
+                        .frame(height: Self.toolbarBarHeight)
+                        .loopGlassSurface(cornerRadius: DS.Glass.cornerRadius, elevated: false)
+                }
+                .padding(.top, 10)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
+                previewBody
+
+                if !siblingHasComposer {
+                    bottomComposerDock
+                }
             }
-            .padding(.top, 10)
-            .padding(.horizontal, 14)
-            .padding(.bottom, 8)
 
-            previewBody
-
-            if !siblingHasComposer {
-                bottomComposerDock
+            if shouldShowLoadedPageSuggestions {
+                loadedPageHistoryDropdown
+                    .padding(.top, 10 + Self.toolbarBarHeight + 6)
+                    .padding(.horizontal, 28)
+                    .zIndex(20)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -255,16 +281,23 @@ struct WebPreviewView: View {
         .accessibilityLabel(hasPins ? "提出修改，已标记 \(pinCount) 处" : "提出修改")
     }
 
+    private func addressLeadingSymbol(for tab: WebBrowserTab) -> String {
+        if tab.resolvedURL == nil || isAddressFocused {
+            return "magnifyingglass"
+        }
+        return tab.resolvedURL?.scheme == "https" ? "lock.fill" : "globe"
+    }
+
     private func addressBarField(tab: WebBrowserTab) -> some View {
         ZStack(alignment: .bottomLeading) {
             HStack(spacing: 6) {
-                Image(systemName: tab.resolvedURL?.scheme == "https" ? "lock.fill" : "globe")
+                Image(systemName: addressLeadingSymbol(for: tab))
                     .font(.system(size: 10, weight: .regular))
                     .foregroundStyle(DS.Palette.textTertiary)
 
-                TextField("输入网址或端口（如 :3403）", text: $addressInput)
+                TextField(Self.addressBarPlaceholder, text: $addressInput)
                     .textFieldStyle(.plain)
-                    .font(DS.Font.mono(11.5))
+                    .interfaceFont(size: 12, weight: .regular)
                     .foregroundStyle(DS.Palette.textPrimary)
                     .focused($isAddressFocused)
                     .onSubmit {
@@ -485,14 +518,7 @@ struct WebPreviewView: View {
             }
 
             if tab.resolvedURL == nil {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(DS.Palette.surface)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onFocusPane()
-                        webPreview.activateTab(id: paneID)
-                    }
+                blankCanvasCenterHistoryView
             } else {
                 GeometryReader { geo in
                     let constrainedWidth: CGFloat? = {
@@ -532,6 +558,99 @@ struct WebPreviewView: View {
 
     // MARK: - Docked Bottom Task Composer
 
+    // MARK: - Blank Canvas Centered Recent 5 History & Floating Address Suggestions
+
+    private var blankCanvasCenterHistoryView: some View {
+        let query = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = webPreview.recentHistory(matching: query, limit: WebVisitHistoryItem.recentDisplayLimit)
+
+        return ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onFocusPane()
+                    webPreview.activateTab(id: paneID)
+                }
+
+            if !items.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(query.isEmpty ? "最近访问" : "历史匹配")
+                            .interfaceFont(size: 11, weight: .medium)
+                            .foregroundStyle(DS.Palette.textTertiary)
+                        Spacer(minLength: 8)
+                        if query.isEmpty {
+                            Button("清空") {
+                                withAnimation(.snappy(duration: 0.12)) {
+                                    webPreview.clearHistory()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .interfaceFont(size: 11, weight: .regular)
+                            .foregroundStyle(DS.Palette.textTertiary)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+
+                    VStack(spacing: 2) {
+                        ForEach(items) { item in
+                            WebHistoryRowButton(
+                                item: item,
+                                onOpen: {
+                                    onFocusPane()
+                                    webPreview.activateTab(id: paneID)
+                                    addressInput = item.urlString
+                                    isAddressFocused = false
+                                    webPreview.navigate(to: item.urlString, in: paneID)
+                                },
+                                onRemove: {
+                                    withAnimation(.snappy(duration: 0.12)) {
+                                        webPreview.removeHistoryItem(id: item.id)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+                .frame(maxWidth: 440)
+                .padding(.horizontal, 24)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DS.Palette.surface)
+    }
+
+    private var loadedPageHistoryDropdown: some View {
+        let items = webPreview.recentHistory(
+            matching: addressFilterQuery,
+            limit: WebVisitHistoryItem.recentDisplayLimit
+        )
+        return VStack(alignment: .leading, spacing: 2) {
+            ForEach(items) { item in
+                WebHistoryRowButton(
+                    item: item,
+                    compact: true,
+                    onOpen: {
+                        onFocusPane()
+                        webPreview.activateTab(id: paneID)
+                        addressInput = item.urlString
+                        isAddressFocused = false
+                        webPreview.navigate(to: item.urlString, in: paneID)
+                    },
+                    onRemove: {
+                        withAnimation(.snappy(duration: 0.12)) {
+                            webPreview.removeHistoryItem(id: item.id)
+                        }
+                    }
+                )
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: 480)
+        .loopPopoverGlassSurface(cornerRadius: 12)
+    }
+
     private var bottomComposerDock: some View {
         let task = resolvedBoundTask
         let resolving = (boundTaskRef != nil && task == nil)
@@ -541,6 +660,7 @@ struct WebPreviewView: View {
             store: store,
             targetTask: task,
             explicitWebTabID: paneID,
+            entrySurface: .designPreview(paneID: paneID, isSplit: isSplit),
             isTargetResolving: resolving,
             trailingAccessory: AnyView(
                 PreviewTargetPillButton(
@@ -850,6 +970,78 @@ private struct WebGlassIconButton: View {
         .onHover { hovering = $0 }
         .help(help)
         .accessibilityLabel(help)
+    }
+}
+
+private struct WebHistoryRowButton: View {
+    let item: WebVisitHistoryItem
+    var compact: Bool = false
+    let onOpen: () -> Void
+    let onRemove: () -> Void
+
+    @State private var hovering = false
+    @State private var removeHovering = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: item.symbolName)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(hovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
+                .frame(width: 22, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(hovering ? 0.08 : 0.045))
+                )
+
+            Text(item.displayTitle)
+                .interfaceFont(size: 12, weight: .medium)
+                .foregroundStyle(DS.Palette.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if item.displaySubtitle != item.displayTitle {
+                Text(item.displaySubtitle)
+                    .font(DS.Font.mono(10.5))
+                    .foregroundStyle(DS.Palette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 6)
+
+            if hovering {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(removeHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                        .frame(width: 18, height: 18)
+                        .background(
+                            Circle()
+                                .fill(Color.primary.opacity(removeHovering ? 0.10 : 0))
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { removeHovering = $0 }
+                .help("移除此条记录")
+            } else {
+                Text(RelativeTime.ago(since: item.lastVisitedAt))
+                    .font(DS.Font.mono(10))
+                    .monospacedDigit()
+                    .foregroundStyle(DS.Palette.textTertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: compact ? 30 : 34)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(hovering ? 0.055 : 0))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onTapGesture(perform: onOpen)
+        .onHover { hovering = $0 }
     }
 }
 

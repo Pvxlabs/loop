@@ -202,6 +202,9 @@ pub fn task_page(
         let execution = store.latest_execution(&task.task_ref)?;
         let events = store.recent_events(&task.task_ref, 5)?;
         let mut value = task_json(task, execution.as_ref(), &events, observed_at);
+        if let Some(preview_cmd) = store.latest_web_preview_command(&task.task_ref)? {
+            value["web_preview_command"] = preview_cmd;
+        }
         let task_jobs = store.list_jobs_for_task(&task.task_ref)?;
         if !task_jobs.is_empty() {
             if task.stage == model::STAGE_WAITING_JOBS
@@ -226,6 +229,9 @@ pub fn task_detail(store: &Store, task: &TaskRow, observed_at: &str) -> Result<V
     let execution = store.latest_execution(&task.task_ref)?;
     let events = store.recent_events(&task.task_ref, 20)?;
     let mut value = task_json(task, execution.as_ref(), &events, observed_at);
+    if let Some(preview_cmd) = store.latest_web_preview_command(&task.task_ref)? {
+        value["web_preview_command"] = preview_cmd;
+    }
     let jobs = store.list_jobs_for_task(&task.task_ref)?;
     if task.stage == model::STAGE_WAITING_JOBS
         && let Some(label) = jobs::activity_label(&jobs)
@@ -467,6 +473,7 @@ pub(crate) fn event_label(kind: &str) -> String {
         "provider.hook.session_start" => "Session started",
         "provider.hook.stop" => "Session stopped",
         "engine.cancel.requested" => "Cancel requested",
+        "ui.web_preview" => "Design Preview updated",
         _ => "Running",
     }
     .into()
@@ -1387,6 +1394,34 @@ fn activity_item_opts(
                 ephemeral: true,
             },
         ),
+        "ui.web_preview" => {
+            let action = payload["action"].as_str().unwrap_or("open");
+            let summary = match (
+                action,
+                payload["url"].as_str(),
+                payload["viewport"].as_str(),
+            ) {
+                ("open", Some(target), Some(vp)) => {
+                    format!("design preview · open {target} ({vp})")
+                }
+                ("open", Some(target), None) => format!("design preview · open {target}"),
+                ("viewport", _, Some(vp)) => format!("design preview · viewport {vp}"),
+                ("reload", _, _) => "design preview · reload".to_owned(),
+                _ => format!("design preview · {action}"),
+            };
+            (
+                "feedback",
+                summary,
+                ItemMeta {
+                    role: "system",
+                    item_type: "status",
+                    tool_name: None,
+                    tool_use_id: None,
+                    is_error: false,
+                    ephemeral: true,
+                },
+            )
+        }
         _ => return None,
     };
     let body = redact(&body);
@@ -3393,5 +3428,60 @@ mod tests {
         let panic_item =
             activity_item_opts(&panic_with_diff, &ToolIndex::default(), None, None, false).unwrap();
         assert_eq!(panic_item["is_error"], true);
+    }
+
+    #[test]
+    fn web_preview_command_projects_cleanly_and_entry_context_never_leaks_to_user_bubble() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Store::open(&dir.path().join("preview.sqlite3")).unwrap();
+
+        let wire_prompt = "在这个设计预览窗口打开 Terminal dev 页面\n\n[Loop Entry Context]\n- Entry Surface: Design Preview Mode (pane_id: 11111111-2222-3333-4444-555555555555)\n- Current Preview Page: blank";
+        let task = store
+            .submit(crate::engine::store::SubmitRequest {
+                provider: "agy".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: wire_prompt.into(),
+                title: None,
+                project: None,
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("tmux".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("none".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+        assert_eq!(task.title, "在这个设计预览窗口打开 Terminal dev 页面");
+
+        let user_msg = user_text_for_task(
+            &json!({"text": format!("[Loop Runtime Capabilities]\n- spine\n\n[User Task]\n{wire_prompt}")}),
+            Some(&task.prompt),
+        );
+        assert_eq!(user_msg, "在这个设计预览窗口打开 Terminal dev 页面");
+
+        let cmd = store
+            .record_web_preview_command(
+                &task.task_ref,
+                None,
+                "open",
+                Some(":3003/terminal"),
+                Some("11111111-2222-3333-4444-555555555555"),
+                Some("desktop"),
+            )
+            .unwrap();
+        assert_eq!(cmd["action"], "open");
+        assert_eq!(cmd["url"], ":3003/terminal");
+        assert_eq!(cmd["viewport"], "responsive");
+
+        let refreshed = store.get_task(&task.task_ref).unwrap().unwrap();
+        let detail = task_detail(&store, &refreshed, &model::now()).unwrap();
+        assert_eq!(detail["web_preview_command"]["url"], ":3003/terminal");
+        assert_eq!(
+            detail["web_preview_command"]["pane_id"],
+            "11111111-2222-3333-4444-555555555555"
+        );
     }
 }

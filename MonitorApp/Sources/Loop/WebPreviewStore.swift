@@ -425,18 +425,34 @@ final class WebPreviewStore: ObservableObject {
     @Published private(set) var isInspectMode: Bool = false
     @Published private(set) var pinsByTab: [UUID: [PinnedDOMElement]] = [:]
     @Published private(set) var boundTaskRefByTab: [UUID: String] = [:]
+    static let visitHistoryStorageKey = "loop.webPreview.visitHistory.v1"
+
     @Published private(set) var titleRevision: UInt64 = 0
     @Published var attachConsoleErrors: Bool = false
     @Published private(set) var listeningLocalPorts: [Int] = []
     @Published private(set) var isProbingPorts: Bool = false
+    @Published private(set) var visitHistory: [WebVisitHistoryItem] = []
 
+    private let defaults: UserDefaults
+    private let launchCutoffDate: Date
+    private var appliedCommandIDs: Set<String> = []
     private var controllersByTab: [UUID: WebTabSessionController] = [:]
     private var boundPaneTabIDs: Set<UUID> = []
 
-    init() {
+    init(defaults: UserDefaults = .standard, launchDate: Date = Date()) {
+        self.defaults = defaults
+        self.launchCutoffDate = launchDate.addingTimeInterval(-3)
         let first = WebBrowserTab()
         self.tabs = [first]
         self.activeTabID = first.id
+        if let data = defaults.data(forKey: Self.visitHistoryStorageKey),
+           let decoded = try? JSONDecoder().decode([WebVisitHistoryItem].self, from: data) {
+            self.visitHistory = Array(
+                decoded
+                    .sorted { $0.lastVisitedAt > $1.lastVisitedAt }
+                    .prefix(WebVisitHistoryItem.maxStoredItems)
+            )
+        }
         Self.current = self
     }
 
@@ -677,10 +693,13 @@ final class WebPreviewStore: ObservableObject {
 
     func navigate(to rawInput: String, in targetTabID: UUID? = nil) {
         let tabID = targetTabID ?? activeTabID
+        if let targetTabID, !tabs.contains(where: { $0.id == targetTabID }) {
+            ensureTab(id: targetTabID)
+        }
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
 
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let normalized = WebURLNormalizer.normalize(trimmed) else {
+        guard let normalized = WebURLNormalizer.normalizeOrSearch(trimmed) else {
             tabs[idx].urlString = trimmed
             tabs[idx].errorMessage = trimmed.isEmpty ? nil : "无法解析该网址或端口"
             return
@@ -691,6 +710,7 @@ final class WebPreviewStore: ObservableObject {
         tabs[idx].resolvedURL = normalized
         tabs[idx].errorMessage = nil
         titleRevision &+= 1
+        recordHistoryVisit(url: normalized, title: nil, bumpCount: true)
 
         if previousURL?.absoluteString != normalized.absoluteString {
             pinsByTab[tabID] = []
@@ -703,6 +723,207 @@ final class WebPreviewStore: ObservableObject {
             let request = URLRequest(url: normalized)
             view.load(request)
         }
+    }
+
+    // MARK: Persistent Browsing History
+
+    var recentFiveHistory: [WebVisitHistoryItem] {
+        Array(visitHistory.prefix(WebVisitHistoryItem.recentDisplayLimit))
+    }
+
+    func recentHistory(matching rawQuery: String = "", limit: Int = WebVisitHistoryItem.recentDisplayLimit) -> [WebVisitHistoryItem] {
+        let clampedLimit = max(1, limit)
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else {
+            return Array(visitHistory.prefix(clampedLimit))
+        }
+        let filtered = visitHistory.filter { item in
+            item.displayTitle.lowercased().contains(query) ||
+            item.displaySubtitle.lowercased().contains(query) ||
+            item.urlString.lowercased().contains(query)
+        }
+        return Array(filtered.prefix(clampedLimit))
+    }
+
+    func removeHistoryItem(id: String) {
+        let beforeCount = visitHistory.count
+        visitHistory.removeAll { $0.id == id }
+        if visitHistory.count != beforeCount {
+            persistVisitHistory()
+        }
+    }
+
+    func clearHistory() {
+        guard !visitHistory.isEmpty else { return }
+        visitHistory.removeAll()
+        persistVisitHistory()
+    }
+
+    func recordHistoryVisit(
+        url: URL,
+        title: String?,
+        visitedAt: Date = Date(),
+        bumpCount: Bool
+    ) {
+        guard let key = WebVisitHistoryItem.canonicalIdentity(for: url) else { return }
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let existingIdx = visitHistory.firstIndex(where: { $0.canonicalKey == key }) {
+            var item = visitHistory[existingIdx]
+            item.urlString = url.absoluteString
+            if !cleanTitle.isEmpty {
+                item.title = cleanTitle
+            }
+            if bumpCount {
+                item.visitCount += 1
+                item.lastVisitedAt = visitedAt
+                visitHistory.remove(at: existingIdx)
+                visitHistory.insert(item, at: 0)
+            } else {
+                visitHistory[existingIdx] = item
+            }
+        } else {
+            let item = WebVisitHistoryItem(
+                canonicalKey: key,
+                urlString: url.absoluteString,
+                title: cleanTitle,
+                lastVisitedAt: visitedAt,
+                visitCount: 1
+            )
+            visitHistory.insert(item, at: 0)
+        }
+        if visitHistory.count > WebVisitHistoryItem.maxStoredItems {
+            visitHistory = Array(visitHistory.prefix(WebVisitHistoryItem.maxStoredItems))
+        }
+        persistVisitHistory()
+    }
+
+    private func persistVisitHistory() {
+        if let data = try? JSONEncoder().encode(visitHistory) {
+            defaults.set(data, forKey: Self.visitHistoryStorageKey)
+        }
+    }
+
+    // MARK: Agent-Driven Live Design Preview Commands (`loop-job preview`)
+
+    func processRemotePreviewCommands(
+        tasks: [ObservedTask],
+        monitor: MonitorStore,
+        workspace: WorkspaceStore
+    ) {
+        struct Candidate {
+            let task: ObservedTask
+            let cmd: WebPreviewCommand
+            let issuedDate: Date
+        }
+        var pending: [Candidate] = []
+        for task in tasks {
+            guard let cmd = task.webPreviewCommand,
+                  !cmd.commandId.isEmpty,
+                  !appliedCommandIDs.contains(cmd.commandId) else {
+                continue
+            }
+            let issuedDate = TimestampParser.date(from: cmd.issuedAt) ?? .distantPast
+            if issuedDate < launchCutoffDate {
+                appliedCommandIDs.insert(cmd.commandId)
+                continue
+            }
+            pending.append(Candidate(task: task, cmd: cmd, issuedDate: issuedDate))
+        }
+        guard !pending.isEmpty else { return }
+        pending.sort { $0.issuedDate < $1.issuedDate }
+
+        for item in pending {
+            appliedCommandIDs.insert(item.cmd.commandId)
+            applyRemotePreviewCommand(item.cmd, from: item.task, monitor: monitor, workspace: workspace)
+        }
+    }
+
+    private func applyRemotePreviewCommand(
+        _ cmd: WebPreviewCommand,
+        from task: ObservedTask,
+        monitor: MonitorStore,
+        workspace: WorkspaceStore
+    ) {
+        let targetPaneID = resolveTargetPreviewPane(for: cmd, task: task, monitor: monitor, workspace: workspace)
+        activateTab(id: targetPaneID)
+        bindTask(task.taskRef, to: targetPaneID)
+
+        if let rawVP = cmd.viewport?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawVP.isEmpty {
+            switch rawVP {
+            case "responsive", "desktop":
+                setViewportPreset(.responsive, for: targetPaneID)
+            case "tablet", "768":
+                setViewportPreset(.tablet, for: targetPaneID)
+            case "mobile", "390":
+                setViewportPreset(.mobile, for: targetPaneID)
+            default:
+                break
+            }
+        }
+
+        switch cmd.action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "open":
+            if let url = cmd.url?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+                navigate(to: url, in: targetPaneID)
+            }
+        case "reload", "refresh":
+            reloadOrStop(in: targetPaneID)
+        case "viewport":
+            break
+        default:
+            break
+        }
+    }
+
+    private func resolveTargetPreviewPane(
+        for cmd: WebPreviewCommand,
+        task: ObservedTask,
+        monitor: MonitorStore,
+        workspace: WorkspaceStore
+    ) -> UUID {
+        let openPaneIDs = workspace.openWebPreviewPaneIDs
+
+        // 1. Explicit `--pane <uuid>` matching an open preview pane
+        if let rawPane = cmd.paneId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let explicitUUID = UUID(uuidString: rawPane),
+           openPaneIDs.contains(explicitUUID) {
+            return explicitUUID
+        }
+
+        // 2. Preview pane bound to the exact taskRef, parentTaskId, or same conversation thread
+        let taskThreadID = monitor.threadIdentity(for: task)
+        for (paneID, boundRef) in boundTaskRefByTab where openPaneIDs.contains(paneID) {
+            if boundRef == task.taskRef || boundRef == task.parentTaskId {
+                return paneID
+            }
+            if let boundTask = monitor.allTasks.first(where: { $0.taskRef == boundRef }),
+               monitor.threadIdentity(for: boundTask) == taskThreadID {
+                return paneID
+            }
+        }
+
+        // 3. Preview pane currently visible in the active workspace tab
+        if workspace.activeTab.left.target.isWebPreview {
+            return workspace.activeTab.left.id
+        }
+        if let right = workspace.activeTab.right, right.target.isWebPreview {
+            return right.id
+        }
+
+        // 4. Any open preview pane across background tabs
+        if let existingOpen = openPaneIDs.first {
+            return existingOpen
+        }
+
+        // 5. No preview pane open yet — open a right-side Design Preview split automatically
+        workspace.openWebPreview(placement: .rightSplit)
+        if let right = workspace.activeTab.right, right.target.isWebPreview {
+            return right.id
+        }
+        if workspace.activeTab.left.target.isWebPreview {
+            return workspace.activeTab.left.id
+        }
+        return workspace.openDesignPreviewTab()
     }
 
     func goBack(in targetTabID: UUID? = nil) {
@@ -1038,6 +1259,9 @@ final class WebPreviewStore: ObservableObject {
             tabs[idx].title = title
             titleRevision &+= 1
         }
+        if let resolved = tabs[idx].resolvedURL, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            recordHistoryVisit(url: resolved, title: title, bumpCount: false)
+        }
     }
 
     func recordConsoleError(_ entry: WebConsoleEntry, for targetTabID: UUID? = nil) {
@@ -1051,6 +1275,7 @@ final class WebPreviewStore: ObservableObject {
         tabs[idx].resolvedURL = url
         tabs[idx].urlString = url.absoluteString
         titleRevision &+= 1
+        recordHistoryVisit(url: url, title: tabs[idx].title, bumpCount: false)
     }
 
     fileprivate func handleLoadingUpdate(tabID: UUID, isLoading: Bool) {
@@ -1092,6 +1317,9 @@ final class WebPreviewStore: ObservableObject {
         if let url {
             tabs[idx].resolvedURL = url
             tabs[idx].urlString = url.absoluteString
+        }
+        if let finalURL = url ?? tabs[idx].resolvedURL {
+            recordHistoryVisit(url: finalURL, title: tabs[idx].title, bumpCount: false)
         }
         tabs[idx].canGoBack = canGoBack
         tabs[idx].canGoForward = canGoForward

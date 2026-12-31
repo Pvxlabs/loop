@@ -166,6 +166,8 @@ struct TaskComposerCard: View {
     var onSubmitPreparedNewTask: ((PreparedNewTaskSubmission) -> Void)? = nil
     /// Restores a draft if an intercepted launch fails.
     var restoredDraft: ComposerDraftRestore? = nil
+    /// UI surface from which this composer was invoked (e.g. Design Preview split).
+    var entrySurface: LoopEntrySurface = .standardConversation
 
     init(
         store: MonitorStore,
@@ -173,7 +175,8 @@ struct TaskComposerCard: View {
         onTaskCreated: ((String) -> Void)? = nil,
         onSubmitNewTask: ((String, [ComposerAttachment]) -> Void)? = nil,
         onSubmitPreparedNewTask: ((PreparedNewTaskSubmission) -> Void)? = nil,
-        restoredDraft: ComposerDraftRestore? = nil
+        restoredDraft: ComposerDraftRestore? = nil,
+        entrySurface: LoopEntrySurface = .standardConversation
     ) {
         _store = ObservedObject(wrappedValue: store)
         self.mode = mode
@@ -181,6 +184,7 @@ struct TaskComposerCard: View {
         self.onSubmitNewTask = onSubmitNewTask
         self.onSubmitPreparedNewTask = onSubmitPreparedNewTask
         self.restoredDraft = restoredDraft
+        self.entrySurface = entrySurface
     }
 
     @State private var text = ""
@@ -1123,12 +1127,20 @@ struct TaskComposerCard: View {
 
     private func triggerSubmit() {
         let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let capturedTab = webPreview.activeTab
-        let capturedTabID = capturedTab.id
+        let capturedEntrySurface = entrySurface
+        let capturedTabID: UUID = {
+            if case .designPreview(let paneID, _) = capturedEntrySurface {
+                return paneID
+            }
+            return webPreview.activeTabID
+        }()
+        let capturedTab = webPreview.tab(for: capturedTabID)
         let capturedPageURL = capturedTab.resolvedURL?.absoluteString ?? capturedTab.urlString
         let capturedViewport = capturedTab.viewportPreset
-        let capturedPins = webPreview.activePins
-        let capturedConsoleErrors = webPreview.shouldAttachActiveConsoleErrors ? webPreview.activeConsoleErrors : []
+        let capturedPins = webPreview.pins(for: capturedTabID)
+        let capturedConsoleErrors = webPreview.shouldAttachConsoleErrors(for: capturedTabID)
+            ? webPreview.consoleErrors(for: capturedTabID)
+            : []
         let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
 
         guard (!content.isEmpty || !attachments.isEmpty || hasWebContext),
@@ -1194,12 +1206,18 @@ struct TaskComposerCard: View {
         attachments = []
 
         if !hasWebContext && isNewTask {
+            let syncPrompt = WebPreviewPromptFormatter.composeSubmissionPrompt(
+                userText: content,
+                entrySurface: capturedEntrySurface,
+                pageURL: capturedPageURL,
+                viewportPreset: capturedViewport
+            )
             if let onSubmitPreparedNewTask, let submittedBinding {
                 targetTracker.inFlightSubmissionID = nil
                 isSubmissionInFlight = false
                 onSubmitPreparedNewTask(
                     PreparedNewTaskSubmission(
-                        finalPrompt: content,
+                        finalPrompt: syncPrompt,
                         finalAttachments: draftAttachments,
                         rawDraftText: draftText,
                         rawDraftAttachments: draftAttachments,
@@ -1214,30 +1232,30 @@ struct TaskComposerCard: View {
             if let onSubmitNewTask {
                 targetTracker.inFlightSubmissionID = nil
                 isSubmissionInFlight = false
-                onSubmitNewTask(content, draftAttachments)
+                onSubmitNewTask(syncPrompt, draftAttachments)
                 return
             }
         }
 
         Task {
             var finalAttachments = draftAttachments
-            let finalPrompt: String
+            var hasSnapshot = false
             if hasWebContext {
                 let snapshotURL = await webPreview.captureAnnotatedSnapshot(for: capturedTabID)
                 if let snapshotURL {
                     finalAttachments.append(ComposerAttachment(url: snapshotURL))
+                    hasSnapshot = true
                 }
-                finalPrompt = WebPreviewPromptFormatter.composePrompt(
-                    userText: content,
-                    pageURL: capturedPageURL,
-                    viewportPreset: capturedViewport,
-                    pins: capturedPins,
-                    consoleErrors: capturedConsoleErrors,
-                    hasAnnotatedSnapshot: snapshotURL != nil
-                )
-            } else {
-                finalPrompt = content
             }
+            let finalPrompt = WebPreviewPromptFormatter.composeSubmissionPrompt(
+                userText: content,
+                entrySurface: capturedEntrySurface,
+                pageURL: capturedPageURL,
+                viewportPreset: capturedViewport,
+                pins: capturedPins,
+                consoleErrors: capturedConsoleErrors,
+                hasAnnotatedSnapshot: hasSnapshot
+            )
 
             if isNewTask, let onSubmitPreparedNewTask, let submittedBinding {
                 if targetTracker.inFlightSubmissionID == submissionID {
@@ -1489,6 +1507,7 @@ struct PaneComposerView: View {
 
     let targetTask: ObservedTask?
     let explicitWebTabID: UUID?
+    let entrySurface: LoopEntrySurface
     let customPlaceholder: String?
     let isTargetResolving: Bool
     let trailingAccessory: AnyView?
@@ -1516,9 +1535,20 @@ struct PaneComposerView: View {
         explicitWebTabID ?? webPreview.activeTabID
     }
 
+    private var effectiveEntrySurface: LoopEntrySurface {
+        if entrySurface != .standardConversation {
+            return entrySurface
+        }
+        if let explicitWebTabID {
+            return .designPreview(paneID: explicitWebTabID, isSplit: false)
+        }
+        return .standardConversation
+    }
+
     init(store: MonitorStore,
          targetTask: ObservedTask?,
          explicitWebTabID: UUID? = nil,
+         entrySurface: LoopEntrySurface = .standardConversation,
          customPlaceholder: String? = nil,
          isTargetResolving: Bool = false,
          trailingAccessory: AnyView? = nil,
@@ -1527,6 +1557,7 @@ struct PaneComposerView: View {
         _store = ObservedObject(wrappedValue: store)
         self.targetTask = targetTask
         self.explicitWebTabID = explicitWebTabID
+        self.entrySurface = entrySurface
         self.customPlaceholder = customPlaceholder
         self.isTargetResolving = isTargetResolving
         self.trailingAccessory = trailingAccessory
@@ -1901,25 +1932,27 @@ struct PaneComposerView: View {
         text = ""
         attachments = []
 
+        let capturedEntrySurface = effectiveEntrySurface
+
         Task {
             var finalAttachments = draftAttachments
-            let finalPrompt: String
+            var hasSnapshot = false
             if hasWebContext {
                 let snapshotURL = await webPreview.captureAnnotatedSnapshot(for: capturedTabID)
                 if let snapshotURL {
                     finalAttachments.append(ComposerAttachment(url: snapshotURL))
+                    hasSnapshot = true
                 }
-                finalPrompt = WebPreviewPromptFormatter.composePrompt(
-                    userText: content,
-                    pageURL: capturedPageURL,
-                    viewportPreset: capturedViewport,
-                    pins: capturedPins,
-                    consoleErrors: capturedConsoleErrors,
-                    hasAnnotatedSnapshot: snapshotURL != nil
-                )
-            } else {
-                finalPrompt = content
             }
+            let finalPrompt = WebPreviewPromptFormatter.composeSubmissionPrompt(
+                userText: content,
+                entrySurface: capturedEntrySurface,
+                pageURL: capturedPageURL,
+                viewportPreset: capturedViewport,
+                pins: capturedPins,
+                consoleErrors: capturedConsoleErrors,
+                hasAnnotatedSnapshot: hasSnapshot
+            )
 
             let created: String?
             if let task {

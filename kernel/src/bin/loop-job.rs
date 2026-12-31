@@ -151,6 +151,9 @@ fn run() -> Result<i32> {
     if mode == "inspect" {
         return run_inspect(args.collect());
     }
+    if mode == "preview" {
+        return run_preview(args.collect());
+    }
     let options = parse(args.collect())?;
     match mode.as_str() {
         "run" => run_foreground_or_detach(options),
@@ -223,6 +226,116 @@ fn run_inspect(args: Vec<String>) -> Result<i32> {
     Ok(0)
 }
 
+fn print_preview_usage() {
+    println!(
+        "\
+loop-job preview — control Loop.app's embedded Design Preview browser pane
+
+Usage:
+  loop-job preview open <url_or_port_or_query> [--pane <uuid>] [--viewport <desktop|tablet|mobile>] [--task <ref>] [--db <path>]
+  loop-job preview reload [--pane <uuid>] [--task <ref>] [--db <path>]
+  loop-job preview viewport <desktop|tablet|mobile> [--pane <uuid>] [--task <ref>] [--db <path>]"
+    );
+}
+
+fn run_preview(args: Vec<String>) -> Result<i32> {
+    let mut it = args.into_iter();
+    let Some(action) = it.next() else {
+        print_preview_usage();
+        return Ok(0);
+    };
+    if matches!(action.as_str(), "--help" | "-h" | "help") {
+        print_preview_usage();
+        return Ok(0);
+    }
+    let mut opts = Options::default();
+    let mut pane_id: Option<String> = None;
+    let mut viewport: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--pane" | "--pane-id" => {
+                pane_id = Some(
+                    it.next()
+                        .ok_or_else(|| "PREVIEW_ARGUMENT_MISSING:--pane".to_owned())?,
+                );
+            }
+            "--viewport" => {
+                viewport = Some(
+                    it.next()
+                        .ok_or_else(|| "PREVIEW_ARGUMENT_MISSING:--viewport".to_owned())?,
+                );
+            }
+            "--task" | "--task-ref" => {
+                opts.task = Some(
+                    it.next()
+                        .ok_or_else(|| "PREVIEW_ARGUMENT_MISSING:--task".to_owned())?,
+                );
+            }
+            "--execution-ref" => {
+                opts.execution_ref = Some(
+                    it.next()
+                        .ok_or_else(|| "PREVIEW_ARGUMENT_MISSING:--execution-ref".to_owned())?,
+                );
+            }
+            "--db" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "PREVIEW_ARGUMENT_MISSING:--db".to_owned())?;
+                opts.db = Some(PathBuf::from(val));
+            }
+            "--help" | "-h" => {
+                print_preview_usage();
+                return Ok(0);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("PREVIEW_ARGUMENT_UNKNOWN:{other}"));
+            }
+            pos => positional.push(pos.to_owned()),
+        }
+    }
+
+    let clean_action = action.trim().to_ascii_lowercase();
+    let (url_arg, viewport_arg) = match clean_action.as_str() {
+        "open" => {
+            if positional.is_empty() {
+                return Err("PREVIEW_URL_REQUIRED".into());
+            }
+            (Some(positional.join(" ")), viewport)
+        }
+        "reload" | "refresh" => (None, viewport),
+        "viewport" => {
+            let vp = viewport.or_else(|| positional.into_iter().next());
+            if vp.is_none() {
+                return Err("PREVIEW_VIEWPORT_REQUIRED".into());
+            }
+            (None, vp)
+        }
+        other => return Err(format!("PREVIEW_UNKNOWN_ACTION:{other}")),
+    };
+
+    let store = open_store(&opts)?;
+    let (resolved_task, resolved_exec) = resolve_turn_refs(&store, &opts)?;
+    let command = store.record_web_preview_command(
+        &resolved_task,
+        resolved_exec.as_deref(),
+        &clean_action,
+        url_arg.as_deref(),
+        pane_id.as_deref(),
+        viewport_arg.as_deref(),
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "task_ref": resolved_task,
+            "command": command,
+        }))
+        .unwrap_or_default()
+    );
+    Ok(0)
+}
+
 fn print_usage() {
     println!(
         "\
@@ -231,6 +344,7 @@ loop-job — register managed long-running jobs & query the experiment ledger
 Usage:
   loop-job run [options] -- <cmd> [args...]
   loop-job exp run [options] -- <cmd> [args...]
+  loop-job preview <open|reload|viewport> [target] [--pane <uuid>] [--viewport <desktop|tablet|mobile>]
   loop-job inspect <path> [--cwd <dir>] [--max-depth <1..6>] [--sample-records <1..20>] [--sha256|--no-sha256]
   loop-job status --task <ref>
   loop-job update --job <ref> [--progress <json>] [--metrics <json>]

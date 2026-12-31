@@ -91,6 +91,31 @@ public struct WorkspaceIsolationInfo: Codable, Equatable, Sendable {
     }
 }
 
+public struct WebPreviewCommand: Codable, Equatable, Sendable {
+    public let commandId: String
+    public let action: String
+    public let url: String?
+    public let paneId: String?
+    public let viewport: String?
+    public let issuedAt: String?
+
+    public init(
+        commandId: String,
+        action: String,
+        url: String? = nil,
+        paneId: String? = nil,
+        viewport: String? = nil,
+        issuedAt: String? = nil
+    ) {
+        self.commandId = commandId
+        self.action = action
+        self.url = url
+        self.paneId = paneId
+        self.viewport = viewport
+        self.issuedAt = issuedAt
+    }
+}
+
 public struct ObservedTask: Codable, Identifiable, Sendable {
     public var id: String { taskRef }
     public let schemaVersion: String
@@ -155,6 +180,8 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
     public var readOnly: Bool? = nil
     /// Structured workspace / Git worktree isolation state.
     public var workspaceIsolation: WorkspaceIsolationInfo? = nil
+    /// Latest agent-driven Design Preview browser command (`loop-job preview`).
+    public var webPreviewCommand: WebPreviewCommand? = nil
 
     public init(
         schemaVersion: String,
@@ -205,7 +232,8 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         capsuleName: String? = nil,
         callbackChat: String? = nil,
         readOnly: Bool? = nil,
-        workspaceIsolation: WorkspaceIsolationInfo? = nil
+        workspaceIsolation: WorkspaceIsolationInfo? = nil,
+        webPreviewCommand: WebPreviewCommand? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.taskRef = taskRef
@@ -256,6 +284,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         self.callbackChat = callbackChat
         self.readOnly = readOnly
         self.workspaceIsolation = workspaceIsolation
+        self.webPreviewCommand = webPreviewCommand
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -268,7 +297,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         case observationLivenessReason, observationLivenessValidUntil
         case executionMode, tmuxSession, attachCommand, attachNewCommand
         case parentTaskId, continueSession, pendingQuestion, jobs, capsuleId, capsuleName, callbackChat, readOnly
-        case workspaceIsolation
+        case workspaceIsolation, webPreviewCommand
     }
 
     public init(from decoder: Decoder) throws {
@@ -328,6 +357,7 @@ public struct ObservedTask: Codable, Identifiable, Sendable {
         callbackChat = try? c.decodeIfPresent(String.self, forKey: .callbackChat)
         readOnly = try? c.decodeIfPresent(Bool.self, forKey: .readOnly)
         workspaceIsolation = try? c.decodeIfPresent(WorkspaceIsolationInfo.self, forKey: .workspaceIsolation)
+        webPreviewCommand = try? c.decodeIfPresent(WebPreviewCommand.self, forKey: .webPreviewCommand)
     }
 }
 
