@@ -61,7 +61,8 @@ fn registry_exposes_nine_tools_with_wait_and_event_defaults() {
             "loop_memory_prompt_preview",
             "loop_memory_consolidate",
             "loop_memory_expand",
-            "loop_inspect_artifact"
+            "loop_inspect_artifact",
+            "loop_steer_task"
         ]
     );
     let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
@@ -322,21 +323,29 @@ fn continue_session_validates_parent_and_provider() {
             callback_chat: None,
         })
         .unwrap();
-    assert_eq!(
-        surface
-            .invoke(
-                "loop_submit_task",
-                &json!({
-                    "provider": "claude",
-                    "workspace": workspace,
-                    "prompt": "follow up",
-                    "parent_task_id": parent.task_ref,
-                    "continue_session": true,
-                }),
-            )
-            .unwrap_err(),
-        "PARENT_TASK_NOT_TERMINAL"
-    );
+    let queued_while_active = surface
+        .invoke(
+            "loop_submit_task",
+            &json!({
+                "provider": "claude",
+                "workspace": workspace,
+                "prompt": "follow up",
+                "parent_task_id": parent.task_ref,
+                "continue_session": true,
+            }),
+        )
+        .unwrap();
+    assert_eq!(queued_while_active["state"], "QUEUED");
+    assert_eq!(queued_while_active["queue_reason"], "WAITING_PARENT_TURN");
+    surface
+        .invoke(
+            "loop_cancel_task",
+            &json!({
+                "task_ref": queued_while_active["task_ref"],
+                "approved": true,
+            }),
+        )
+        .unwrap();
     store
         .finish(
             &parent.task_ref,

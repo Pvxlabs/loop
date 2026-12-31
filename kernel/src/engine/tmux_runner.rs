@@ -1190,6 +1190,8 @@ fn run_claude(
     }
 
     let mut cancel_sent = false;
+    let mut steer_cancel = false;
+    let mut cancel_sent_at: Option<Instant> = None;
     let mut cancel_deadline: Option<Instant> = None;
     let mut last_activity = Instant::now();
     let mut injected = false;
@@ -1287,6 +1289,7 @@ fn run_claude(
         }
 
         if !cancel_sent && store.is_cancel_requested(&task.task_ref)? {
+            steer_cancel = store.is_steer_requested(&task.task_ref).unwrap_or(false);
             let _ = tmux::send_escape(&config.tmux_bin, session);
             store.append_event(
                 &task.task_ref,
@@ -1294,11 +1297,27 @@ fn run_claude(
                 "provider.tmux.cancel_requested",
                 "exact",
                 None,
-                &json!({"source": "tmux", "grace_s": config.tmux_cancel_grace_s}),
+                &json!({
+                    "source": "tmux",
+                    "reason": if steer_cancel { "steer" } else { "cancel" },
+                    "grace_s": config.tmux_cancel_grace_s,
+                }),
             )?;
+            let now = Instant::now();
             cancel_sent = true;
-            cancel_deadline =
-                Some(Instant::now() + Duration::from_secs(config.tmux_cancel_grace_s));
+            cancel_sent_at = Some(now);
+            cancel_deadline = Some(if steer_cancel {
+                now + Duration::from_millis(1_800)
+            } else {
+                now + Duration::from_secs(config.tmux_cancel_grace_s)
+            });
+        }
+        if cancel_sent
+            && steer_cancel
+            && cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+            && matches!(screen_state(&config.tmux_bin, session), Screen::Ready)
+        {
+            break Terminal::Cancelled;
         }
         if cancel_sent && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ =
@@ -1308,6 +1327,9 @@ fn run_claude(
         }
 
         let batch = tailer.poll(&config.transcript_root)?;
+        if cancel_sent && steer_cancel && batch.end_turn {
+            break Terminal::Cancelled;
+        }
         if batch.grew {
             last_activity = Instant::now();
             for event in &batch.events {
@@ -1710,6 +1732,8 @@ fn run_pi(
     }
 
     let mut cancel_sent = false;
+    let mut steer_cancel = false;
+    let mut cancel_sent_at: Option<Instant> = None;
     let mut cancel_deadline: Option<Instant> = None;
     let mut injected = false;
     let mut trust = PiTrustAcceptance::default();
@@ -1803,6 +1827,7 @@ fn run_pi(
 
         if !cancel_sent && store.is_cancel_requested(&task.task_ref)? {
             // `pi` interrupts a running turn on Escape.
+            steer_cancel = store.is_steer_requested(&task.task_ref).unwrap_or(false);
             let _ = tmux::send_escape(&config.tmux_bin, session);
             store.append_event(
                 &task.task_ref,
@@ -1814,12 +1839,25 @@ fn run_pi(
                     "source": "tmux",
                     "provider": "pi",
                     "signal": "Escape",
+                    "reason": if steer_cancel { "steer" } else { "cancel" },
                     "grace_s": config.tmux_cancel_grace_s,
                 }),
             )?;
+            let now = Instant::now();
             cancel_sent = true;
-            cancel_deadline =
-                Some(Instant::now() + Duration::from_secs(config.tmux_cancel_grace_s));
+            cancel_sent_at = Some(now);
+            cancel_deadline = Some(if steer_cancel {
+                now + Duration::from_millis(1_800)
+            } else {
+                now + Duration::from_secs(config.tmux_cancel_grace_s)
+            });
+        }
+        if cancel_sent
+            && steer_cancel
+            && cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+            && matches!(pi_screen_state(&config.tmux_bin, session), Screen::Ready)
+        {
+            break Terminal::Cancelled;
         }
         if cancel_sent && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ =
@@ -1843,12 +1881,18 @@ fn run_pi(
             let _ = store.touch(&task.task_ref);
         }
         // An interrupted turn persists `stopReason=aborted`; that is the
-        // operator's cancellation, not a provider failure. A pane that exits
-        // after Escape is equally a cancellation.
+        // operator's cancellation, not a provider failure. Under steer mode,
+        // preserve the warm TUI pane whenever it stayed alive.
         if cancel_sent && (batch.terminal.is_some() || pane_is_dead(&config.tmux_bin, session)) {
-            let _ =
-                tmux::set_pane_option(&config.tmux_bin, session, "@loop_cancelled", "CANCELLED");
-            let _ = tmux::kill_pane(&config.tmux_bin, session);
+            if !steer_cancel || pane_is_dead(&config.tmux_bin, session) {
+                let _ = tmux::set_pane_option(
+                    &config.tmux_bin,
+                    session,
+                    "@loop_cancelled",
+                    "CANCELLED",
+                );
+                let _ = tmux::kill_pane(&config.tmux_bin, session);
+            }
             break Terminal::Cancelled;
         }
         match batch.terminal {
@@ -2337,15 +2381,27 @@ fn run_agy_attempt(
         .flatten();
     let mut last_activity = Instant::now();
     let mut cancel_sent = false;
+    let mut steer_cancel = false;
+    let mut cancel_sent_at: Option<Instant> = None;
+    let mut agy_ctrl_c_escalated = false;
     let mut cancel_deadline: Option<Instant> = None;
     let mut question_seen: Option<String> = None;
     let mut question_dismissed = false;
 
     let terminal = 'outer: loop {
         if !cancel_sent && store.is_cancel_requested(&task.task_ref)? {
-            // `agy` exits a running turn on Ctrl-C; a bare Escape is handled by
-            // its modal UI instead of the turn.
-            let _ = tmux::send_key(&config.tmux_bin, session, "C-c");
+            steer_cancel = store.is_steer_requested(&task.task_ref).unwrap_or(false);
+            // Under mid-flight steer (`esc to cancel`), try Escape first so
+            // `agy 1.6.x` aborts only the active turn and keeps the warm TUI
+            // pane alive for `FastPath` injection; escalate to Ctrl-C if still
+            // busy after 1.5s.
+            let signal = if steer_cancel {
+                let _ = tmux::send_escape(&config.tmux_bin, session);
+                "Escape"
+            } else {
+                let _ = tmux::send_key(&config.tmux_bin, session, "C-c");
+                "C-c"
+            };
             store.append_event(
                 &task.task_ref,
                 Some(execution_ref),
@@ -2354,13 +2410,32 @@ fn run_agy_attempt(
                 None,
                 &json!({
                     "source": "tmux",
-                    "signal": "C-c",
+                    "signal": signal,
+                    "reason": if steer_cancel { "steer" } else { "cancel" },
                     "grace_s": config.tmux_cancel_grace_s,
                 }),
             )?;
+            let now = Instant::now();
             cancel_sent = true;
-            cancel_deadline =
-                Some(Instant::now() + Duration::from_secs(config.tmux_cancel_grace_s));
+            cancel_sent_at = Some(now);
+            cancel_deadline = Some(if steer_cancel {
+                now + Duration::from_millis(2_700)
+            } else {
+                now + Duration::from_secs(config.tmux_cancel_grace_s)
+            });
+        }
+        if cancel_sent && steer_cancel {
+            if cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+                && matches!(agy_screen_state(&config.tmux_bin, session), Screen::Ready)
+            {
+                break Terminal::Cancelled;
+            }
+            if !agy_ctrl_c_escalated
+                && cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(1_500))
+            {
+                let _ = tmux::send_key(&config.tmux_bin, session, "C-c");
+                agy_ctrl_c_escalated = true;
+            }
         }
         if cancel_sent && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ =
@@ -2409,8 +2484,15 @@ fn run_agy_attempt(
             }
         }
         for record in records {
-            // A requested cancellation wins over any later hook evidence.
-            if cancel_sent {
+            // Under steer mode, still capture `SessionStart` (`conversation_id`)
+            // and settle immediately without killing the warm pane if `Stop` fires.
+            if cancel_sent && !steer_cancel {
+                continue;
+            }
+            if cancel_sent && steer_cancel && record.event == agy_hooks::EVENT_STOP {
+                if record.is_terminal_stop() && !pane_is_dead(&config.tmux_bin, session) {
+                    break 'outer Terminal::Cancelled;
+                }
                 continue;
             }
             match record.event.as_str() {
@@ -2851,6 +2933,8 @@ fn reattach_claude(
     tailer.start_offset(&config.transcript_root);
     tailer.inherit_pending_bg_tasks(&probe);
     let mut cancel_sent = false;
+    let mut steer_cancel = false;
+    let mut cancel_sent_at: Option<Instant> = None;
     let mut cancel_deadline: Option<Instant> = None;
     let mut last_activity = Instant::now();
     let mut question_seen = already_answered_unresolved_question_id(store, &task.task_ref);
@@ -2862,6 +2946,7 @@ fn reattach_claude(
 
     let terminal = loop {
         if !cancel_sent && store.is_cancel_requested(&task.task_ref)? {
+            steer_cancel = store.is_steer_requested(&task.task_ref).unwrap_or(false);
             let _ = tmux::send_escape(&config.tmux_bin, session);
             store.append_event(
                 &task.task_ref,
@@ -2869,11 +2954,27 @@ fn reattach_claude(
                 "provider.tmux.cancel_requested",
                 "exact",
                 None,
-                &json!({"source": "tmux", "grace_s": config.tmux_cancel_grace_s}),
+                &json!({
+                    "source": "tmux",
+                    "reason": if steer_cancel { "steer" } else { "cancel" },
+                    "grace_s": config.tmux_cancel_grace_s,
+                }),
             )?;
+            let now = Instant::now();
             cancel_sent = true;
-            cancel_deadline =
-                Some(Instant::now() + Duration::from_secs(config.tmux_cancel_grace_s));
+            cancel_sent_at = Some(now);
+            cancel_deadline = Some(if steer_cancel {
+                now + Duration::from_millis(1_800)
+            } else {
+                now + Duration::from_secs(config.tmux_cancel_grace_s)
+            });
+        }
+        if cancel_sent
+            && steer_cancel
+            && cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+            && matches!(screen_state(&config.tmux_bin, session), Screen::Ready)
+        {
+            break Terminal::Cancelled;
         }
         if cancel_sent && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ =
@@ -2883,6 +2984,9 @@ fn reattach_claude(
         }
 
         let batch = tailer.poll(&config.transcript_root)?;
+        if cancel_sent && steer_cancel && batch.end_turn {
+            break Terminal::Cancelled;
+        }
         if batch.grew {
             last_activity = Instant::now();
             for event in &batch.events {
@@ -3082,6 +3186,8 @@ fn reattach_pi(
     tailer.start_offset(&config.pi_session_dir);
     let mut last_result: Option<String> = tailer.last_text().map(str::to_owned);
     let mut cancel_sent = false;
+    let mut steer_cancel = false;
+    let mut cancel_sent_at: Option<Instant> = None;
     let mut cancel_deadline: Option<Instant> = None;
     let mut last_activity = Instant::now();
     let mut question_seen: Option<String> = None;
@@ -3089,6 +3195,7 @@ fn reattach_pi(
 
     let terminal = loop {
         if !cancel_sent && store.is_cancel_requested(&task.task_ref)? {
+            steer_cancel = store.is_steer_requested(&task.task_ref).unwrap_or(false);
             let _ = tmux::send_escape(&config.tmux_bin, session);
             store.append_event(
                 &task.task_ref,
@@ -3100,12 +3207,25 @@ fn reattach_pi(
                     "source": "tmux",
                     "provider": "pi",
                     "signal": "Escape",
+                    "reason": if steer_cancel { "steer" } else { "cancel" },
                     "grace_s": config.tmux_cancel_grace_s,
                 }),
             )?;
+            let now = Instant::now();
             cancel_sent = true;
-            cancel_deadline =
-                Some(Instant::now() + Duration::from_secs(config.tmux_cancel_grace_s));
+            cancel_sent_at = Some(now);
+            cancel_deadline = Some(if steer_cancel {
+                now + Duration::from_millis(1_800)
+            } else {
+                now + Duration::from_secs(config.tmux_cancel_grace_s)
+            });
+        }
+        if cancel_sent
+            && steer_cancel
+            && cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+            && matches!(pi_screen_state(&config.tmux_bin, session), Screen::Ready)
+        {
+            break Terminal::Cancelled;
         }
         if cancel_sent && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ =
@@ -3131,9 +3251,15 @@ fn reattach_pi(
         // An interrupted turn persists `stopReason=aborted`; report the
         // operator's cancellation instead of a provider failure.
         if cancel_sent && (batch.terminal.is_some() || pane_is_dead(&config.tmux_bin, session)) {
-            let _ =
-                tmux::set_pane_option(&config.tmux_bin, session, "@loop_cancelled", "CANCELLED");
-            let _ = tmux::kill_pane(&config.tmux_bin, session);
+            if !steer_cancel || pane_is_dead(&config.tmux_bin, session) {
+                let _ = tmux::set_pane_option(
+                    &config.tmux_bin,
+                    session,
+                    "@loop_cancelled",
+                    "CANCELLED",
+                );
+                let _ = tmux::kill_pane(&config.tmux_bin, session);
+            }
             break Terminal::Cancelled;
         }
         match batch.terminal {
@@ -3277,13 +3403,23 @@ fn reattach_agy(
     let mut last_streamed_text: Option<String> = None;
     let mut last_activity = Instant::now();
     let mut cancel_sent = false;
+    let mut steer_cancel = false;
+    let mut cancel_sent_at: Option<Instant> = None;
+    let mut agy_ctrl_c_escalated = false;
     let mut cancel_deadline: Option<Instant> = None;
     let mut question_seen = already_answered_unresolved_question_id(store, &task.task_ref);
     let mut question_dismissed = question_seen.is_some();
 
     let terminal = 'outer: loop {
         if !cancel_sent && store.is_cancel_requested(&task.task_ref)? {
-            let _ = tmux::send_key(&config.tmux_bin, session, "C-c");
+            steer_cancel = store.is_steer_requested(&task.task_ref).unwrap_or(false);
+            let signal = if steer_cancel {
+                let _ = tmux::send_escape(&config.tmux_bin, session);
+                "Escape"
+            } else {
+                let _ = tmux::send_key(&config.tmux_bin, session, "C-c");
+                "C-c"
+            };
             store.append_event(
                 &task.task_ref,
                 Some(execution_ref),
@@ -3292,13 +3428,32 @@ fn reattach_agy(
                 None,
                 &json!({
                     "source": "tmux",
-                    "signal": "C-c",
+                    "signal": signal,
+                    "reason": if steer_cancel { "steer" } else { "cancel" },
                     "grace_s": config.tmux_cancel_grace_s,
                 }),
             )?;
+            let now = Instant::now();
             cancel_sent = true;
-            cancel_deadline =
-                Some(Instant::now() + Duration::from_secs(config.tmux_cancel_grace_s));
+            cancel_sent_at = Some(now);
+            cancel_deadline = Some(if steer_cancel {
+                now + Duration::from_millis(2_700)
+            } else {
+                now + Duration::from_secs(config.tmux_cancel_grace_s)
+            });
+        }
+        if cancel_sent && steer_cancel {
+            if cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+                && matches!(agy_screen_state(&config.tmux_bin, session), Screen::Ready)
+            {
+                break Terminal::Cancelled;
+            }
+            if !agy_ctrl_c_escalated
+                && cancel_sent_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(1_500))
+            {
+                let _ = tmux::send_key(&config.tmux_bin, session, "C-c");
+                agy_ctrl_c_escalated = true;
+            }
         }
         if cancel_sent && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ =
@@ -3334,7 +3489,13 @@ fn reattach_agy(
             }
         }
         for record in records {
-            if cancel_sent {
+            if cancel_sent && !steer_cancel {
+                continue;
+            }
+            if cancel_sent && steer_cancel && record.event == agy_hooks::EVENT_STOP {
+                if record.is_terminal_stop() && !pane_is_dead(&config.tmux_bin, session) {
+                    break 'outer Terminal::Cancelled;
+                }
                 continue;
             }
             match record.event.as_str() {

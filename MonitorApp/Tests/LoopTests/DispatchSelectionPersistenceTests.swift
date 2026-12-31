@@ -356,4 +356,175 @@ final class DispatchSelectionPersistenceTests: XCTestCase {
         // Active selection for disallowed helium falls back cleanly to provider default (gemini-4-carbon).
         XCTAssertEqual(store.selectedModelID(for: "agy"), "gemini-4-carbon")
     }
+
+    private func makeLifecycleTurn(
+        ref: String,
+        state: String,
+        executionRef: String?,
+        parentTaskId: String? = nil,
+        continueSession: Bool? = true,
+        createdAt: String = "2026-12-31T10:00:00Z",
+        startedAt: String? = "2026-12-31T10:00:01Z",
+        completedAt: String? = nil
+    ) -> ObservedTask {
+        ObservedTask(
+            schemaVersion: "1",
+            taskRef: ref,
+            executionRef: executionRef,
+            project: "/Users/tinzleung/github/loop",
+            title: "测试轮次 \(ref)",
+            host: "imac",
+            state: state,
+            stage: state == "QUEUED" ? "SUBMITTED" : (completedAt != nil ? "DONE" : "RUNNING"),
+            executionState: state,
+            executionStage: state == "QUEUED" ? "SUBMITTED" : (completedAt != nil ? "DONE" : "RUNNING"),
+            model: ModelIdentity(logical: "agy", resolved: "gemini-4-neon-high"),
+            reasoning: "high",
+            currentActivity: CurrentActivity(kind: "work", label: state, observedAt: nil),
+            blocker: nil,
+            timestamps: TaskTimestamps(
+                createdAt: createdAt,
+                updatedAt: createdAt,
+                lastProgressAt: startedAt,
+                startedAt: startedAt,
+                completedAt: completedAt,
+                observedAt: createdAt
+            ),
+            elapsedSeconds: 5,
+            codexRunning: state == "RUNNING",
+            retryRequired: false,
+            mutationBoundary: MutationBoundary(
+                observerReadOnly: true,
+                allowedActions: [],
+                executionOperationClasses: nil,
+                executionSurface: "tmux",
+                authorityStatus: "ok"
+            ),
+            routing: Routing(
+                host: RouteComponent(identifier: "imac", status: "ok"),
+                surface: RouteComponent(identifier: "tmux", status: "ok"),
+                provider: RouteComponent(identifier: "agy", status: "ok"),
+                transport: RouteComponent(identifier: "local", status: "ok")
+            ),
+            phases: [],
+            progressPercent: state == "COMPLETED" ? 100 : 40,
+            progressBasis: "live",
+            recentEvents: EventPage(
+                schemaVersion: "1",
+                taskRef: ref,
+                observedAt: nil,
+                items: [],
+                nextCursor: "",
+                hasMore: false,
+                coverage: "complete"
+            ),
+            hostOperations: [],
+            hostOperationsHasMore: false,
+            finalResult: nil,
+            artifacts: [],
+            artifactsStatus: "none",
+            menuState: state.lowercased(),
+            parentTaskId: parentTaskId,
+            continueSession: continueSession
+        )
+    }
+
+    func testMidFlightSubmitArgumentsAndThreadTurnPartitioning() {
+        let queuedArgs = DispatchClient.makeSubmitTaskArguments(
+            workspace: "/Users/tinzleung/github/loop",
+            provider: "agy",
+            model: "gemini-4-neon-high",
+            effort: "high",
+            prompt: "按顺序补充单测",
+            title: "补充单测",
+            project: "loop",
+            parentTaskID: "tsk_111111111111111111111111",
+            continueSession: true,
+            steer: false
+        )
+        XCTAssertEqual(queuedArgs["continue_session"] as? Bool, true)
+        XCTAssertNil(queuedArgs["steer"])
+
+        let steerArgs = DispatchClient.makeSubmitTaskArguments(
+            workspace: "/Users/tinzleung/github/loop",
+            provider: "agy",
+            model: "gemini-4-neon-high",
+            effort: "high",
+            prompt: "马上纠偏端口为 3005",
+            title: "纠偏端口",
+            project: "loop",
+            parentTaskID: "tsk_111111111111111111111111",
+            continueSession: true,
+            steer: true
+        )
+        XCTAssertEqual(steerArgs["continue_session"] as? Bool, true)
+        XCTAssertEqual(steerArgs["steer"] as? Bool, true)
+
+        let t0 = makeLifecycleTurn(
+            ref: "tsk_0",
+            state: "COMPLETED",
+            executionRef: "exe_0",
+            continueSession: false,
+            createdAt: "2026-12-31T09:58:00Z",
+            startedAt: "2026-12-31T09:58:01Z",
+            completedAt: "2026-12-31T09:59:00Z"
+        )
+        let t1Running = makeLifecycleTurn(
+            ref: "tsk_1",
+            state: "RUNNING",
+            executionRef: "exe_1",
+            parentTaskId: "tsk_0",
+            createdAt: "2026-12-31T10:00:00Z",
+            startedAt: "2026-12-31T10:00:01Z"
+        )
+        let t2QueuedCancelled = makeLifecycleTurn(
+            ref: "tsk_2_cancelled",
+            state: "CANCELLED",
+            executionRef: nil,
+            parentTaskId: "tsk_1",
+            createdAt: "2026-12-31T10:00:30Z",
+            startedAt: nil,
+            completedAt: "2026-12-31T10:00:40Z"
+        )
+        let t3Queued = makeLifecycleTurn(
+            ref: "tsk_3",
+            state: "QUEUED",
+            executionRef: nil,
+            parentTaskId: "tsk_1",
+            createdAt: "2026-12-31T10:01:00Z",
+            startedAt: nil
+        )
+        let t4Queued = makeLifecycleTurn(
+            ref: "tsk_4",
+            state: "QUEUED",
+            executionRef: nil,
+            parentTaskId: "tsk_3",
+            createdAt: "2026-12-31T10:01:30Z",
+            startedAt: nil
+        )
+
+        let runningTurns = [t0, t1Running, t2QueuedCancelled, t3Queued, t4Queued]
+        let partitionWhileRunning = MonitorStore.partitionTurns(runningTurns, fallback: t4Queued)
+        XCTAssertEqual(partitionWhileRunning.primaryTurn.taskRef, "tsk_1")
+        XCTAssertEqual(partitionWhileRunning.queuedBehindActive.map(\.taskRef), ["tsk_3", "tsk_4"])
+        XCTAssertEqual(ActivityView.visibleTranscriptTurns(from: runningTurns).map(\.taskRef), ["tsk_0", "tsk_1"])
+
+        let t1SteeredDone = makeLifecycleTurn(
+            ref: "tsk_1",
+            state: "CANCELLED",
+            executionRef: "exe_1",
+            parentTaskId: "tsk_0",
+            createdAt: "2026-12-31T10:00:00Z",
+            startedAt: "2026-12-31T10:00:01Z",
+            completedAt: "2026-12-31T10:02:00Z"
+        )
+        let postSteerTurns = [t0, t1SteeredDone, t2QueuedCancelled, t3Queued, t4Queued]
+        let partitionAfterSteer = MonitorStore.partitionTurns(postSteerTurns, fallback: t4Queued)
+        XCTAssertEqual(partitionAfterSteer.primaryTurn.taskRef, "tsk_3")
+        XCTAssertEqual(partitionAfterSteer.queuedBehindActive.map(\.taskRef), ["tsk_4"])
+        XCTAssertEqual(
+            ActivityView.visibleTranscriptTurns(from: postSteerTurns).map(\.taskRef),
+            ["tsk_0", "tsk_1", "tsk_3"]
+        )
+    }
 }

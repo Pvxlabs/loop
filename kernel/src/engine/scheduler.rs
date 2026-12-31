@@ -137,6 +137,9 @@ impl Scheduler {
             if pending.contains_key(&task.task_ref) {
                 continue;
             }
+            if self.store.parent_turn_blocking(task).unwrap_or(false) {
+                continue;
+            }
             let read_only = crate::engine::tmux_runner::is_read_only_task(Some(&self.store), task);
             let exclusive =
                 !read_only && !crate::engine::workspace_memory::is_node_root(&task.workspace);
@@ -201,7 +204,9 @@ impl Scheduler {
             let read_only = crate::engine::tmux_runner::is_read_only_task(Some(&self.store), task);
             let exclusive =
                 !read_only && !crate::engine::workspace_memory::is_node_root(&task.workspace);
-            let reason = if exclusive && busy.contains(&task.workspace) {
+            let reason = if self.store.parent_turn_blocking(task).unwrap_or(false) {
+                "WAITING_PARENT_TURN"
+            } else if exclusive && busy.contains(&task.workspace) {
                 "WORKSPACE_BUSY"
             } else {
                 "CONCURRENCY_LIMIT"
@@ -258,6 +263,12 @@ impl Scheduler {
             if !claimed {
                 return;
             }
+            let task = this
+                .store
+                .get_task(&task.task_ref)
+                .ok()
+                .flatten()
+                .unwrap_or(task);
             if this.store.needs_auto_title(&task.task_ref).unwrap_or(false) {
                 crate::engine::memory::spawn_background_title_generation(
                     this.store.clone(),

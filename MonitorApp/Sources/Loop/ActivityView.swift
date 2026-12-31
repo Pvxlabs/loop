@@ -433,7 +433,8 @@ private struct ActivityContentView: View {
     }
 
     private var activePendingFollowUp: PendingFollowUp? {
-        guard let pending = turnMetaStore.pendingFollowUp else { return nil }
+        guard let pending = turnMetaStore.pendingFollowUp,
+              !pending.isQueuedBehindRunning else { return nil }
         let matchesThread = pending.threadIdentity == threadIdentity ||
             turns.contains(where: { $0.taskRef == pending.parentTaskRef })
         guard matchesThread else { return nil }
@@ -442,6 +443,17 @@ private struct ActivityContentView: View {
             return nil
         }
         return pending
+    }
+
+    static func visibleTranscriptTurns(from turns: [ObservedTask]) -> [ObservedTask] {
+        guard let tail = turns.last else { return [] }
+        let partition = MonitorStore.partitionTurns(turns, fallback: tail)
+        let hiddenQueuedRefs = Set(partition.queuedBehindActive.map(\.taskRef))
+        return turns.filter { turn in
+            if hiddenQueuedRefs.contains(turn.taskRef) { return false }
+            if turns.count > 1 && MonitorStore.isUnstartedCancelledTurn(turn) { return false }
+            return true
+        }
     }
 
     private var turnRefsKey: String {
@@ -461,7 +473,7 @@ private struct ActivityContentView: View {
     }
 
     private func computeSections() -> [RenderedTurnSection] {
-        turns.map { turn in
+        Self.visibleTranscriptTurns(from: turns).map { turn in
             let feed = coordinator.store(for: turn)
             let isRunning = !Self.isTerminal(turn)
             let knownPrompt = turnMetaStore.prompt(for: turn.taskRef)

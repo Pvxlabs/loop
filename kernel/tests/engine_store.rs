@@ -30,6 +30,7 @@ fn submit(
             tmux_tag: None,
             continue_session: false,
             capsule_id: Some("none".into()),
+            callback_chat: None,
         })
         .unwrap()
 }
@@ -170,6 +171,7 @@ fn unknown_parent_is_rejected() {
             tmux_tag: None,
             continue_session: false,
             capsule_id: Some("none".into()),
+            callback_chat: None,
         })
         .unwrap_err();
     assert_eq!(error, "PARENT_TASK_NOT_FOUND");
@@ -238,6 +240,7 @@ fn submit_continue(
         tmux_tag: None,
         continue_session: true,
         capsule_id: None,
+        callback_chat: None,
     })
 }
 
@@ -260,6 +263,7 @@ fn continue_session_requires_a_terminal_same_provider_parent() {
             tmux_tag: None,
             continue_session: true,
             capsule_id: None,
+            callback_chat: None,
         })
         .unwrap_err();
     assert_eq!(no_parent, "CONTINUE_SESSION_REQUIRES_PARENT");
@@ -276,7 +280,7 @@ fn continue_session_requires_a_terminal_same_provider_parent() {
     assert_eq!(missing, "PARENT_TASK_NOT_FOUND");
 
     let parent = submit(&store, dir.path(), "parent", None);
-    let active = submit_continue(
+    let queued_followup = submit_continue(
         &store,
         dir.path(),
         "follow up",
@@ -284,8 +288,19 @@ fn continue_session_requires_a_terminal_same_provider_parent() {
         "claude",
         Some("tmux"),
     )
-    .unwrap_err();
-    assert_eq!(active, "PARENT_TASK_NOT_TERMINAL");
+    .unwrap();
+    assert_eq!(queued_followup.state, model::TASK_QUEUED);
+    assert_eq!(
+        queued_followup.queue_reason.as_deref(),
+        Some("WAITING_PARENT_TURN")
+    );
+    assert!(queued_followup.tmux_session.is_none());
+    assert!(
+        !store
+            .claim(&queued_followup.task_ref, "exe_q_early")
+            .unwrap()
+    );
+    store.request_cancel(&queued_followup.task_ref).unwrap();
 
     store
         .finish(

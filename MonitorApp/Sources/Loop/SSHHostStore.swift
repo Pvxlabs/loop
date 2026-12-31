@@ -661,6 +661,12 @@ struct ConversationTurnMeta: Codable, Equatable, Sendable {
     var createdAt: String?
 }
 
+enum FollowUpExecutionMode: String, Equatable, Sendable {
+    case standard
+    case steerNow
+    case queueInOrder
+}
+
 struct PendingFollowUp: Equatable, Identifiable, Sendable {
     let id: String
     let threadIdentity: String
@@ -668,6 +674,7 @@ struct PendingFollowUp: Equatable, Identifiable, Sendable {
     let prompt: String
     let sentAt: Date
     var assignedTaskRef: String?
+    var isQueuedBehindRunning: Bool = false
 }
 
 /// Persists user prompt text and parent-child turn links locally across app launches,
@@ -1601,6 +1608,7 @@ enum DispatchClient {
         project: String?,
         parentTaskID: String?,
         continueSession: Bool,
+        steer: Bool = false,
         capsuleID: String? = nil,
         readOnly: Bool = false,
         isolation: String? = nil
@@ -1623,6 +1631,7 @@ enum DispatchClient {
         if let project, !project.isEmpty { arguments["project"] = project }
         if let parentTaskID, !parentTaskID.isEmpty { arguments["parent_task_id"] = parentTaskID }
         if continueSession { arguments["continue_session"] = true }
+        if steer { arguments["steer"] = true }
         if let capsuleID = capsuleID?.trimmingCharacters(in: .whitespacesAndNewlines), !capsuleID.isEmpty {
             arguments["capsule_id"] = capsuleID
         }
@@ -1647,6 +1656,7 @@ enum DispatchClient {
         project: String?,
         parentTaskID: String?,
         continueSession: Bool,
+        steer: Bool = false,
         capsuleID: String? = nil,
         readOnly: Bool = false,
         isolation: String? = nil
@@ -1668,6 +1678,7 @@ enum DispatchClient {
             project: project,
             parentTaskID: parentTaskID,
             continueSession: continueSession,
+            steer: steer,
             capsuleID: capsuleID,
             readOnly: readOnly,
             isolation: isolation
@@ -1790,6 +1801,70 @@ enum DispatchClient {
             }
             let err = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw DispatchError.processFailed(err.isEmpty ? "未收到取消确认" : err)
+        }.value
+    }
+
+    static func steerTask(
+        target: ExecutionTarget,
+        taskRef: String
+    ) async throws {
+        let trimmedRef = taskRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRef.isEmpty else {
+            throw DispatchError.invalidArgument("任务标识不能为空")
+        }
+        let rpc: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": [
+                "name": "loop_steer_task",
+                "arguments": [
+                    "task_ref": trimmedRef,
+                    "approved": true,
+                ],
+            ],
+        ]
+        var payload = try JSONSerialization.data(withJSONObject: rpc)
+        payload.append(0x0A)
+
+        try await Task.detached(priority: .userInitiated) {
+            let cmd = "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" exec loop-mcp --stdio"
+            let output: (status: Int32, stdout: String, stderr: String)
+            switch target {
+            case .local:
+                output = runProcess(executable: "/bin/sh", arguments: ["-lc", cmd], stdinData: payload)
+            case .ssh(let alias):
+                output = runProcess(
+                    executable: "/usr/bin/ssh",
+                    arguments: sshArgs(timeout: 8, alias: alias, command: cmd),
+                    stdinData: payload
+                )
+            }
+            if output.status != 0 && output.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let err = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw DispatchError.processFailed(err.isEmpty ? "插队转向失败（exit \(output.status)）" : err)
+            }
+            for line in output.stdout.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("{"),
+                      let data = trimmed.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                if let errorObj = obj["error"] as? [String: Any],
+                   let message = errorObj["message"] as? String {
+                    throw DispatchError.engineError(message)
+                }
+                if let result = obj["result"] as? [String: Any] {
+                    let isError = (result["isError"] as? Bool) ?? false
+                    if isError {
+                        let structured = result["structuredContent"] as? [String: Any]
+                        let code = structured?["error_code"] as? String ?? "STEER_REJECTED"
+                        throw DispatchError.engineError("引擎拒绝插队转向：\(code)")
+                    }
+                    return
+                }
+            }
+            let err = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw DispatchError.processFailed(err.isEmpty ? "未收到插队转向确认" : err)
         }.value
     }
 
@@ -2159,9 +2234,14 @@ final class DispatchStore: ObservableObject {
 
     @Published var isSubmitting = false
     @Published var cancellingTaskRefs: Set<String> = []
+    @Published var steeringTaskRefs: Set<String> = []
 
     func isCancelling(_ taskRef: String) -> Bool {
         cancellingTaskRefs.contains(taskRef)
+    }
+
+    func isSteering(_ taskRef: String) -> Bool {
+        steeringTaskRefs.contains(taskRef)
     }
     @Published var submitError: String?
     @Published var probingHostID: String?
@@ -2800,6 +2880,7 @@ final class DispatchStore: ObservableObject {
         threadIdentity: String? = nil,
         prompt: String,
         attachments: [ComposerAttachment] = [],
+        executionMode: FollowUpExecutionMode = .standard,
         monitor: MonitorStore
     ) async -> Bool {
         await submitFollowUpReference(
@@ -2807,6 +2888,7 @@ final class DispatchStore: ObservableObject {
             threadIdentity: threadIdentity,
             prompt: prompt,
             attachments: attachments,
+            executionMode: executionMode,
             monitor: monitor
         ) != nil
     }
@@ -2834,11 +2916,55 @@ final class DispatchStore: ObservableObject {
         }
     }
 
+    /// Promotes a `QUEUED` follow-up turn to steer immediately ahead of other queued items.
+    @discardableResult
+    func promoteQueuedFollowUp(_ queuedTask: ObservedTask, monitor: MonitorStore) async -> Bool {
+        let ref = queuedTask.taskRef
+        guard !steeringTaskRefs.contains(ref), !cancellingTaskRefs.contains(ref) else { return false }
+        steeringTaskRefs.insert(ref)
+        submitError = nil
+        defer { steeringTaskRefs.remove(ref) }
+        do {
+            let target = targetForTask(queuedTask)
+            try await DispatchClient.steerTask(target: target, taskRef: ref)
+            let resolvedThreadID = monitor.threadIdentity(for: queuedTask)
+            monitor.wakePolling()
+            Task { @MainActor in
+                for _ in 0..<8 {
+                    await monitor.refresh()
+                    monitor.advanceSelectionWithinThread(to: ref, expectedThreadIdentity: resolvedThreadID)
+                    if let observed = monitor.allTasks.first(where: { $0.taskRef == ref }),
+                       (observed.executionRef?.isEmpty == false || observed.hasCanonicalTerminalState) {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                }
+            }
+            return true
+        } catch {
+            submitError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Cancels a `QUEUED` follow-up turn and returns its raw user prompt for composer restoration.
+    func cancelQueuedFollowUp(_ queuedTask: ObservedTask, monitor: MonitorStore) async -> String? {
+        let savedPrompt = ConversationTurnStore.shared.prompt(for: queuedTask.taskRef)
+        let ok = await cancelTask(queuedTask, monitor: monitor)
+        guard ok else { return nil }
+        if let savedPrompt, !savedPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return savedPrompt
+        }
+        let fallback = (queuedTask.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? "" : fallback
+    }
+
     func submitFollowUpReference(
         task: ObservedTask,
         threadIdentity: String? = nil,
         prompt: String,
         attachments: [ComposerAttachment] = [],
+        executionMode: FollowUpExecutionMode = .standard,
         monitor: MonitorStore
     ) async -> String? {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2851,20 +2977,26 @@ final class DispatchStore: ObservableObject {
             attachments: attachments
         )
         let resolvedThreadID = threadIdentity ?? monitor.threadIdentity(for: task)
-        let target = targetForTask(task)
-        let provider = normalizedProvider(for: task)
+        let partition = monitor.threadTurnPartition(for: task)
+        let parentStillActive = !MonitorStore.isTurnTerminal(partition.primaryTurn)
+        let shouldSteer = (executionMode == .steerNow) && parentStillActive
+        let isMidFlightSubmission = (executionMode != .standard) || parentStillActive
+        let anchorTask = shouldSteer ? partition.primaryTurn : partition.tailTurn
+        let target = targetForTask(anchorTask)
+        let provider = normalizedProvider(for: anchorTask)
         rememberCLI(provider)
         let sentAt = Date()
         let pendingID = UUID().uuidString
 
-        // 0ms optimistic user bubble in the continuous conversation stream
+        // 0ms optimistic user bubble (rendered in QueuedFollowUpStrip when queued behind an active turn)
         ConversationTurnStore.shared.pendingFollowUp = PendingFollowUp(
             id: pendingID,
             threadIdentity: resolvedThreadID,
-            parentTaskRef: task.taskRef,
+            parentTaskRef: anchorTask.taskRef,
             prompt: displayPrompt,
             sentAt: sentAt,
-            assignedTaskRef: nil
+            assignedTaskRef: nil,
+            isQueuedBehindRunning: isMidFlightSubmission
         )
 
         isSubmitting = true
@@ -2874,28 +3006,29 @@ final class DispatchStore: ObservableObject {
         do {
             let staged = try await DispatchClient.stageAttachments(attachments, target: target)
             let wirePrompt = ComposerAttachment.composeWirePrompt(text: basePrompt, staged: staged)
-            let rootTitle = monitor.threadTitle(for: task)
-            let resolved = resolvedFollowUpDispatchConfig(for: task, threadIdentity: resolvedThreadID)
+            let rootTitle = monitor.threadTitle(for: anchorTask)
+            let resolved = resolvedFollowUpDispatchConfig(for: anchorTask, threadIdentity: resolvedThreadID)
             let taskRef: String
             do {
                 taskRef = try await DispatchClient.submitTask(
                     target: target,
-                    workspace: task.projectText,
+                    workspace: anchorTask.projectText,
                     provider: provider,
                     model: resolved.model,
                     effort: resolved.effort,
                     prompt: wirePrompt,
                     title: rootTitle,
-                    project: task.workspaceName,
-                    parentTaskID: task.taskRef,
-                    continueSession: true
+                    project: anchorTask.workspaceName,
+                    parentTaskID: anchorTask.taskRef,
+                    continueSession: true,
+                    steer: shouldSteer
                 )
             } catch {
-                // Handle brief 1s race where ActivityStore saw terminal output right before TaskPage marked parent COMPLETED
+                // Compatibility fallback if a remote peer node has not yet upgraded its engine binary
                 if error.localizedDescription.contains("PARENT_TASK_NOT_TERMINAL") {
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                     await monitor.refresh()
-                    let latest = monitor.conversationTurns(for: task).last ?? task
+                    let latest = monitor.conversationTurns(for: anchorTask).last ?? anchorTask
                     taskRef = try await DispatchClient.submitTask(
                         target: target,
                         workspace: latest.projectText,
@@ -2906,7 +3039,8 @@ final class DispatchStore: ObservableObject {
                         title: rootTitle,
                         project: latest.workspaceName,
                         parentTaskID: latest.taskRef,
-                        continueSession: true
+                        continueSession: true,
+                        steer: shouldSteer
                     )
                 } else {
                     throw error
@@ -2916,9 +3050,9 @@ final class DispatchStore: ObservableObject {
             ConversationTurnStore.shared.record(
                 taskRef: taskRef,
                 prompt: displayPrompt,
-                parentTaskID: task.taskRef,
+                parentTaskID: anchorTask.taskRef,
                 continueSession: true,
-                host: task.hostText,
+                host: anchorTask.hostText,
                 createdAt: ISO8601DateFormatter().string(from: sentAt)
             )
             if ConversationTurnStore.shared.pendingFollowUp?.id == pendingID {
@@ -2932,10 +3066,28 @@ final class DispatchStore: ObservableObject {
             // runs asynchronously so cross-node HTTP polls never block the composer UI.
             isSubmitting = false
             monitor.wakePolling()
+            let isQueueOnly = (executionMode == .queueInOrder) && parentStillActive
             Task { @MainActor in
                 await monitor.refresh()
                 monitor.advanceSelectionWithinThread(to: taskRef, expectedThreadIdentity: resolvedThreadID)
                 ConversationTurnStore.shared.clearPendingFollowUpIfAppeared(in: monitor.allTasks)
+
+                if isQueueOnly {
+                    if ConversationTurnStore.shared.pendingFollowUp?.id == pendingID {
+                        for _ in 0..<4 {
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            await monitor.refresh()
+                            ConversationTurnStore.shared.clearPendingFollowUpIfAppeared(in: monitor.allTasks)
+                            if ConversationTurnStore.shared.pendingFollowUp?.id != pendingID {
+                                break
+                            }
+                        }
+                        if ConversationTurnStore.shared.pendingFollowUp?.id == pendingID {
+                            ConversationTurnStore.shared.pendingFollowUp = nil
+                        }
+                    }
+                    return
+                }
 
                 let alreadyClaimed: Bool = {
                     guard let observed = monitor.allTasks.first(where: { $0.taskRef == taskRef }) else { return false }

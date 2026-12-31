@@ -80,6 +80,8 @@ fn write(store: &Store, surface: Option<&Surface>, args: &Value) -> Value {
         ("store", "delete_capsule") => delete_capsule(store, arguments).map_err(static_err),
         ("store", "routing_policy") => update_routing_policy_federated(store, surface, arguments),
         ("surface", "submit_task") => invoke_surface(surface, "loop_submit_task", arguments),
+        ("surface", "steer_task") => resolve_task_node_argument(store, arguments)
+            .and_then(|resolved| invoke_surface(surface, "loop_steer_task", &resolved)),
         ("surface", "send_input") => resolve_task_node_argument(store, arguments)
             .and_then(|resolved| invoke_surface(surface, "loop_send_input", &resolved)),
         ("surface", "cancel_task") => resolve_task_node_argument(store, arguments)

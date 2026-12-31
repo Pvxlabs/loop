@@ -368,8 +368,8 @@ final class MonitorStore: ObservableObject {
         cachedThreadIndex = threadIdx
         cachedDerivedKey = key
         cachedSidebarSnapshot = threadIdx.threads.compactMap { record -> SidebarThreadSnapshot? in
-            let representative = record.latestTurn
-            guard !archivedFast(representative) else { return nil }
+            let representative = Self.partitionTurns(record.turns, fallback: record.latestTurn).primaryTurn
+            guard !archivedFast(representative) && !archivedFast(record.latestTurn) else { return nil }
             let root = record.turns.first ?? representative
             return SidebarThreadSnapshot(
                 id: record.id,
@@ -1137,15 +1137,46 @@ final class MonitorStore: ObservableObject {
             components[find(idx), default: []].append(task)
         }
 
+        func chronologicalLess(_ lhs: ObservedTask, _ rhs: ObservedTask) -> Bool {
+            let lDate = TimestampParser.date(from: lhs.timestamps.createdAt) ?? lhs.startedDate ?? .distantPast
+            let rDate = TimestampParser.date(from: rhs.timestamps.createdAt) ?? rhs.startedDate ?? .distantPast
+            if lDate != rDate { return lDate < rDate }
+            return lhs.taskRef < rhs.taskRef
+        }
+
         var allThreads = singleThreads
         for (_, group) in components {
-            let sortedTurns = group.sorted { lhs, rhs in
-                if resolvedParentRef(for: rhs) == lhs.taskRef { return true }
-                if resolvedParentRef(for: lhs) == rhs.taskRef { return false }
-                let lDate = TimestampParser.date(from: lhs.timestamps.createdAt) ?? lhs.startedDate ?? .distantPast
-                let rDate = TimestampParser.date(from: rhs.timestamps.createdAt) ?? rhs.startedDate ?? .distantPast
-                if lDate != rDate { return lDate < rDate }
-                return lhs.taskRef < rhs.taskRef
+            let groupByRef = Dictionary(uniqueKeysWithValues: group.map { ($0.taskRef, $0) })
+            var childrenByParent: [String: [ObservedTask]] = [:]
+            var roots: [ObservedTask] = []
+            for item in group {
+                if let pRef = resolvedParentRef(for: item),
+                   pRef != item.taskRef,
+                   groupByRef[pRef] != nil {
+                    childrenByParent[pRef, default: []].append(item)
+                } else {
+                    roots.append(item)
+                }
+            }
+            roots.sort(by: chronologicalLess)
+            for key in Array(childrenByParent.keys) {
+                childrenByParent[key]?.sort(by: chronologicalLess)
+            }
+            var sortedTurns: [ObservedTask] = []
+            sortedTurns.reserveCapacity(group.count)
+            var visited: Set<String> = []
+            func appendSubtree(_ node: ObservedTask) {
+                guard visited.insert(node.taskRef).inserted else { return }
+                sortedTurns.append(node)
+                if let kids = childrenByParent[node.taskRef] {
+                    for kid in kids { appendSubtree(kid) }
+                }
+            }
+            for rootNode in roots { appendSubtree(rootNode) }
+            if sortedTurns.count < group.count {
+                for leftover in group.sorted(by: chronologicalLess) where !visited.contains(leftover.taskRef) {
+                    appendSubtree(leftover)
+                }
             }
             guard let root = sortedTurns.first else { continue }
             let threadID: String
@@ -1209,6 +1240,53 @@ final class MonitorStore: ObservableObject {
             return record.turns
         }
         return [task]
+    }
+
+    struct ThreadTurnPartition {
+        let primaryTurn: ObservedTask
+        let queuedBehindActive: [ObservedTask]
+        let tailTurn: ObservedTask
+    }
+
+    static func isTurnTerminal(_ task: ObservedTask) -> Bool {
+        let terminalStates: Set<String> = ["COMPLETED", "FAILED", "CANCELLED", "STOPPED"]
+        if task.timestamps.completedAt != nil ||
+            terminalStates.contains(task.state.uppercased()) ||
+            terminalStates.contains(task.executionState.uppercased()) {
+            return true
+        }
+        return ["completed", "failed", "cancelled"].contains(task.monitorStatus.rawValue)
+    }
+
+    static func isTurnActivelyExecuting(_ task: ObservedTask) -> Bool {
+        !isTurnTerminal(task) && task.state.uppercased() != "QUEUED"
+    }
+
+    static func isUnstartedCancelledTurn(_ task: ObservedTask) -> Bool {
+        task.state.uppercased() == "CANCELLED" &&
+            (task.executionRef ?? "").isEmpty &&
+            task.timestamps.startedAt == nil
+    }
+
+    static func partitionTurns(_ turns: [ObservedTask], fallback: ObservedTask) -> ThreadTurnPartition {
+        let effectiveTurns = turns.count > 1
+            ? turns.filter { !isUnstartedCancelledTurn($0) }
+            : turns
+        guard let tail = effectiveTurns.last ?? turns.last else {
+            return ThreadTurnPartition(primaryTurn: fallback, queuedBehindActive: [], tailTurn: fallback)
+        }
+        let activeIdx = effectiveTurns.lastIndex(where: { isTurnActivelyExecuting($0) })
+            ?? effectiveTurns.firstIndex(where: { !isTurnTerminal($0) })
+        guard let activeIdx else {
+            return ThreadTurnPartition(primaryTurn: tail, queuedBehindActive: [], tailTurn: tail)
+        }
+        let primary = effectiveTurns[activeIdx]
+        let queued = effectiveTurns[(activeIdx + 1)...].filter { !isTurnTerminal($0) }
+        return ThreadTurnPartition(primaryTurn: primary, queuedBehindActive: queued, tailTurn: tail)
+    }
+
+    func threadTurnPartition(for task: ObservedTask) -> ThreadTurnPartition {
+        Self.partitionTurns(conversationTurns(for: task), fallback: task)
     }
 
     private func resolvedTitle(for root: ObservedTask, latest: ObservedTask) -> String {
@@ -1372,15 +1450,19 @@ final class MonitorStore: ObservableObject {
 
     /// Advances selection to a newly submitted follow-up turn inside the active thread
     /// without pushing duplicate navigation history or resetting the thread identity.
+    /// When an earlier turn is still actively executing and the new follow-up is `QUEUED`
+    /// behind it, keeps selection anchored on the active primary turn until it finishes.
     func advanceSelectionWithinThread(to newTaskRef: String, expectedThreadIdentity: String) {
         guard selectedThreadIdentity == nil || selectedThreadIdentity == expectedThreadIdentity else { return }
         guard let newTask = allTasks.first(where: { $0.taskRef == newTaskRef }) else { return }
-        selectedRef = newTaskRef
-        selectedExecutionRef = newTask.executionRef
-        seedSelection(newTask)
+        let primary = threadTurnPartition(for: newTask).primaryTurn
+        guard selectedRef != primary.taskRef || selectedExecutionRef != primary.executionRef else { return }
+        selectedRef = primary.taskRef
+        selectedExecutionRef = primary.executionRef
+        seedSelection(primary)
         selectionToken += 1
         let token = selectionToken
-        Task { await loadSelection(ref: newTaskRef, expectedExecutionRef: newTask.executionRef, token: token) }
+        Task { await loadSelection(ref: primary.taskRef, expectedExecutionRef: primary.executionRef, token: token) }
     }
 
     var connection: ConnectionState {
@@ -2303,15 +2385,17 @@ final class MonitorStore: ObservableObject {
         var targetExecution = selectedExecutionRef
         if let current = selected,
            !current.isExternalSession,
-           current.observationId == nil,
-           let latestTurn = conversationTurns(for: current).last,
-           latestTurn.taskRef != current.taskRef {
-            ref = latestTurn.taskRef
-            targetExecution = latestTurn.executionRef
-            selectedRef = ref
-            selectedExecutionRef = targetExecution
-            seedSelection(latestTurn)
-        } else if backgroundPoll,
+           current.observationId == nil {
+            let primaryTurn = threadTurnPartition(for: current).primaryTurn
+            if primaryTurn.taskRef != current.taskRef {
+                ref = primaryTurn.taskRef
+                targetExecution = primaryTurn.executionRef
+                selectedRef = ref
+                selectedExecutionRef = targetExecution
+                seedSelection(primaryTurn)
+            }
+        }
+        if backgroundPoll,
                   let current = selected,
                   current.taskRef == ref,
                   current.hasCanonicalTerminalState,

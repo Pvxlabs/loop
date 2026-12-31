@@ -1668,6 +1668,7 @@ fn is_task_handle_tool(name: &str) -> bool {
             | "loop_get_events"
             | "loop_wait_task"
             | "loop_cancel_task"
+            | "loop_steer_task"
             | "loop_rename_task"
             | "loop_send_input"
             | "loop_peek_pane"

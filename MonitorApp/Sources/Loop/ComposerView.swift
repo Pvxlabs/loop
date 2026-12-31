@@ -196,6 +196,9 @@ struct TaskComposerCard: View {
     @State private var isSubmissionInFlight = false
     @State private var hostMenuHovering = false
     @State private var sendButtonHovering = false
+    @State private var stopButtonHovering = false
+    @State private var showMidFlightChoicePopover = false
+    @State private var midFlightSelectedOption: FollowUpExecutionMode = .steerNow
     @State private var cruiseButtonHovering = false
     @State private var usageStripHovering = false
     @State private var usagePopoverOpen = false
@@ -257,11 +260,39 @@ struct TaskComposerCard: View {
         return merged
     }
 
+    private var followUpPartition: MonitorStore.ThreadTurnPartition? {
+        guard case .followUp(let task, _) = mode else { return nil }
+        return store.threadTurnPartition(for: task)
+    }
+
+    private var activeFollowUpTask: ObservedTask? {
+        followUpPartition?.primaryTurn
+    }
+
+    private var queuedFollowUpTurns: [ObservedTask] {
+        followUpPartition?.queuedBehindActive ?? []
+    }
+
+    private var pendingQueuedFollowUpForActiveThread: PendingFollowUp? {
+        guard case .followUp(_, let threadID) = mode,
+              let pending = turnStore.pendingFollowUp,
+              pending.isQueuedBehindRunning,
+              pending.threadIdentity == threadID else {
+            return nil
+        }
+        if let assigned = pending.assignedTaskRef,
+           queuedFollowUpTurns.contains(where: { $0.taskRef == assigned }) {
+            return nil
+        }
+        return pending
+    }
+
     private var pendingAssignedTaskRefForActiveThread: String? {
         guard case .followUp(_, let threadID) = mode,
               !isSubmissionInFlight,
               !dispatch.isSubmitting,
               let pending = turnStore.pendingFollowUp,
+              !pending.isQueuedBehindRunning,
               pending.threadIdentity == threadID,
               let assigned = pending.assignedTaskRef,
               !assigned.isEmpty else {
@@ -272,13 +303,8 @@ struct TaskComposerCard: View {
 
     private var isFollowUpTurnBusy: Bool {
         if pendingAssignedTaskRefForActiveThread != nil { return true }
-        guard case .followUp(let task, _) = mode else { return false }
-        let terminalStates = ["COMPLETED", "FAILED", "CANCELLED", "STOPPED"]
-        if task.timestamps.completedAt != nil ||
-            terminalStates.contains(task.state) ||
-            terminalStates.contains(task.executionState) {
-            return false
-        }
+        guard let task = activeFollowUpTask else { return false }
+        if MonitorStore.isTurnTerminal(task) { return false }
         return task.monitorStatus == .running ||
             ["QUEUED", "DISPATCHING", "RUNNING"].contains(task.state)
     }
@@ -309,7 +335,7 @@ struct TaskComposerCard: View {
 
     private var isWaitingForUserInput: Bool {
         guard pendingAssignedTaskRefForActiveThread == nil,
-              case .followUp(let task, _) = mode,
+              let task = activeFollowUpTask,
               isFollowUpTurnBusy else { return false }
         return task.stage == "WAITING_INPUT" || task.pendingQuestion != nil
     }
@@ -324,19 +350,13 @@ struct TaskComposerCard: View {
         }
         return hasContentToSend &&
             !isSubmissionInFlight &&
-            !dispatch.isSubmitting &&
-            !isFollowUpTurnBusy
+            !dispatch.isSubmitting
     }
 
     /// Circular send button lights up with theme accent color as soon as the
     /// user clicks into the conversation box or types any text.
     private var isSendHighlighted: Bool {
         canSend || isEditorFocused || hasContentToSend
-    }
-
-    private var activeFollowUpTask: ObservedTask? {
-        guard case .followUp(let task, _) = mode else { return nil }
-        return task
     }
 
     private var isFollowUpTurnStopped: Bool {
@@ -386,7 +406,7 @@ struct TaskComposerCard: View {
             }
         }
         .background {
-            if isFollowUpTurnBusy && !isCancellingActiveTask {
+            if isFollowUpTurnBusy && !isCancellingActiveTask && !showMidFlightChoicePopover {
                 Button("") { cancelActiveTask() }
                     .keyboardShortcut(.cancelAction)
                     .frame(width: 0, height: 0)
@@ -395,15 +415,27 @@ struct TaskComposerCard: View {
             }
         }
         .onChange(of: activeThreadKey) { _ in
+            showMidFlightChoicePopover = false
             if dispatch.submitError != nil {
                 dispatch.submitError = nil
             }
         }
         .onChange(of: currentTargetIdentity) { _, newIdentity in
+            showMidFlightChoicePopover = false
             targetTracker.currentKey = newIdentity
             if targetTracker.inFlightSubmissionID != nil {
                 targetTracker.inFlightSubmissionID = nil
                 isSubmissionInFlight = false
+            }
+        }
+        .onChange(of: isFollowUpTurnBusy) { _, busy in
+            if !busy && showMidFlightChoicePopover {
+                showMidFlightChoicePopover = false
+            }
+        }
+        .onChange(of: hasContentToSend) { _, hasContent in
+            if !hasContent && showMidFlightChoicePopover {
+                showMidFlightChoicePopover = false
             }
         }
         .onAppear {
@@ -448,7 +480,14 @@ struct TaskComposerCard: View {
     // MARK: ChatGPT-style ultra-clean single-line follow-up composer (grows upward with content)
 
     private func followUpPill(for task: ObservedTask, threadIdentity: String) -> some View {
+        let effectiveTask = activeFollowUpTask ?? task
         let isMultiline = editorHeight > 36
+        let followUpPlaceholder: String = {
+            if isWaitingForUserInput { return "输入回复或选择上方选项…" }
+            if isFollowUpTurnBusy { return "追加指令或纠偏…" }
+            return "回复 \(effectiveTask.providerDisplayName)…"
+        }()
+        let showCompanionStop = isFollowUpTurnBusy && !isWaitingForUserInput && hasContentToSend
 
         return VStack(alignment: .leading, spacing: 6) {
             if let learnMsg = learnStatusBanner {
@@ -463,6 +502,32 @@ struct TaskComposerCard: View {
                     .foregroundStyle(DS.Palette.error)
                     .lineLimit(2)
                     .padding(.horizontal, 12)
+            }
+
+            if !queuedFollowUpTurns.isEmpty || pendingQueuedFollowUpForActiveThread != nil {
+                QueuedFollowUpStrip(
+                    queuedTurns: queuedFollowUpTurns,
+                    pendingFollowUp: pendingQueuedFollowUpForActiveThread,
+                    turnStore: turnStore,
+                    dispatch: dispatch,
+                    onSteerNow: { queuedTask in
+                        Task {
+                            _ = await dispatch.promoteQueuedFollowUp(queuedTask, monitor: store)
+                        }
+                    },
+                    onCancelAndRestore: { queuedTask in
+                        Task {
+                            if let restored = await dispatch.cancelQueuedFollowUp(queuedTask, monitor: store) {
+                                let clean = restored.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty {
+                                    text = Self.mergeFailedDraftText(draftText: clean, currentText: text)
+                                    isEditorFocused = true
+                                }
+                            }
+                        }
+                    }
+                )
+                .padding(.horizontal, 4)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -488,13 +553,20 @@ struct TaskComposerCard: View {
                         text: $text,
                         dynamicHeight: $editorHeight,
                         isFocused: $isEditorFocused,
-                        placeholder: isWaitingForUserInput ? "输入回复或选择上方选项…" : "回复 \(task.providerDisplayName)…",
+                        placeholder: followUpPlaceholder,
                         minHeight: 28,
                         maxHeight: 168,
                         verticalInset: 5,
-                        onSubmit: { triggerSubmit() },
+                        onSubmit: { handlePrimarySubmit() },
+                        onCommandSubmit: { handleCommandSubmit() },
+                        onOptionSubmit: { handleOptionSubmit() },
+                        onInterceptNavigationKey: { keyCode, flags in
+                            handleChoiceNavigationKey(keyCode: keyCode, flags: flags)
+                        },
                         onEscape: {
-                            if isFollowUpTurnBusy && !isCancellingActiveTask {
+                            if showMidFlightChoicePopover {
+                                showMidFlightChoicePopover = false
+                            } else if isFollowUpTurnBusy && !isCancellingActiveTask {
                                 cancelActiveTask()
                             }
                         }
@@ -503,14 +575,28 @@ struct TaskComposerCard: View {
 
                     ModelEffortSelectorButton(
                         dispatch: dispatch,
-                        fixedProvider: normalizedProviderID(for: task),
-                        taskContext: ComposerTaskModelContext(task: task, threadIdentity: threadIdentity),
+                        fixedProvider: normalizedProviderID(for: effectiveTask),
+                        taskContext: ComposerTaskModelContext(task: effectiveTask, threadIdentity: threadIdentity),
                         compact: true,
                         isThinkingActive: isAgentActivelyThinking
                     )
                     .padding(.bottom, isMultiline ? 2 : 0)
 
+                    if showCompanionStop {
+                        companionStopButton(diameter: 24)
+                            .padding(.bottom, isMultiline ? 3 : 0)
+                    }
+
                     sendButton
+                        .nativeFloatingPopover(isPresented: $showMidFlightChoicePopover, preferredEdge: .maxY) {
+                            MidFlightSubmitChoicePopover(
+                                selectedOption: $midFlightSelectedOption,
+                                onSelect: { chosen in
+                                    showMidFlightChoicePopover = false
+                                    triggerSubmit(executionMode: chosen)
+                                }
+                            )
+                        }
                         .padding(.bottom, isMultiline ? 1 : 0)
                 }
             }
@@ -564,7 +650,8 @@ struct TaskComposerCard: View {
                         minHeight: 38,
                         maxHeight: 160,
                         verticalInset: 6,
-                        onSubmit: { triggerSubmit() }
+                        onSubmit: { handlePrimarySubmit() },
+                        onCommandSubmit: { handleCommandSubmit() }
                     )
                     .frame(height: editorHeight)
 
@@ -707,8 +794,42 @@ struct TaskComposerCard: View {
         .accessibilityLabel("工作区隔离模式")
     }
 
+    private func companionStopButton(diameter: CGFloat) -> some View {
+        Button {
+            showMidFlightChoicePopover = false
+            cancelActiveTask()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(stopButtonHovering ? DS.Palette.error.opacity(0.18) : DS.Palette.surfaceSecondary)
+                    .frame(width: diameter, height: diameter)
+                    .overlay(
+                        Circle().strokeBorder(
+                            stopButtonHovering ? DS.Palette.error.opacity(0.45) : DS.Palette.border,
+                            lineWidth: 1
+                        )
+                    )
+                if isCancellingActiveTask {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.55)
+                } else {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(stopButtonHovering ? DS.Palette.error : DS.Palette.textSecondary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { stopButtonHovering = $0 }
+        .disabled(isCancellingActiveTask)
+        .help("停止当前执行轮次")
+    }
+
     private var sendButton: some View {
-        let runningMode = isFollowUpTurnBusy && !(isWaitingForUserInput && hasNonEmptyText)
+        let hasMidFlightContent = isWaitingForUserInput ? hasNonEmptyText : hasContentToSend
+        let runningMode = isFollowUpTurnBusy && !hasMidFlightContent
         let stoppedMode = !runningMode && isFollowUpTurnStopped && !hasContentToSend
         let isActionMode = runningMode || stoppedMode
         let buttonDisabled: Bool = {
@@ -719,12 +840,9 @@ struct TaskComposerCard: View {
 
         let circleFill: Color = {
             if runningMode {
-                // Running: muted lavender-purple matching newly-focused +Loop composer;
-                // hovering deepens to vivid accent purple.
                 return sendButtonHovering ? DS.Palette.accent : DS.Palette.accent.opacity(0.45)
             }
             if stoppedMode {
-                // Stopped: vivid accent purple both normally and on hover.
                 return DS.Palette.accent
             }
             if isSendHighlighted {
@@ -736,6 +854,9 @@ struct TaskComposerCard: View {
         let helpText: String = {
             if runningMode { return "点击停止当前任务（或按 Esc 取消）" }
             if stoppedMode { return "点击恢复继续执行" }
+            if isFollowUpTurnBusy && !isWaitingForUserInput {
+                return "追加指令（Enter 选择 · ⌘Enter 马上追加 · ⌥Enter 按顺序执行）"
+            }
             return "发送（Enter · Shift+Enter 换行）"
         }()
 
@@ -745,7 +866,7 @@ struct TaskComposerCard: View {
             } else if stoppedMode {
                 resumeStoppedTask()
             } else {
-                triggerSubmit()
+                handlePrimarySubmit()
             }
         } label: {
             ZStack {
@@ -758,7 +879,7 @@ struct TaskComposerCard: View {
                             lineWidth: 1
                         )
                     )
-                if isSubmissionInFlight || dispatch.isSubmitting || isCancellingActiveTask {
+                if isSubmissionInFlight || dispatch.isSubmitting || (runningMode && isCancellingActiveTask) {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.65)
@@ -1158,7 +1279,52 @@ struct TaskComposerCard: View {
         }
     }
 
-    private func triggerSubmit() {
+    private func handlePrimarySubmit() {
+        guard canSend else { return }
+        if isWaitingForUserInput {
+            showMidFlightChoicePopover = false
+            triggerSubmit(executionMode: .standard)
+            return
+        }
+        if isFollowUpTurnBusy {
+            if showMidFlightChoicePopover {
+                let chosen = midFlightSelectedOption
+                showMidFlightChoicePopover = false
+                triggerSubmit(executionMode: chosen)
+            } else {
+                midFlightSelectedOption = .steerNow
+                showMidFlightChoicePopover = true
+            }
+            return
+        }
+        triggerSubmit(executionMode: .standard)
+    }
+
+    private func handleCommandSubmit() {
+        guard canSend else { return }
+        showMidFlightChoicePopover = false
+        let modeToUse: FollowUpExecutionMode = (isFollowUpTurnBusy && !isWaitingForUserInput) ? .steerNow : .standard
+        triggerSubmit(executionMode: modeToUse)
+    }
+
+    private func handleOptionSubmit() {
+        guard canSend else { return }
+        showMidFlightChoicePopover = false
+        let modeToUse: FollowUpExecutionMode = (isFollowUpTurnBusy && !isWaitingForUserInput) ? .queueInOrder : .standard
+        triggerSubmit(executionMode: modeToUse)
+    }
+
+    private func handleChoiceNavigationKey(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        guard showMidFlightChoicePopover else { return false }
+        if keyCode == 126 || keyCode == 125 || keyCode == 48 {
+            midFlightSelectedOption = (midFlightSelectedOption == .steerNow) ? .queueInOrder : .steerNow
+            return true
+        }
+        return false
+    }
+
+    private func triggerSubmit(executionMode: FollowUpExecutionMode = .standard) {
+        showMidFlightChoicePopover = false
         let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let capturedEntrySurface = entrySurface
         let capturedTabID: UUID = {
@@ -1177,7 +1343,7 @@ struct TaskComposerCard: View {
         let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
 
         if isWaitingForUserInput,
-           case .followUp(let waitingTask, _) = mode {
+           let waitingTask = activeFollowUpTask {
             guard !content.isEmpty, !isSubmissionInFlight, !dispatch.isSubmitting else { return }
             let draftText = text
             let submittedTargetIdentity = currentTargetIdentity
@@ -1213,8 +1379,8 @@ struct TaskComposerCard: View {
 
         guard (!content.isEmpty || !attachments.isEmpty || hasWebContext),
               !isSubmissionInFlight,
-              !dispatch.isSubmitting,
-              !isFollowUpTurnBusy else { return }
+              !dispatch.isSubmitting else { return }
+        let effectiveFollowUpMode: FollowUpExecutionMode = isFollowUpTurnBusy ? executionMode : .standard
 
         let draftText = text
         let draftAttachments = attachments
@@ -1380,11 +1546,13 @@ struct TaskComposerCard: View {
                     monitor: store
                 )
             case .followUp(let task, let threadID):
+                let followUpAnchor = activeFollowUpTask ?? task
                 created = await dispatch.submitFollowUpReference(
-                    task: task,
+                    task: followUpAnchor,
                     threadIdentity: threadID,
                     prompt: finalPrompt,
                     attachments: finalAttachments,
+                    executionMode: effectiveFollowUpMode,
                     monitor: store
                 )
             }
@@ -1588,6 +1756,9 @@ struct PaneComposerView: View {
     @State private var isEditorFocused = false
     @State private var isSubmissionInFlight = false
     @State private var sendButtonHovering = false
+    @State private var stopButtonHovering = false
+    @State private var showMidFlightChoicePopover = false
+    @State private var midFlightSelectedOption: FollowUpExecutionMode = .steerNow
     @State private var targetTracker = ComposerTargetIdentityTracker()
     @ObservedObject private var turnStore = ConversationTurnStore.shared
 
@@ -1634,11 +1805,39 @@ struct PaneComposerView: View {
         self.onFocus = onFocus
     }
 
+    private var targetPartition: MonitorStore.ThreadTurnPartition? {
+        guard let task = targetTask else { return nil }
+        return store.threadTurnPartition(for: task)
+    }
+
+    private var activeTargetTask: ObservedTask? {
+        targetPartition?.primaryTurn
+    }
+
+    private var queuedTargetTurns: [ObservedTask] {
+        targetPartition?.queuedBehindActive ?? []
+    }
+
+    private var pendingQueuedFollowUpForTarget: PendingFollowUp? {
+        guard let task = activeTargetTask,
+              let pending = turnStore.pendingFollowUp,
+              pending.isQueuedBehindRunning,
+              pending.threadIdentity == store.threadIdentity(for: task) else {
+            return nil
+        }
+        if let assigned = pending.assignedTaskRef,
+           queuedTargetTurns.contains(where: { $0.taskRef == assigned }) {
+            return nil
+        }
+        return pending
+    }
+
     private var pendingAssignedTaskRefForTarget: String? {
-        guard let task = targetTask,
+        guard let task = activeTargetTask,
               !isSubmissionInFlight,
               !dispatch.isSubmitting,
               let pending = turnStore.pendingFollowUp,
+              !pending.isQueuedBehindRunning,
               pending.threadIdentity == store.threadIdentity(for: task),
               let assigned = pending.assignedTaskRef,
               !assigned.isEmpty else {
@@ -1649,20 +1848,15 @@ struct PaneComposerView: View {
 
     private var isFollowUpTurnBusy: Bool {
         if pendingAssignedTaskRefForTarget != nil { return true }
-        guard let task = targetTask else { return false }
-        let terminalStates = ["COMPLETED", "FAILED", "CANCELLED", "STOPPED"]
-        if task.timestamps.completedAt != nil ||
-            terminalStates.contains(task.state) ||
-            terminalStates.contains(task.executionState) {
-            return false
-        }
+        guard let task = activeTargetTask else { return false }
+        if MonitorStore.isTurnTerminal(task) { return false }
         return task.monitorStatus == .running ||
             ["QUEUED", "DISPATCHING", "RUNNING"].contains(task.state)
     }
 
     private var isWaitingForUserInput: Bool {
         guard pendingAssignedTaskRefForTarget == nil,
-              let task = targetTask,
+              let task = activeTargetTask,
               isFollowUpTurnBusy else { return false }
         return task.stage == "WAITING_INPUT" || task.pendingQuestion != nil
     }
@@ -1671,9 +1865,12 @@ struct PaneComposerView: View {
         if let customPlaceholder, !customPlaceholder.isEmpty {
             return customPlaceholder
         }
-        guard let task = targetTask else { return "输入新指令…" }
+        guard let task = activeTargetTask else { return "输入新指令…" }
         if isWaitingForUserInput {
             return "输入回复或选择上方选项…"
+        }
+        if isFollowUpTurnBusy {
+            return "追加指令或纠偏…"
         }
         return "回复 \(task.providerDisplayName)…"
     }
@@ -1690,7 +1887,7 @@ struct PaneComposerView: View {
         if isWaitingForUserInput {
             return hasNonEmptyText && !isSubmissionInFlight && !dispatch.isSubmitting && !isTargetResolving
         }
-        return hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting && !isFollowUpTurnBusy && !isTargetResolving
+        return hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting && !isTargetResolving
     }
 
     private var isSendHighlighted: Bool {
@@ -1698,7 +1895,7 @@ struct PaneComposerView: View {
     }
 
     private var isFollowUpTurnStopped: Bool {
-        guard !isFollowUpTurnBusy, let task = targetTask else { return false }
+        guard !isFollowUpTurnBusy, let task = activeTargetTask else { return false }
         let stoppedStates = ["CANCELLED", "STOPPED"]
         return stoppedStates.contains(task.state.uppercased()) ||
             stoppedStates.contains(task.executionState.uppercased())
@@ -1709,7 +1906,7 @@ struct PaneComposerView: View {
            dispatch.isCancelling(assigned) {
             return true
         }
-        guard let task = targetTask else { return false }
+        guard let task = activeTargetTask else { return false }
         return dispatch.isCancelling(task.taskRef)
     }
 
@@ -1717,7 +1914,7 @@ struct PaneComposerView: View {
     /// Immediately stops if the observer disconnects, authority is non-LIVE, or the
     /// agent pauses for user input / completes / cancels.
     private var isAgentActivelyThinking: Bool {
-        guard isFollowUpTurnBusy, let task = targetTask else { return false }
+        guard isFollowUpTurnBusy, let task = activeTargetTask else { return false }
         if pendingAssignedTaskRefForTarget != nil {
             return !isCancellingActiveTask
         }
@@ -1744,7 +1941,35 @@ struct PaneComposerView: View {
                     .padding(.horizontal, 12)
             }
 
-            if let task = targetTask, task.isExternalSession {
+            if !queuedTargetTurns.isEmpty || pendingQueuedFollowUpForTarget != nil {
+                QueuedFollowUpStrip(
+                    queuedTurns: queuedTargetTurns,
+                    pendingFollowUp: pendingQueuedFollowUpForTarget,
+                    turnStore: turnStore,
+                    dispatch: dispatch,
+                    onSteerNow: { queuedTask in
+                        Task {
+                            _ = await dispatch.promoteQueuedFollowUp(queuedTask, monitor: store)
+                        }
+                    },
+                    onCancelAndRestore: { queuedTask in
+                        Task {
+                            if let restored = await dispatch.cancelQueuedFollowUp(queuedTask, monitor: store) {
+                                let clean = restored.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty {
+                                    text = TaskComposerCard.mergeFailedDraftText(draftText: clean, currentText: text)
+                                    isEditorFocused = true
+                                }
+                            }
+                        }
+                    }
+                )
+                .padding(.horizontal, 4)
+                .saturation(isPaneDimmed ? 0.35 : 1.0)
+                .opacity(isPaneDimmed ? 0.58 : 1.0)
+            }
+
+            if let task = activeTargetTask, task.isExternalSession {
                 externalNote(task)
                     .saturation(isPaneDimmed ? 0.35 : 1.0)
                     .opacity(isPaneDimmed ? 0.50 : 1.0)
@@ -1762,6 +1987,7 @@ struct PaneComposerView: View {
             targetTracker.currentKey = currentTargetIdentity
         }
         .onChange(of: currentTargetIdentity) { _, newIdentity in
+            showMidFlightChoicePopover = false
             targetTracker.currentKey = newIdentity
             if targetTracker.inFlightSubmissionID != nil {
                 targetTracker.inFlightSubmissionID = nil
@@ -1771,11 +1997,21 @@ struct PaneComposerView: View {
                 dispatch.submitError = nil
             }
         }
+        .onChange(of: isFollowUpTurnBusy) { _, busy in
+            if !busy && showMidFlightChoicePopover {
+                showMidFlightChoicePopover = false
+            }
+        }
+        .onChange(of: hasContentToSend) { _, hasContent in
+            if !hasContent && showMidFlightChoicePopover {
+                showMidFlightChoicePopover = false
+            }
+        }
         .onChange(of: isEditorFocused) { focused in
             if focused { onFocus() }
         }
         .background {
-            if isFollowUpTurnBusy && !isCancellingActiveTask {
+            if isFollowUpTurnBusy && !isCancellingActiveTask && !showMidFlightChoicePopover {
                 Button("") {
                     cancelActiveTask()
                 }
@@ -1819,6 +2055,7 @@ struct PaneComposerView: View {
                     .padding(.top, 2)
             }
 
+            let showCompanionStop = isFollowUpTurnBusy && !isWaitingForUserInput && hasContentToSend
             HStack(alignment: isMultiline ? .bottom : .center, spacing: 7) {
                 ComposerAttachButton(compact: true) {
                     appendPickedAttachments()
@@ -1833,9 +2070,16 @@ struct PaneComposerView: View {
                     minHeight: 28,
                     maxHeight: 140,
                     verticalInset: 5,
-                    onSubmit: { submit() },
+                    onSubmit: { handlePrimarySubmit() },
+                    onCommandSubmit: { handleCommandSubmit() },
+                    onOptionSubmit: { handleOptionSubmit() },
+                    onInterceptNavigationKey: { keyCode, flags in
+                        handleChoiceNavigationKey(keyCode: keyCode, flags: flags)
+                    },
                     onEscape: {
-                        if isFollowUpTurnBusy && !isCancellingActiveTask {
+                        if showMidFlightChoicePopover {
+                            showMidFlightChoicePopover = false
+                        } else if isFollowUpTurnBusy && !isCancellingActiveTask {
                             cancelActiveTask()
                         }
                     }
@@ -1850,13 +2094,27 @@ struct PaneComposerView: View {
                 ModelEffortSelectorButton(
                     dispatch: dispatch,
                     fixedProvider: followUpProviderID,
-                    taskContext: targetTask.map { ComposerTaskModelContext(task: $0, threadIdentity: store.threadIdentity(for: $0)) },
+                    taskContext: activeTargetTask.map { ComposerTaskModelContext(task: $0, threadIdentity: store.threadIdentity(for: $0)) },
                     compact: true,
                     isThinkingActive: isAgentActivelyThinking
                 )
                 .padding(.bottom, isMultiline ? 1 : 0)
 
+                if showCompanionStop {
+                    companionStopButton
+                        .padding(.bottom, isMultiline ? 2 : 0)
+                }
+
                 sendButton
+                    .nativeFloatingPopover(isPresented: $showMidFlightChoicePopover, preferredEdge: .maxY) {
+                        MidFlightSubmitChoicePopover(
+                            selectedOption: $midFlightSelectedOption,
+                            onSelect: { chosen in
+                                showMidFlightChoicePopover = false
+                                submit(executionMode: chosen)
+                            }
+                        )
+                    }
                     .padding(.bottom, isMultiline ? 0.5 : 0)
             }
         }
@@ -1911,8 +2169,42 @@ struct PaneComposerView: View {
         .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(DS.Palette.border, lineWidth: 1))
     }
 
+    private var companionStopButton: some View {
+        Button {
+            showMidFlightChoicePopover = false
+            cancelActiveTask()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(stopButtonHovering ? DS.Palette.error.opacity(0.18) : DS.Palette.surface)
+                    .frame(width: 22, height: 22)
+                    .overlay(
+                        Circle().strokeBorder(
+                            stopButtonHovering ? DS.Palette.error.opacity(0.45) : DS.Palette.border,
+                            lineWidth: 1
+                        )
+                    )
+                if isCancellingActiveTask {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.5)
+                } else {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(stopButtonHovering ? DS.Palette.error : DS.Palette.textSecondary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { stopButtonHovering = $0 }
+        .disabled(isCancellingActiveTask)
+        .help("停止当前执行轮次")
+    }
+
     private var sendButton: some View {
-        let runningMode = isFollowUpTurnBusy && !(isWaitingForUserInput && hasNonEmptyText)
+        let hasMidFlightContent = isWaitingForUserInput ? hasNonEmptyText : hasContentToSend
+        let runningMode = isFollowUpTurnBusy && !hasMidFlightContent
         let stoppedMode = !runningMode && isFollowUpTurnStopped && !hasContentToSend
         let buttonDisabled: Bool = {
             if runningMode { return isCancellingActiveTask }
@@ -1936,6 +2228,9 @@ struct PaneComposerView: View {
         let helpText: String = {
             if runningMode { return "点击停止当前任务（或按 Esc 取消）" }
             if stoppedMode { return "点击恢复继续执行" }
+            if isFollowUpTurnBusy && !isWaitingForUserInput {
+                return "追加指令（Enter 选择 · ⌘Enter 马上追加 · ⌥Enter 按顺序执行）"
+            }
             return "发送（Enter · Shift+Enter 换行）"
         }()
 
@@ -1945,14 +2240,14 @@ struct PaneComposerView: View {
             } else if stoppedMode {
                 resumeStoppedTask()
             } else {
-                submit()
+                handlePrimarySubmit()
             }
         } label: {
             ZStack {
                 Circle()
                     .fill(circleFill)
                     .frame(width: 26, height: 26)
-                if isSubmissionInFlight || dispatch.isSubmitting || isCancellingActiveTask {
+                if isSubmissionInFlight || dispatch.isSubmitting || (runningMode && isCancellingActiveTask) {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.6)
@@ -1985,7 +2280,7 @@ struct PaneComposerView: View {
     }
 
     private func cancelActiveTask() {
-        guard let task = targetTask, isFollowUpTurnBusy, !isCancellingActiveTask else { return }
+        guard let task = activeTargetTask, isFollowUpTurnBusy, !isCancellingActiveTask else { return }
         let overrideRef = pendingAssignedTaskRefForTarget
         Task {
             _ = await dispatch.cancelTask(task, monitor: store, overrideTaskRef: overrideRef)
@@ -2009,7 +2304,52 @@ struct PaneComposerView: View {
         }
     }
 
-    private func submit() {
+    private func handlePrimarySubmit() {
+        guard canSend else { return }
+        if isWaitingForUserInput {
+            showMidFlightChoicePopover = false
+            submit(executionMode: .standard)
+            return
+        }
+        if isFollowUpTurnBusy {
+            if showMidFlightChoicePopover {
+                let chosen = midFlightSelectedOption
+                showMidFlightChoicePopover = false
+                submit(executionMode: chosen)
+            } else {
+                midFlightSelectedOption = .steerNow
+                showMidFlightChoicePopover = true
+            }
+            return
+        }
+        submit(executionMode: .standard)
+    }
+
+    private func handleCommandSubmit() {
+        guard canSend else { return }
+        showMidFlightChoicePopover = false
+        let modeToUse: FollowUpExecutionMode = (isFollowUpTurnBusy && !isWaitingForUserInput) ? .steerNow : .standard
+        submit(executionMode: modeToUse)
+    }
+
+    private func handleOptionSubmit() {
+        guard canSend else { return }
+        showMidFlightChoicePopover = false
+        let modeToUse: FollowUpExecutionMode = (isFollowUpTurnBusy && !isWaitingForUserInput) ? .queueInOrder : .standard
+        submit(executionMode: modeToUse)
+    }
+
+    private func handleChoiceNavigationKey(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        guard showMidFlightChoicePopover else { return false }
+        if keyCode == 126 || keyCode == 125 || keyCode == 48 {
+            midFlightSelectedOption = (midFlightSelectedOption == .steerNow) ? .queueInOrder : .steerNow
+            return true
+        }
+        return false
+    }
+
+    private func submit(executionMode: FollowUpExecutionMode = .standard) {
+        showMidFlightChoicePopover = false
         let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let capturedTabID = effectiveWebTabID
         let capturedTab = webPreview.tab(for: capturedTabID)
@@ -2021,7 +2361,7 @@ struct PaneComposerView: View {
             : []
         let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
 
-        if isWaitingForUserInput, let waitingTask = targetTask {
+        if isWaitingForUserInput, let waitingTask = activeTargetTask {
             guard !content.isEmpty, canSend else { return }
             let draftText = text
             let submittedTargetIdentity = currentTargetIdentity
@@ -2056,11 +2396,12 @@ struct PaneComposerView: View {
         }
 
         guard (!content.isEmpty || !attachments.isEmpty || hasWebContext), canSend else { return }
+        let effectiveFollowUpMode: FollowUpExecutionMode = isFollowUpTurnBusy ? executionMode : .standard
         let consumedPinIDs = Set(capturedPins.map(\.id))
         let consumedConsoleErrorIDs = Set(capturedConsoleErrors.map(\.id))
         let draftText = text
         let draftAttachments = attachments
-        let task = targetTask
+        let task = activeTargetTask ?? targetTask
         let submittedTargetIdentity = currentTargetIdentity
         let submissionID = UUID()
         let submittedBinding = (task == nil) ? dispatch.currentNewTaskSubmissionBinding() : nil
@@ -2099,6 +2440,7 @@ struct PaneComposerView: View {
                     threadIdentity: store.threadIdentity(for: task),
                     prompt: finalPrompt,
                     attachments: finalAttachments,
+                    executionMode: effectiveFollowUpMode,
                     monitor: store
                 )
             } else {
@@ -2144,6 +2486,228 @@ struct PaneComposerView: View {
     }
 }
 
+// MARK: - Codex Desktop-style Mid-Flight Submit Choice Popover & Queued Follow-Up Strip
+
+private struct MidFlightSubmitChoicePopover: View {
+    @Binding var selectedOption: FollowUpExecutionMode
+    let onSelect: (FollowUpExecutionMode) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            optionRow(
+                mode: .steerNow,
+                icon: "bolt.fill",
+                title: "马上追加",
+                shortcut: "⌘↵"
+            )
+            optionRow(
+                mode: .queueInOrder,
+                icon: "text.append",
+                title: "按顺序执行",
+                shortcut: "⌥↵"
+            )
+        }
+        .padding(5)
+        .frame(width: 214)
+        .loopPopoverGlassSurface(cornerRadius: 11)
+    }
+
+    private func optionRow(
+        mode: FollowUpExecutionMode,
+        icon: String,
+        title: String,
+        shortcut: String
+    ) -> some View {
+        let isSelected = (selectedOption == mode)
+        return Button {
+            onSelect(mode)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isSelected ? DS.Palette.accent : DS.Palette.textSecondary)
+                    .frame(width: 14)
+
+                Text(title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(DS.Palette.textPrimary)
+
+                Spacer(minLength: 8)
+
+                Text(isSelected ? "↵ · \(shortcut)" : shortcut)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(isSelected ? DS.Palette.accent : DS.Palette.textTertiary)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? DS.Palette.accent.opacity(0.14) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(isSelected ? DS.Palette.accent.opacity(0.26) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { inside in
+            if inside && selectedOption != mode {
+                selectedOption = mode
+            }
+        }
+    }
+}
+
+private struct QueuedFollowUpStrip: View {
+    let queuedTurns: [ObservedTask]
+    let pendingFollowUp: PendingFollowUp?
+    @ObservedObject var turnStore: ConversationTurnStore
+    @ObservedObject var dispatch: DispatchStore
+    let onSteerNow: (ObservedTask) -> Void
+    let onCancelAndRestore: (ObservedTask) -> Void
+
+    private var totalCount: Int {
+        queuedTurns.count + (pendingFollowUp == nil ? 0 : 1)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(queuedTurns.enumerated()), id: \.element.taskRef) { index, turn in
+                QueuedFollowUpItemRow(
+                    badgeText: dispatch.isSteering(turn.taskRef)
+                        ? "切换中"
+                        : (totalCount > 1 ? "排队 #\(index + 1)" : "排队中"),
+                    promptText: singleLinePreview(for: turn),
+                    isBusy: dispatch.isSteering(turn.taskRef) || dispatch.isCancelling(turn.taskRef),
+                    onSteerNow: { onSteerNow(turn) },
+                    onCancel: { onCancelAndRestore(turn) }
+                )
+            }
+            if let pending = pendingFollowUp {
+                QueuedFollowUpItemRow(
+                    badgeText: totalCount > 1 ? "排队 #\(totalCount)" : "排队中",
+                    promptText: collapseSingleLine(pending.prompt),
+                    isBusy: true,
+                    onSteerNow: nil,
+                    onCancel: nil
+                )
+            }
+        }
+    }
+
+    private func singleLinePreview(for turn: ObservedTask) -> String {
+        let raw = turnStore.prompt(for: turn.taskRef) ?? turn.title ?? ""
+        let collapsed = collapseSingleLine(raw)
+        return collapsed.isEmpty ? "追加指令" : collapsed
+    }
+
+    private func collapseSingleLine(_ raw: String) -> String {
+        raw.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}
+
+private struct QueuedFollowUpItemRow: View {
+    let badgeText: String
+    let promptText: String
+    let isBusy: Bool
+    let onSteerNow: (() -> Void)?
+    let onCancel: (() -> Void)?
+
+    @State private var steerHovering = false
+    @State private var cancelHovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 11, height: 11)
+                } else {
+                    Image(systemName: "clock")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(DS.Palette.textTertiary)
+                }
+                Text(badgeText)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(isBusy ? DS.Palette.accent : DS.Palette.textSecondary)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isBusy ? DS.Palette.accent.opacity(0.12) : DS.Palette.surface)
+            )
+
+            Text(promptText)
+                .font(.system(size: 12))
+                .foregroundStyle(DS.Palette.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            if let onSteerNow {
+                Button(action: onSteerNow) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text("马上追加")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(DS.Palette.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(DS.Palette.accent.opacity(steerHovering ? 0.20 : 0.11))
+                    )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(isBusy)
+                .onHover { steerHovering = $0 }
+                .help("中断当前轮次并马上执行此条追加指令")
+            }
+
+            if let onCancel {
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(cancelHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                        .frame(width: 20, height: 20)
+                        .background(
+                            Circle()
+                                .fill(cancelHovering ? DS.Palette.hover : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(isBusy)
+                .onHover { cancelHovering = $0 }
+                .help("取消排队并放回输入框")
+            }
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(DS.Palette.surfaceSecondary.opacity(0.88))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DS.Palette.border.opacity(0.75), lineWidth: 1)
+        )
+    }
+}
+
 // MARK: - Enter-to-send NSTextView (IME-safe)
 
 struct EnterToSendTextEditor: NSViewRepresentable {
@@ -2155,6 +2719,9 @@ struct EnterToSendTextEditor: NSViewRepresentable {
     var maxHeight: CGFloat = 160
     var verticalInset: CGFloat = 5
     let onSubmit: () -> Void
+    var onCommandSubmit: (() -> Void)? = nil
+    var onOptionSubmit: (() -> Void)? = nil
+    var onInterceptNavigationKey: ((UInt16, NSEvent.ModifierFlags) -> Bool)? = nil
     var onEscape: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -2171,6 +2738,11 @@ struct EnterToSendTextEditor: NSViewRepresentable {
         let textView = ComposerNSTextView()
         textView.delegate = context.coordinator
         textView.onEnterSubmit = { context.coordinator.parent.onSubmit() }
+        textView.onCommandEnter = { context.coordinator.parent.onCommandSubmit?() ?? context.coordinator.parent.onSubmit() }
+        textView.onOptionEnter = { context.coordinator.parent.onOptionSubmit?() }
+        textView.onInterceptNavigationKey = { keyCode, flags in
+            context.coordinator.parent.onInterceptNavigationKey?(keyCode, flags) ?? false
+        }
         textView.onEscapePressed = { context.coordinator.parent.onEscape?() }
         textView.onFocusChanged = { focused in
             DispatchQueue.main.async {
@@ -2269,6 +2841,9 @@ struct EnterToSendTextEditor: NSViewRepresentable {
 final class ComposerNSTextView: NSTextView {
     var placeholderString: String = ""
     var onEnterSubmit: (() -> Void)?
+    var onCommandEnter: (() -> Void)?
+    var onOptionEnter: (() -> Void)?
+    var onInterceptNavigationKey: ((UInt16, NSEvent.ModifierFlags) -> Bool)?
     var onEscapePressed: (() -> Void)?
     var onFocusChanged: ((Bool) -> Void)?
 
@@ -2285,15 +2860,31 @@ final class ComposerNSTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isReturn = event.keyCode == 36 || event.keyCode == 76
-        let shift = event.modifierFlags.contains(.shift)
-        if isReturn && !shift && !hasMarkedText() {
-            onEnterSubmit?()
-            return
-        }
-        if event.keyCode == 53 && !hasMarkedText(), let onEscapePressed {
-            onEscapePressed()
-            return
+        if !hasMarkedText() {
+            if isReturn {
+                if flags.contains(.command), let onCommandEnter {
+                    onCommandEnter()
+                    return
+                }
+                if flags.contains(.option) && !flags.contains(.shift), let onOptionEnter {
+                    onOptionEnter()
+                    return
+                }
+                if !flags.contains(.shift) {
+                    onEnterSubmit?()
+                    return
+                }
+            }
+            if let onInterceptNavigationKey,
+               onInterceptNavigationKey(event.keyCode, flags) {
+                return
+            }
+            if event.keyCode == 53, let onEscapePressed {
+                onEscapePressed()
+                return
+            }
         }
         super.keyDown(with: event)
     }

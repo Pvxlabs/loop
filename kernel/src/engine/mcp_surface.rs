@@ -203,6 +203,26 @@ pub fn registry() -> Value {
                 },
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
             }),
+            json!({
+                "name": "loop_steer_task",
+                "description": "Promote a QUEUED continue_session follow-up turn to execute immediately by splicing it directly behind the active running turn and requesting a warm-TUI steer interrupt.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_ref": {
+                            "type": "string",
+                            "pattern": "^tsk_[a-f0-9]{24}$"
+                        },
+                        "approved": {
+                            "type": "boolean",
+                            "default": false
+                        }
+                    },
+                    "required": ["task_ref", "approved"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
+            }),
         ];
         for extra in extra_tools {
             let name = extra["name"].as_str().unwrap_or("");
@@ -278,6 +298,7 @@ fn default_tool_annotations(name: &str) -> Value {
     let destructive = matches!(
         name,
         "loop_cancel_task"
+            | "loop_steer_task"
             | "loop_memory_delete"
             | "loop_exec"
             | "loop_exec_stop"
@@ -287,6 +308,7 @@ fn default_tool_annotations(name: &str) -> Value {
         || matches!(
             name,
             "loop_cancel_task"
+                | "loop_steer_task"
                 | "loop_rename_task"
                 | "loop_exec_stop"
                 | "loop_memory_edit"
@@ -636,6 +658,7 @@ impl Surface {
             "loop_get_events" => self.events(arguments),
             "loop_wait_task" => self.wait(arguments),
             "loop_cancel_task" => self.cancel(arguments),
+            "loop_steer_task" => self.steer_task(arguments),
             "loop_rename_task" => self.rename_task(arguments),
             "loop_ask_user" => self.ask_user(arguments),
             "loop_send_input" => self.send_input(arguments),
@@ -736,6 +759,7 @@ impl Surface {
         let execution_mode = optional_str(arguments, "execution_mode")?;
         let tmux_tag = optional_str(arguments, "tmux_tag")?;
         let continue_session = optional_bool(arguments, "continue_session")?.unwrap_or(false);
+        let steer = optional_bool(arguments, "steer")?.unwrap_or(false);
         let capsule_id = optional_str(arguments, "capsule_id")?;
         let requested_read_only = optional_bool(arguments, "read_only")?.unwrap_or(false);
         let parent_is_read_only = parent_row
@@ -851,17 +875,36 @@ impl Surface {
         }
         let usage_workspace = task.source_workspace.as_deref().unwrap_or(&task.workspace);
         workspace_memory::record_task_usage(&self.store, usage_workspace, &task.prompt);
+        let steer_result = if steer && task.continue_session {
+            let outcome = self.store.promote_queued_to_steer(&task.task_ref)?;
+            if let Ok(Some(reloaded)) = self.store.get_task(&task.task_ref) {
+                task = reloaded;
+            }
+            Some(outcome)
+        } else {
+            None
+        };
         let (clean_model, clean_effort) = model::split_model_effort(task.model.as_deref());
         let parent = match task.parent_task_id.as_deref() {
             Some(reference) => self.store.get_task(reference)?,
             None => None,
         };
+        let parent_active =
+            task.continue_session && parent.as_ref().is_some_and(|p| !model::terminal(&p.state));
         let mut session = task.tmux_session.clone();
         let mut attach_ready = false;
         let mut session_reused = false;
-        let mut ensure_session = true;
         let task_read_only = tmux_runner::is_read_only_task(Some(&self.store), &task);
-        if let Some(current) = session.clone() {
+        if session.is_none() && parent_active {
+            // Queued behind an active parent turn: `claim()` inherits the
+            // parent's tmux session once the parent finishes.
+            session = parent.as_ref().and_then(|p| p.tmux_session.clone());
+            session_reused = session.is_some();
+            attach_ready = session
+                .as_deref()
+                .is_some_and(|s| self.tmux.inspect(s)["alive"] == true);
+        } else if let Some(current) = session.clone() {
+            let mut ensure_session = true;
             let parent_read_only = parent
                 .as_ref()
                 .is_some_and(|parent| tmux_runner::is_read_only_task(Some(&self.store), parent));
@@ -882,10 +925,11 @@ impl Surface {
                 let alive = inspection["alive"] == true
                     && inspection["pane_dead"] == false
                     && provider_live;
-                if alive {
-                    // The parent pane is still in its TUI: paste into it.
+                if alive || parent_active {
+                    // The parent pane is still in its TUI (or queued/starting): reuse it.
                     session_reused = true;
-                    attach_ready = true;
+                    attach_ready = inspection["alive"] == true;
+                    ensure_session = false;
                 } else {
                     // The parent session died; keep the follow-up on a fresh
                     // session and resume the native conversation from the
@@ -1003,6 +1047,8 @@ impl Surface {
                 task_read_only,
             ),
             "continue_session": task.continue_session,
+            "steered": steer_result.is_some(),
+            "steer_outcome": steer_result,
             "session_reused": session_reused,
             "tmux_session": session,
             "attach_command": session.as_deref().map(attach_command),
@@ -1599,9 +1645,10 @@ impl Surface {
             .ok_or_else(|| "TASK_NOT_FOUND".to_owned())?;
         let outcome = self.store.request_cancel(&task.task_ref)?;
         let execution = self.store.latest_execution(&task.task_ref)?;
+        let preserve_parent_pane = task.continue_session && task.state == model::TASK_QUEUED;
         let (cancel_requested, state) = match outcome {
             CancelOutcome::Cancelled => {
-                if let Some(session) = task.tmux_session.as_deref() {
+                if !preserve_parent_pane && let Some(session) = task.tmux_session.as_deref() {
                     self.tmux.kill(session);
                 }
                 (true, model::TASK_CANCELLED)
@@ -1618,6 +1665,14 @@ impl Surface {
             "attach_command": task.tmux_session.as_deref().map(attach_command),
             "attach_new_command": task.tmux_session.as_deref().map(attach_new_command),
         }))
+    }
+
+    fn steer_task(&self, arguments: &Value) -> Result<Value> {
+        let task_ref = required_str(arguments, "task_ref")?;
+        if arguments["approved"] != true {
+            return Err("APPROVAL_REQUIRED".into());
+        }
+        self.store.promote_queued_to_steer(task_ref)
     }
 
     fn rename_task(&self, arguments: &Value) -> Result<Value> {
@@ -2157,6 +2212,7 @@ fn is_known_tool(name: &str) -> bool {
             | "loop_get_events"
             | "loop_wait_task"
             | "loop_cancel_task"
+            | "loop_steer_task"
             | "loop_rename_task"
             | "loop_ask_user"
             | "loop_send_input"
@@ -4070,6 +4126,178 @@ esac
         assert_eq!(
             cruise_resp["result"]["structuredContent"]["run_status"]["lanes"]["lane_mode"],
             "hygiene"
+        );
+    }
+
+    #[test]
+    fn mid_flight_queue_and_steer_splice_inherit_session_and_cancel_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mid_flight_steer.sqlite3");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let surface = Surface::new(store.clone()).without_exec_socket();
+        let ws = dir.path().to_string_lossy().into_owned();
+
+        // 1. Launch root Turn 1 (`t1`) and transition it to RUNNING with a recorded native handle.
+        let t1 = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "agy",
+                    "model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "workspace": ws,
+                    "prompt": "实现第一阶段接口",
+                }),
+            )
+            .unwrap();
+        let t1_ref = t1["task_ref"].as_str().unwrap().to_owned();
+        let t1_tmux = t1["tmux_session"].as_str().unwrap().to_owned();
+        assert!(store.claim(&t1_ref, "exe_t1").unwrap());
+        store
+            .mark_tmux_running(
+                &t1_ref,
+                "exe_t1",
+                &t1_tmux,
+                Some("%1"),
+                Some(12345),
+                "conv-uuid-1111",
+            )
+            .unwrap();
+
+        // 2. Queue Turn 2 (`t2`) and Turn 3 (`t3`) in FIFO order while `t1` is RUNNING.
+        let t2 = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "agy",
+                    "model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "workspace": ws,
+                    "prompt": "补充第二阶段单测",
+                    "parent_task_id": t1_ref,
+                    "continue_session": true,
+                }),
+            )
+            .unwrap();
+        let t2_ref = t2["task_ref"].as_str().unwrap().to_owned();
+        assert_eq!(t2["state"], "QUEUED");
+        assert_eq!(t2["queue_reason"], "WAITING_PARENT_TURN");
+        assert_eq!(t2["parent_task_id"], t1_ref);
+        assert_eq!(t2["tmux_session"], t1_tmux);
+        assert!(!store.claim(&t2_ref, "exe_t2_early").unwrap());
+
+        let t3 = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "agy",
+                    "model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "workspace": ws,
+                    "prompt": "补充第三阶段文档",
+                    "parent_task_id": t1_ref,
+                    "continue_session": true,
+                }),
+            )
+            .unwrap();
+        let t3_ref = t3["task_ref"].as_str().unwrap().to_owned();
+        // Auto-chained behind `t2` in strict FIFO order (`t1 -> t2 -> t3`).
+        assert_eq!(t3["parent_task_id"], t2_ref);
+
+        // 3. Cancel middle queued item `t2`: `t3` bridges cleanly back to `t1` without killing `t1`'s tmux pane.
+        surface
+            .invoke(
+                "loop_cancel_task",
+                &json!({ "task_ref": t2_ref, "approved": true }),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_task(&t3_ref)
+                .unwrap()
+                .unwrap()
+                .parent_task_id
+                .as_deref(),
+            Some(t1_ref.as_str())
+        );
+
+        // 4. Submit an urgent steer turn (`t_steer`, `steer: true`): splices ahead of `t3` (`t1 -> t_steer -> t3`)
+        //    and flags `t1` with both `is_steer_requested` and `is_cancel_requested`.
+        let t_steer = surface
+            .invoke(
+                "loop_submit_task",
+                &json!({
+                    "provider": "agy",
+                    "model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "workspace": ws,
+                    "prompt": "先将端口改为 3005",
+                    "parent_task_id": t1_ref,
+                    "continue_session": true,
+                    "steer": true,
+                }),
+            )
+            .unwrap();
+        let steer_ref = t_steer["task_ref"].as_str().unwrap().to_owned();
+        assert_eq!(t_steer["steered"], true);
+        assert!(store.is_steer_requested(&t1_ref).unwrap());
+        assert!(store.is_cancel_requested(&t1_ref).unwrap());
+        assert_eq!(
+            store
+                .get_task(&steer_ref)
+                .unwrap()
+                .unwrap()
+                .parent_task_id
+                .as_deref(),
+            Some(t1_ref.as_str())
+        );
+        assert_eq!(
+            store
+                .get_task(&t3_ref)
+                .unwrap()
+                .unwrap()
+                .parent_task_id
+                .as_deref(),
+            Some(steer_ref.as_str())
+        );
+
+        // 5. Once `t1` settles to CANCELLED from the steer interrupt, `t_steer` claims immediately,
+        //    inheriting `t1`'s live `tmux_session` and `parent_session_id`, while `t3` waits for `t_steer`.
+        store
+            .finish(
+                &t1_ref,
+                "exe_t1",
+                crate::engine::store::Finish {
+                    state: model::TASK_CANCELLED,
+                    result_status: Some("CANCELLED".into()),
+                    result_text: None,
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+        assert!(!store.claim(&t3_ref, "exe_t3_early").unwrap());
+        assert!(store.claim(&steer_ref, "exe_steer").unwrap());
+        let claimed_steer = store.get_task(&steer_ref).unwrap().unwrap();
+        assert_eq!(
+            claimed_steer.tmux_session.as_deref(),
+            Some(t1_tmux.as_str())
+        );
+        assert_eq!(
+            claimed_steer.parent_session_id.as_deref(),
+            Some("conv-uuid-1111")
+        );
+
+        // 6. Hard operator Stop (`loop_cancel_task`) on running `t_steer` also cancels queued descendant `t3`.
+        surface
+            .invoke(
+                "loop_cancel_task",
+                &json!({ "task_ref": steer_ref, "approved": true }),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_task(&t3_ref).unwrap().unwrap().state,
+            model::TASK_CANCELLED
         );
     }
 }

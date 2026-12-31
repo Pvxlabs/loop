@@ -674,7 +674,7 @@ final class WorkspaceStore: ObservableObject {
             $0.taskRef == ref && (executionRef == nil || $0.executionRef == executionRef)
         }
         if let base = exact ?? tasks.first(where: { $0.taskRef == ref }) {
-            return store.conversationTurns(for: base).last ?? base
+            return store.threadTurnPartition(for: base).primaryTurn
         }
         var cursor: String? = ConversationTurnStore.shared.continueSession(for: ref) == false
             ? nil
@@ -682,7 +682,7 @@ final class WorkspaceStore: ObservableObject {
         var hops = 0
         while let parentRef = cursor, hops < 8 {
             if let parentBase = tasks.first(where: { $0.taskRef == parentRef }) {
-                return store.conversationTurns(for: parentBase).last ?? parentBase
+                return store.threadTurnPartition(for: parentBase).primaryTurn
             }
             cursor = ConversationTurnStore.shared.continueSession(for: parentRef) == false
                 ? nil

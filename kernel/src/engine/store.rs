@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   last_progress_at TEXT,
   completed_at    TEXT,
   cancel_requested_at TEXT,
+  steer_requested_at TEXT,
   error_code      TEXT,
   error_message   TEXT,
   result_status   TEXT,
@@ -392,7 +393,7 @@ const PROTECTED_MANAGED_EVENT_SQL: &str = "(kind LIKE 'task.%' OR kind LIKE 'exe
 /// Columns added after `engine-1`. `Store::open` replays these with
 /// `ALTER TABLE ... ADD COLUMN` inside an IMMEDIATE transaction so an existing
 /// database upgrades in place without a destructive migration.
-const ADDED_COLUMNS: [(&str, &str, &str); 21] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 22] = [
     ("tasks", "tmux_session", "TEXT"),
     ("tasks", "tmux_tag", "TEXT"),
     ("tasks", "execution_mode", "TEXT NOT NULL DEFAULT 'stdio'"),
@@ -420,6 +421,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 21] = [
     ("tasks", "source_workspace", "TEXT"),
     ("tasks", "worktree_path", "TEXT"),
     ("tasks", "worktree_branch", "TEXT"),
+    ("tasks", "steer_requested_at", "TEXT"),
     ("task_jobs", "io_read_bps", "REAL"),
     ("task_jobs", "io_write_bps", "REAL"),
     ("task_jobs", "disk_io_bps", "REAL"),
@@ -584,6 +586,7 @@ CREATE TABLE tasks_provider_pi (
   last_progress_at TEXT,
   completed_at    TEXT,
   cancel_requested_at TEXT,
+  steer_requested_at TEXT,
   error_code      TEXT,
   error_message   TEXT,
   result_status   TEXT,
@@ -610,7 +613,7 @@ INSERT INTO tasks_provider_pi (
   task_ref, workspace, project, title, host, provider, model, prompt,
   effective_prompt, state, stage, queue_reason, priority, retry_required,
   created_at, updated_at, started_at, last_progress_at, completed_at,
-  cancel_requested_at, error_code, error_message, result_status, result_text,
+  cancel_requested_at, steer_requested_at, error_code, error_message, result_status, result_text,
   parent_task_id, tmux_session, tmux_tag, execution_mode, continue_session,
   parent_session_id, pending_question, jobs_resume, pending_answer,
   capsule_id, capsule_name, callback_chat,
@@ -620,7 +623,7 @@ SELECT
   task_ref, workspace, project, title, host, provider, model, prompt,
   effective_prompt, state, stage, queue_reason, priority, retry_required,
   created_at, updated_at, started_at, last_progress_at, completed_at,
-  cancel_requested_at, error_code, error_message, result_status, result_text,
+  cancel_requested_at, steer_requested_at, error_code, error_message, result_status, result_text,
   parent_task_id, tmux_session, tmux_tag, execution_mode, continue_session,
   parent_session_id, pending_question, jobs_resume, pending_answer,
   capsule_id, capsule_name, callback_chat,
@@ -1144,7 +1147,14 @@ impl Store {
         if request.continue_session && execution_mode != model::MODE_TMUX {
             return Err("CONTINUE_SESSION_REQUIRES_TMUX".into());
         }
-        let parent = match request.parent_task_id.as_deref() {
+        let resolved_parent_task_id = match request.parent_task_id.as_deref() {
+            Some(reference) if request.continue_session => {
+                Some(self.resolve_continue_chain_tail(reference)?)
+            }
+            Some(reference) => Some(reference.to_owned()),
+            None => None,
+        };
+        let parent = match resolved_parent_task_id.as_deref() {
             Some(reference) => Some(
                 self.get_task(reference)?
                     .ok_or_else(|| "PARENT_TASK_NOT_FOUND".to_owned())?,
@@ -1176,9 +1186,6 @@ impl Store {
             let Some(parent) = parent.as_ref() else {
                 return Err("CONTINUE_SESSION_REQUIRES_PARENT".into());
             };
-            if !model::terminal(&parent.state) {
-                return Err("PARENT_TASK_NOT_TERMINAL".into());
-            }
             if parent.provider != request.provider {
                 return Err("PROVIDER_MISMATCH".into());
             }
@@ -1286,25 +1293,36 @@ impl Store {
                 injection.inlined_skill_ids,
             )
         };
+        let parent_active =
+            request.continue_session && parent.as_ref().is_some_and(|p| !model::terminal(&p.state));
         let parent_session_id = match (request.continue_session, parent.as_ref()) {
             (true, Some(parent)) => self.native_session_id(&parent.provider, &parent.task_ref)?,
             _ => None,
         };
         let task_ref = model::new_task_ref()?;
-        let reuse_session = parent
-            .as_ref()
-            .filter(|_| request.continue_session && tmux_tag.is_none())
-            .and_then(|parent| {
-                (parent.workspace == workspace)
-                    .then(|| parent.tmux_session.clone())
-                    .flatten()
-            });
-        let tmux_session = (execution_mode == model::MODE_TMUX)
-            .then(|| match reuse_session {
-                Some(session) => Ok(session),
-                None => tmux::session_name(&task_ref, tmux_tag.as_deref()),
+        // While an upstream turn in the same `continue_session` chain is still
+        // QUEUED or RUNNING, it owns the active `tasks_tmux_session` unique-index
+        // slot. Defer inheriting `tmux_session` (and refresh `parent_session_id`)
+        // until `claim()` runs after the parent turn settles.
+        let tmux_session = if execution_mode != model::MODE_TMUX {
+            None
+        } else if parent_active && tmux_tag.is_none() {
+            None
+        } else {
+            let reuse_session = parent
+                .as_ref()
+                .filter(|_| request.continue_session && tmux_tag.is_none())
+                .and_then(|parent| {
+                    (parent.workspace == workspace)
+                        .then(|| parent.tmux_session.clone())
+                        .flatten()
+                });
+            Some(match reuse_session {
+                Some(session) => session,
+                None => tmux::session_name(&task_ref, tmux_tag.as_deref())?,
             })
-            .transpose()?;
+        };
+        let initial_queue_reason = parent_active.then_some("WAITING_PARENT_TURN");
         let resolved_callback_chat = request
             .callback_chat
             .as_deref()
@@ -1332,7 +1350,7 @@ impl Store {
         let inserted = transaction.execute(
             &format!(
                 "INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?1,?2,?3,?4,?16,?5,?6,?7,?8,'QUEUED',\
-                 'SUBMITTED',NULL,0,0,?9,?9,NULL,?9,NULL,NULL,NULL,NULL,NULL,NULL,?10,?11,?12,?13,\
+                 'SUBMITTED',?24,0,0,?9,?9,NULL,?9,NULL,NULL,NULL,NULL,NULL,NULL,?10,?11,?12,?13,\
                  ?14,?15,NULL,?17,?18,?19,?20,?21,?22,?23)"
             ),
             params![
@@ -1345,7 +1363,7 @@ impl Store {
                 prompt,
                 effective_prompt,
                 now,
-                request.parent_task_id,
+                resolved_parent_task_id,
                 tmux_session,
                 tmux_tag,
                 execution_mode,
@@ -1359,6 +1377,7 @@ impl Store {
                 source_workspace,
                 worktree_path,
                 worktree_branch,
+                initial_queue_reason,
             ],
         );
         if let Err(error) = inserted {
@@ -1374,7 +1393,7 @@ impl Store {
             &json!({
                 "provider": request.provider,
                 "workspace": workspace,
-                "parent_task_id": request.parent_task_id,
+                "parent_task_id": resolved_parent_task_id,
                 "execution_mode": execution_mode,
                 "tmux_session": tmux_session,
                 "continue_session": request.continue_session,
@@ -1568,32 +1587,8 @@ impl Store {
         if let Some(external) = self.external_session(task_ref)? {
             return Ok(Some(external.session_identity));
         }
-        let (kinds, key): (&[&str], &str) = match provider {
-            "agy" => (&["provider.hook.session_start"], "conversation_id"),
-            _ => (
-                &["provider.tmux.resume", "provider.tmux.launch"],
-                "session_id",
-            ),
-        };
-        for kind in kinds {
-            if let Some(payload) = self.latest_event_payload(task_ref, kind)?
-                && let Some(value) = payload[key]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                && (provider != "agy" || !value.starts_with(tmux::SESSION_PREFIX))
-            {
-                return Ok(Some(value.to_owned()));
-            }
-        }
-        let Some(execution) = self.latest_execution(task_ref)? else {
-            return Ok(None);
-        };
-        let handle = execution
-            .provider_handle
-            .filter(|value| !value.trim().is_empty())
-            .filter(|value| !value.starts_with(tmux::SESSION_PREFIX));
-        Ok(handle)
+        let connection = self.lock()?;
+        native_session_id_in_conn(&connection, provider, task_ref)
     }
 
     /// SQL predicate restricting activity feed pagination to event kinds that
@@ -2611,15 +2606,201 @@ impl Store {
             .map_err(|_| "ENGINE_STORE_UNAVAILABLE".into())
     }
 
+    /// Follow any active (`QUEUED`/`RUNNING`) `continue_session` children from
+    /// `start_ref` so sequential mid-flight follow-ups form a linear FIFO chain.
+    pub fn resolve_continue_chain_tail(&self, start_ref: &str) -> Result<String> {
+        let connection = self.lock()?;
+        let exists: bool = db(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_ref = ?1)",
+            params![start_ref],
+            |row| row.get(0),
+        ))?;
+        if !exists {
+            return Err("PARENT_TASK_NOT_FOUND".into());
+        }
+        let mut current = start_ref.to_owned();
+        let mut visited = HashSet::new();
+        visited.insert(current.clone());
+        for _ in 0..32 {
+            let next: Option<String> = db(connection
+                .query_row(
+                    "SELECT task_ref FROM tasks \
+                     WHERE parent_task_id = ?1 AND continue_session <> 0 \
+                       AND state IN ('QUEUED','RUNNING') \
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![current],
+                    |row| row.get(0),
+                )
+                .optional())?;
+            match next {
+                Some(child) if visited.insert(child.clone()) => current = child,
+                _ => break,
+            }
+        }
+        Ok(current)
+    }
+
+    /// True when `task` is a `continue_session` follow-up whose parent turn has
+    /// not reached a terminal state yet.
+    pub fn parent_turn_blocking(&self, task: &TaskRow) -> Result<bool> {
+        if !task.continue_session {
+            return Ok(false);
+        }
+        let Some(parent_ref) = task.parent_task_id.as_deref() else {
+            return Ok(false);
+        };
+        let connection = self.lock()?;
+        let parent_state: Option<String> = db(connection
+            .query_row(
+                "SELECT state FROM tasks WHERE task_ref = ?1",
+                params![parent_ref],
+                |row| row.get(0),
+            )
+            .optional())?;
+        Ok(parent_state.is_some_and(|st| !model::terminal(&st)))
+    }
+
     /// Atomically move one QUEUED task to RUNNING and create its execution.
     pub fn claim(&self, task_ref: &str, execution_ref: &str) -> Result<bool> {
         let now = model::now();
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        type ClaimSeed = (
+            String,
+            String,
+            String,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let seed: Option<ClaimSeed> = db(transaction
+            .query_row(
+                "SELECT provider, workspace, execution_mode, continue_session <> 0, \
+                 parent_task_id, parent_session_id, tmux_session, tmux_tag \
+                 FROM tasks WHERE task_ref = ?1 AND state = 'QUEUED'",
+                params![task_ref],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .optional())?;
+        let Some((
+            provider,
+            workspace,
+            execution_mode,
+            continue_session,
+            parent_task_id,
+            existing_parent_session,
+            existing_tmux_session,
+            tmux_tag,
+        )) = seed
+        else {
+            db(transaction.rollback())?;
+            return Ok(false);
+        };
+
+        if continue_session && let Some(ref direct_parent) = parent_task_id {
+            let parent_state: Option<String> = db(transaction
+                .query_row(
+                    "SELECT state FROM tasks WHERE task_ref = ?1",
+                    params![direct_parent],
+                    |row| row.get(0),
+                )
+                .optional())?;
+            if parent_state
+                .as_deref()
+                .is_some_and(|st| !model::terminal(st))
+            {
+                db(transaction.rollback())?;
+                return Ok(false);
+            }
+        }
+
+        let mut resolved_parent_session = existing_parent_session
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut resolved_tmux_session = existing_tmux_session
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if continue_session
+            && (resolved_parent_session.is_none()
+                || (execution_mode == model::MODE_TMUX && resolved_tmux_session.is_none()))
+        {
+            let mut cursor = parent_task_id.clone();
+            let mut visited = HashSet::new();
+            for _ in 0..16 {
+                let Some(anc_ref) = cursor else { break };
+                if !visited.insert(anc_ref.clone()) {
+                    break;
+                }
+                if resolved_parent_session.is_none() {
+                    resolved_parent_session =
+                        native_session_id_in_conn(&transaction, &provider, &anc_ref)?;
+                }
+                let anc_row: Option<(String, Option<String>, Option<String>, bool)> =
+                    db(transaction
+                        .query_row(
+                            "SELECT workspace, tmux_session, parent_task_id, continue_session <> 0 \
+                             FROM tasks WHERE task_ref = ?1",
+                            params![anc_ref],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .optional())?;
+                let Some((anc_ws, anc_tmux, next_parent, anc_cont)) = anc_row else {
+                    break;
+                };
+                if execution_mode == model::MODE_TMUX
+                    && resolved_tmux_session.is_none()
+                    && tmux_tag.is_none()
+                    && anc_ws == workspace
+                    && let Some(candidate) = anc_tmux.filter(|s| !s.trim().is_empty())
+                {
+                    let busy_count: i64 = db(transaction.query_row(
+                        "SELECT COUNT(*) FROM tasks \
+                         WHERE tmux_session = ?1 \
+                           AND state NOT IN ('COMPLETED','FAILED','CANCELLED') \
+                           AND task_ref <> ?2",
+                        params![candidate, task_ref],
+                        |row| row.get(0),
+                    ))?;
+                    if busy_count == 0 {
+                        resolved_tmux_session = Some(candidate);
+                    }
+                }
+                if resolved_parent_session.is_some()
+                    && (execution_mode != model::MODE_TMUX || resolved_tmux_session.is_some())
+                {
+                    break;
+                }
+                cursor = if anc_cont { next_parent } else { None };
+            }
+        }
+        if execution_mode == model::MODE_TMUX && resolved_tmux_session.is_none() {
+            resolved_tmux_session = Some(tmux::session_name(task_ref, tmux_tag.as_deref())?);
+        }
+
         let changed = db(transaction.execute(
-            "UPDATE tasks SET state = 'RUNNING', stage = 'STARTING', updated_at = ?1, \
+            "UPDATE tasks SET state = 'RUNNING', stage = 'STARTING', queue_reason = NULL, \
+             parent_session_id = ?3, tmux_session = ?4, updated_at = ?1, \
              last_progress_at = ?1 WHERE task_ref = ?2 AND state = 'QUEUED'",
-            params![now, task_ref],
+            params![
+                now,
+                task_ref,
+                resolved_parent_session,
+                resolved_tmux_session
+            ],
         ))?;
         if changed == 0 {
             db(transaction.rollback())?;
@@ -3410,6 +3591,14 @@ impl Store {
         let retry = i64::from(finish_state == model::TASK_FAILED);
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let was_steered: bool = db(transaction
+            .query_row(
+                "SELECT steer_requested_at IS NOT NULL FROM tasks WHERE task_ref = ?1",
+                params![task_ref],
+                |row| row.get(0),
+            )
+            .optional())?
+        .unwrap_or(false);
         db(transaction.execute(
             "UPDATE executions SET state = ?1, completed_at = ?2, error_code = ?3 \
              WHERE execution_ref = ?4",
@@ -3419,6 +3608,7 @@ impl Store {
             "UPDATE tasks SET state = ?1, stage = ?1, completed_at = ?2, updated_at = ?2, \
              last_progress_at = ?2, result_status = ?3, result_text = ?4, error_code = ?5, \
              error_message = ?6, retry_required = ?7, queue_reason = NULL, \
+             pending_question = NULL, pending_answer = NULL, \
              cancel_requested_at = CASE WHEN ?1 = 'COMPLETED' THEN NULL ELSE cancel_requested_at END \
              WHERE task_ref = ?8",
             params![
@@ -3448,6 +3638,7 @@ impl Store {
                 "state": finish.state,
                 "result_status": finish.result_status,
                 "error_code": finish.error_code,
+                "steered": was_steered,
             }),
         )?;
         let _ = prune_managed_events_tx(&transaction, Some(task_ref), &managed_event_cutoff())?;
@@ -3468,7 +3659,9 @@ impl Store {
             finish.state,
             finish.result_text.as_deref(),
         );
-        crate::engine::callback_notify::spawn_task_callback(self, task_ref, finish_state);
+        if !(finish_state == model::TASK_CANCELLED && was_steered) {
+            crate::engine::callback_notify::spawn_task_callback(self, task_ref, finish_state);
+        }
         if finish.state == model::TASK_COMPLETED
             && let Some(result_text) = finish
                 .result_text
@@ -3845,6 +4038,144 @@ impl Store {
         Ok(matches!(value, Some(Some(_))))
     }
 
+    pub fn is_steer_requested(&self, task_ref: &str) -> Result<bool> {
+        let connection = self.lock()?;
+        let value: Option<Option<String>> = db(connection
+            .query_row(
+                "SELECT steer_requested_at FROM tasks WHERE task_ref = ?1",
+                params![task_ref],
+                |row| row.get(0),
+            )
+            .optional())?;
+        Ok(matches!(value, Some(Some(_))))
+    }
+
+    /// Promote a `QUEUED` follow-up turn (`queued_task_ref`) to steer immediately:
+    /// splices it directly behind the active `RUNNING` turn in its conversation
+    /// chain (ahead of any earlier queued follow-ups) and requests a warm-TUI
+    /// steer interrupt on that running turn.
+    pub fn promote_queued_to_steer(&self, queued_task_ref: &str) -> Result<Value> {
+        let now = model::now();
+        let mut waiting_jobs_parent: Option<String> = None;
+        let outcome = {
+            let mut connection = self.lock()?;
+            let transaction =
+                db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let target_row: Option<(String, Option<String>, bool)> = db(transaction
+                .query_row(
+                    "SELECT state, parent_task_id, continue_session <> 0 \
+                     FROM tasks WHERE task_ref = ?1",
+                    params![queued_task_ref],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional())?;
+            let Some((target_state, direct_parent, is_continue)) = target_row else {
+                db(transaction.rollback())?;
+                return Err("TASK_NOT_FOUND".into());
+            };
+            if target_state != model::TASK_QUEUED || !is_continue {
+                db(transaction.commit())?;
+                return Ok(json!({
+                    "task_ref": queued_task_ref,
+                    "promoted": false,
+                    "state": target_state,
+                    "interrupted_task_ref": Value::Null,
+                }));
+            }
+
+            let mut running_ancestor: Option<(String, String)> = None;
+            let mut cursor = direct_parent.clone();
+            let mut visited = HashSet::new();
+            visited.insert(queued_task_ref.to_owned());
+            for _ in 0..32 {
+                let Some(anc_ref) = cursor else { break };
+                if !visited.insert(anc_ref.clone()) {
+                    break;
+                }
+                let anc: Option<(String, String, Option<String>, bool)> = db(transaction
+                    .query_row(
+                        "SELECT state, stage, parent_task_id, continue_session <> 0 \
+                         FROM tasks WHERE task_ref = ?1",
+                        params![anc_ref],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional())?;
+                let Some((anc_state, anc_stage, next_parent, anc_cont)) = anc else {
+                    break;
+                };
+                if anc_state == model::TASK_RUNNING {
+                    running_ancestor = Some((anc_ref, anc_stage));
+                    break;
+                }
+                if model::terminal(&anc_state) {
+                    break;
+                }
+                cursor = if anc_cont { next_parent } else { None };
+            }
+
+            let mut interrupted_ref: Option<String> = None;
+            if let Some((ref running_ref, ref running_stage)) = running_ancestor {
+                if direct_parent.as_deref() != Some(running_ref.as_str()) {
+                    // Splice `queued_task_ref` directly after `running_ref`:
+                    // 1) bridge `queued_task_ref`'s own queued children to its old parent,
+                    // 2) shift `running_ref`'s previous direct queued child behind `queued_task_ref`,
+                    // 3) attach `queued_task_ref` directly to `running_ref`.
+                    db(transaction.execute(
+                        "UPDATE tasks SET parent_task_id = ?1, updated_at = ?2 \
+                         WHERE parent_task_id = ?3 AND state = 'QUEUED' \
+                           AND continue_session <> 0",
+                        params![direct_parent, now, queued_task_ref],
+                    ))?;
+                    db(transaction.execute(
+                        "UPDATE tasks SET parent_task_id = ?1, updated_at = ?2 \
+                         WHERE parent_task_id = ?3 AND task_ref <> ?1 \
+                           AND state = 'QUEUED' AND continue_session <> 0",
+                        params![queued_task_ref, now, running_ref],
+                    ))?;
+                    db(transaction.execute(
+                        "UPDATE tasks SET parent_task_id = ?1, updated_at = ?2 \
+                         WHERE task_ref = ?3 AND state = 'QUEUED'",
+                        params![running_ref, now, queued_task_ref],
+                    ))?;
+                }
+                db(transaction.execute(
+                    "UPDATE tasks SET steer_requested_at = COALESCE(steer_requested_at, ?1), \
+                     cancel_requested_at = COALESCE(cancel_requested_at, ?1), \
+                     updated_at = ?1 WHERE task_ref = ?2 AND state = 'RUNNING'",
+                    params![now, running_ref],
+                ))?;
+                insert_event(
+                    &transaction,
+                    running_ref,
+                    None,
+                    "provider.tmux.cancel_requested",
+                    "exact",
+                    Some(&now),
+                    &json!({
+                        "source": "steer",
+                        "reason": "steer",
+                        "by_task_ref": queued_task_ref,
+                    }),
+                )?;
+                if running_stage == model::STAGE_WAITING_JOBS {
+                    waiting_jobs_parent = Some(running_ref.clone());
+                }
+                interrupted_ref = Some(running_ref.clone());
+            }
+            db(transaction.commit())?;
+            json!({
+                "task_ref": queued_task_ref,
+                "promoted": true,
+                "state": model::TASK_QUEUED,
+                "interrupted_task_ref": interrupted_ref,
+            })
+        };
+        if let Some(ref waiting_ref) = waiting_jobs_parent {
+            let _ = self.request_cancel(waiting_ref);
+        }
+        Ok(outcome)
+    }
+
     pub fn timestamp_older_than_secs(&self, iso_ts: &str, min_age_secs: i64) -> bool {
         let now_str = model::now();
         if let Some(age) = model::seconds_between(iso_ts, &now_str) {
@@ -3898,14 +4229,15 @@ impl Store {
         let now = model::now();
         let mut connection = self.lock()?;
         let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let row: Option<(String, String)> = db(transaction
+        let row: Option<(String, String, Option<String>, bool)> = db(transaction
             .query_row(
-                "SELECT state, stage FROM tasks WHERE task_ref = ?1",
+                "SELECT state, stage, parent_task_id, steer_requested_at IS NOT NULL \
+                 FROM tasks WHERE task_ref = ?1",
                 params![task_ref],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional())?;
-        let Some((state, stage)) = row else {
+        let Some((state, stage, parent_task_id, is_steered)) = row else {
             db(transaction.rollback())?;
             return Err("TASK_NOT_FOUND".into());
         };
@@ -3914,6 +4246,13 @@ impl Store {
             return Ok(CancelOutcome::Terminal);
         }
         if state == model::TASK_QUEUED {
+            // Preserve any downstream queued follow-ups in the conversation chain
+            // by bridging them directly to this cancelled turn's parent.
+            db(transaction.execute(
+                "UPDATE tasks SET parent_task_id = ?1, updated_at = ?2 \
+                 WHERE parent_task_id = ?3 AND state = 'QUEUED' AND continue_session <> 0",
+                params![parent_task_id, now, task_ref],
+            ))?;
             db(transaction.execute(
                 "UPDATE tasks SET state = 'CANCELLED', stage = 'CANCELLED', \
                  cancel_requested_at = COALESCE(cancel_requested_at, ?1), completed_at = ?1, \
@@ -3975,6 +4314,9 @@ impl Store {
                 rows.collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
             };
+            if !is_steered {
+                cancel_queued_continue_descendants_in_tx(&transaction, task_ref, &now)?;
+            }
             db(transaction.execute(
                 "UPDATE tasks SET cancel_requested_at = COALESCE(cancel_requested_at, ?1), \
                  updated_at = ?1 WHERE task_ref = ?2 AND state = 'RUNNING'",
@@ -4151,6 +4493,9 @@ impl Store {
                 return Ok(CancelOutcome::Cancelled);
             }
             return Ok(CancelOutcome::Requested);
+        }
+        if !is_steered {
+            cancel_queued_continue_descendants_in_tx(&transaction, task_ref, &now)?;
         }
         db(transaction.execute(
             "UPDATE tasks SET cancel_requested_at = COALESCE(cancel_requested_at, ?1), \
@@ -6254,6 +6599,102 @@ fn resolve_active_turn_in_tx(
         )
         .optional())?;
     Ok(Some((active_task_ref, latest_exec)))
+}
+
+fn native_session_id_in_conn(
+    connection: &Connection,
+    provider: &str,
+    task_ref: &str,
+) -> Result<Option<String>> {
+    let external_id: Option<String> = db(connection
+        .query_row(
+            "SELECT session_identity FROM external_sessions WHERE task_ref = ?1",
+            params![task_ref],
+            |row| row.get(0),
+        )
+        .optional())?;
+    if let Some(id) = external_id.filter(|s| !s.trim().is_empty()) {
+        return Ok(Some(id));
+    }
+    let (kinds, key): (&[&str], &str) = match provider {
+        "agy" => (&["provider.hook.session_start"], "conversation_id"),
+        _ => (
+            &["provider.tmux.resume", "provider.tmux.launch"],
+            "session_id",
+        ),
+    };
+    for kind in kinds {
+        let payload_raw: Option<String> = db(connection
+            .query_row(
+                "SELECT payload FROM events WHERE task_ref = ?1 AND kind = ?2 \
+                 ORDER BY seq DESC LIMIT 1",
+                params![task_ref, kind],
+                |row| row.get(0),
+            )
+            .optional())?;
+        if let Some(payload) = payload_raw.and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            && let Some(value) = payload[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            && (provider != "agy" || !value.starts_with(tmux::SESSION_PREFIX))
+        {
+            return Ok(Some(value.to_owned()));
+        }
+    }
+    let handle: Option<Option<String>> = db(connection
+        .query_row(
+            "SELECT provider_handle FROM executions WHERE task_ref = ?1 \
+             ORDER BY attempt DESC LIMIT 1",
+            params![task_ref],
+            |row| row.get(0),
+        )
+        .optional())?;
+    Ok(handle
+        .flatten()
+        .filter(|value| !value.trim().is_empty())
+        .filter(|value| !value.starts_with(tmux::SESSION_PREFIX)))
+}
+
+fn cancel_queued_continue_descendants_in_tx(
+    connection: &Connection,
+    root_task_ref: &str,
+    now: &str,
+) -> Result<Vec<String>> {
+    let queued_refs: Vec<String> = {
+        let mut stmt = db(connection.prepare(
+            "WITH RECURSIVE descendants(task_ref, depth) AS ( \
+               SELECT task_ref, 1 FROM tasks \
+               WHERE parent_task_id = ?1 AND continue_session <> 0 AND state = 'QUEUED' \
+               UNION ALL \
+               SELECT t.task_ref, d.depth + 1 FROM tasks t \
+               JOIN descendants d ON t.parent_task_id = d.task_ref \
+               WHERE d.depth < 32 AND t.continue_session <> 0 AND t.state = 'QUEUED' \
+             ) SELECT DISTINCT task_ref FROM descendants",
+        ))?;
+        let rows = db(stmt.query_map(params![root_task_ref], |row| row.get::<_, String>(0)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| "ENGINE_STORE_UNAVAILABLE".to_string())?
+    };
+    for q_ref in &queued_refs {
+        db(connection.execute(
+            "UPDATE tasks SET state = 'CANCELLED', stage = 'CANCELLED', \
+             cancel_requested_at = COALESCE(cancel_requested_at, ?1), completed_at = ?1, \
+             updated_at = ?1, last_progress_at = ?1, result_status = 'CANCELLED', \
+             queue_reason = NULL WHERE task_ref = ?2 AND state = 'QUEUED'",
+            params![now, q_ref],
+        ))?;
+        insert_event(
+            connection,
+            q_ref,
+            None,
+            "task.cancelled",
+            "exact",
+            Some(now),
+            &json!({"reason": "PARENT_CANCELLED", "cancelled_parent_task_ref": root_task_ref}),
+        )?;
+    }
+    Ok(queued_refs)
 }
 
 fn locate_agy_sink_in_tx(
