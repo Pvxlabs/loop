@@ -566,14 +566,17 @@ final class WorkspaceStore: ObservableObject {
         reconcileSidebarForLayout()
     }
 
-    /// Reorders `id` to `targetIndex` in-place during Chrome-style horizontal tab dragging.
+    /// Reorders `id` to `targetIndex` atomically in a single `@Published` assignment
+    /// so observers never see an intermediate array with the dragged tab temporarily removed.
     func moveTab(id: UUID, toIndex targetIndex: Int) {
         guard tabs.count > 1,
               let fromIndex = tabs.firstIndex(where: { $0.id == id }) else { return }
         let clamped = Swift.max(0, Swift.min(tabs.count - 1, targetIndex))
         guard fromIndex != clamped else { return }
-        let moved = tabs.remove(at: fromIndex)
-        tabs.insert(moved, at: clamped)
+        var reordered = tabs
+        let moved = reordered.remove(at: fromIndex)
+        reordered.insert(moved, at: clamped)
+        tabs = reordered
     }
 
     func newTab() {

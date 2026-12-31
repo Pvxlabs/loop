@@ -533,7 +533,7 @@ final class StripTabDragNSView: NSView {
     // Active interaction state
     private var pressingCloseTabID: UUID?
     private var draggedTabID: UUID?
-    private var dragStartWindowX: CGFloat = 0
+    private var dragStartLocalX: CGFloat = 0
     private var dragInitialSlot: Int = 0
     private var dragCurrentSlot: Int = 0
     private var hasExceededThreshold = false
@@ -547,7 +547,10 @@ final class StripTabDragNSView: NSView {
             let wasDragging = hasExceededThreshold
             draggedTabID = nil
             hasExceededThreshold = false
-            if wasDragging { onDragEnded?() }
+            if wasDragging {
+                let endCallback = onDragEnded
+                DispatchQueue.main.async { endCallback?() }
+            }
         }
     }
 
@@ -651,7 +654,7 @@ final class StripTabDragNSView: NSView {
             onSelectTab?(hit.tab.id)
         }
         draggedTabID = hit.tab.id
-        dragStartWindowX = event.locationInWindow.x
+        dragStartLocalX = convert(event.locationInWindow, from: nil).x
         dragInitialSlot = hit.index
         dragCurrentSlot = hit.index
         hasExceededThreshold = false
@@ -680,7 +683,8 @@ final class StripTabDragNSView: NSView {
         guard let tabID = draggedTabID else { return }
         guard tabs.count > 1 else { return }
 
-        let rawDX = event.locationInWindow.x - dragStartWindowX
+        let currentLocalX = convert(event.locationInWindow, from: nil).x
+        let rawDX = currentLocalX - dragStartLocalX
         if !hasExceededThreshold {
             guard abs(rawDX) >= WorkspaceTabStrip.dragActivationThreshold else { return }
             hasExceededThreshold = true

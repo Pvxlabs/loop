@@ -24,9 +24,13 @@ struct FullSizeContentConfigurator: NSViewRepresentable {
         if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
         // Ensure no empty NSToolbar intercepts hit-testing or hides our left header buttons.
         if window.toolbar != nil { window.toolbar = nil }
-        // The header starts native window dragging explicitly. Background dragging makes AppKit
-        // traverse the animated SwiftUI content to rebuild drag regions every frame.
+        // Disable both background dragging and automatic WindowServer titlebar CGSDragRegions
+        // (`isMovable = false` at rest). Otherwise macOS WindowServer intercepts drags across the
+        // entire top 32-44pt titlebar band in the OS compositor before `StripTabDragNSView` inside
+        // `NSHostingView` ever receives `mouseDragged`. Blank header areas explicitly opt into
+        // native WindowServer dragging on demand via `WindowDragGate.beginExplicitDrag`.
         if window.isMovableByWindowBackground { window.isMovableByWindowBackground = false }
+        if !WindowDragGate.isDragging(window), window.isMovable { window.isMovable = false }
 
         // macOS owns fullscreen chrome (and its reveal animation). Restore our header
         // geometry once the window returns to its regular content surface.
@@ -56,7 +60,82 @@ struct FullSizeContentConfigurator: NSViewRepresentable {
     }
 }
 
-/// Only the empty header starts a drag, without making animated content draggable.
+/// Coordinates on-demand native WindowServer dragging strictly for blank header regions
+/// while keeping `window.isMovable == false` at rest so tabs and header controls never
+/// trigger server-side titlebar window movement.
+@MainActor
+enum WindowDragGate {
+    private static var activeWindows: Set<ObjectIdentifier> = []
+    private static var releaseTimer: DispatchSourceTimer?
+    private static var mouseUpMonitor: Any?
+
+    static func isDragging(_ window: NSWindow) -> Bool {
+        activeWindows.contains(ObjectIdentifier(window))
+    }
+
+    static func beginExplicitDrag(on window: NSWindow, with event: NSEvent) {
+        activeWindows.insert(ObjectIdentifier(window))
+        if !window.isMovable {
+            window.isMovable = true
+        }
+        installReleaseWatchersIfNeeded()
+        window.performDrag(with: event)
+    }
+
+    static func cancelExplicitDrag(on window: NSWindow) {
+        activeWindows.remove(ObjectIdentifier(window))
+        if activeWindows.isEmpty {
+            teardownWatchersAndLockWindows()
+        } else if !window.styleMask.contains(.fullScreen), window.isMovable {
+            window.isMovable = false
+        }
+    }
+
+    private static func installReleaseWatchersIfNeeded() {
+        if mouseUpMonitor == nil {
+            mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp]) { event in
+                Task { @MainActor in
+                    if (NSEvent.pressedMouseButtons & 1) == 0 {
+                        teardownWatchersAndLockWindows()
+                    }
+                }
+                return event
+            }
+        }
+        if releaseTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(40))
+            timer.setEventHandler {
+                MainActor.assumeIsolated {
+                    if (NSEvent.pressedMouseButtons & 1) == 0 {
+                        teardownWatchersAndLockWindows()
+                    }
+                }
+            }
+            releaseTimer = timer
+            timer.resume()
+        }
+    }
+
+    private static func teardownWatchersAndLockWindows() {
+        activeWindows.removeAll()
+        if let monitor = mouseUpMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseUpMonitor = nil
+        }
+        releaseTimer?.cancel()
+        releaseTimer = nil
+        for window in NSApp.windows where !window.styleMask.contains(.fullScreen) {
+            if window.styleMask.contains(.fullSizeContentView),
+               window.titleVisibility == .hidden,
+               window.isMovable {
+                window.isMovable = false
+            }
+        }
+    }
+}
+
+/// Only the empty header starts a drag, without making animated content or tabs draggable.
 struct WindowDragRegion: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { DragView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
@@ -69,10 +148,12 @@ struct WindowDragRegion: NSViewRepresentable {
         override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) {
-            if event.clickCount == 2 {
-                window?.performZoom(nil)
+            guard let window else { return }
+            if event.clickCount >= 2 {
+                WindowDragGate.cancelExplicitDrag(on: window)
+                window.performZoom(nil)
             } else {
-                window?.performDrag(with: event)
+                WindowDragGate.beginExplicitDrag(on: window, with: event)
             }
         }
     }

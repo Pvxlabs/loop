@@ -268,17 +268,28 @@ final class WindowChromeTests: XCTestCase {
             accuracy: 0.001
         )
 
-        // 5. Mounted 44pt header AppKit hit-testing: tab pixels hit StripTabDragNSView, while the 9pt
-        //    top band above tabs and empty space right of tabs hit WindowDragRegion instead.
+        // 5. Mounted 44pt header AppKit + WindowServer CGSDragRegion verification:
+        //    - `window.isMovable` must be `false` at rest so WindowServer's `_lastDragRegionData`
+        //      is the empty 12-byte sentinel and NEVER hijacks tab drags in the OS compositor.
+        //    - Tab pixels hit `StripTabDragNSView` (even through `NSThemeFrame.hitTest`), while
+        //      the 9pt top band above tabs and empty space right of tabs hit `WindowDragRegion`.
+        //    - Real `window.sendEvent` mouse-down -> mouse-drag -> mouse-up reorders tabs live
+        //      without moving `window.frame.origin`.
+        workspace.moveTab(id: t0, toIndex: 0)
+        workspace.moveTab(id: t1, toIndex: 1)
+        workspace.moveTab(id: t2, toIndex: 2)
+        XCTAssertEqual(workspace.tabs.map(\.id), [t0, t1, t2])
+
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 44),
-            styleMask: [.titled, .resizable],
+            contentRect: NSRect(x: 160, y: 160, width: 1000, height: 44),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.isReleasedWhenClosed = false
         defer { window.close() }
         FullSizeContentConfigurator.configure(window)
+        XCTAssertFalse(window.isMovable, "Window must disable automatic WindowServer titlebar drag at rest")
 
         let layout = WorkspaceTabStrip.computeLayout(tabCount: workspace.tabs.count, availableWidth: 960)
         let headerBar = HStack(spacing: 0) {
@@ -294,26 +305,109 @@ final class WindowChromeTests: XCTestCase {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: 1000, height: 44)
+        .ignoresSafeArea()
         .background(WindowDragRegion())
 
         let host = NSHostingView(rootView: headerBar)
         window.contentView = host
-        window.orderFront(nil)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        window.makeKeyAndOrderFront(nil)
+        FullSizeContentConfigurator.configure(window)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
         host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        _ = window.perform(NSSelectorFromString("_resetDragMarginsIfNeeded"))
 
-        // Non-flipped NSWindow coordinates: y=18 is inside the bottom 35pt tab row; y=40 is inside the top 9pt blank band.
-        let tabHit = host.hitTest(NSPoint(x: 300, y: 18))
+        if let regionData = window.value(forKey: "_lastDragRegionData") as? Data {
+            XCTAssertEqual(
+                regionData.count,
+                12,
+                "WindowServer CGSDragRegion must be empty at rest so compositor never moves window on tab drag"
+            )
+        }
+
+        let themeFrame = window.contentView?.superview ?? host
+        let winH = window.frame.height
+        // Non-flipped NSWindow coordinates relative to top edge (`winH`):
+        // `winH - 22` is inside the 35pt tab row (`top + 9 .. top + 44`);
+        // `winH - 4` is inside the 9pt blank strip above tabs (`top + 0 .. top + 9`).
+        let tabY = winH - 22
+        let topBandY = winH - 4
+
+        let tabHit = themeFrame.hitTest(themeFrame.convert(NSPoint(x: 300, y: tabY), from: nil))
         XCTAssertTrue(tabHit is StripTabDragNSView, "Clicking/dragging a tab must hit StripTabDragNSView, got \(String(describing: tabHit))")
         XCTAssertEqual(tabHit?.mouseDownCanMoveWindow, false)
 
-        let topBandHit = host.hitTest(NSPoint(x: 300, y: 40))
+        let topBandHit = themeFrame.hitTest(themeFrame.convert(NSPoint(x: 300, y: topBandY), from: nil))
         XCTAssertNotNil(topBandHit)
         XCTAssertFalse(topBandHit is StripTabDragNSView, "9pt blank strip above tabs must belong to WindowDragRegion")
 
-        let rightBlankHit = host.hitTest(NSPoint(x: 780, y: 18))
+        let rightBlankHit = themeFrame.hitTest(themeFrame.convert(NSPoint(x: 780, y: tabY), from: nil))
         XCTAssertNotNil(rightBlankHit)
         XCTAssertFalse(rightBlankHit is StripTabDragNSView, "Blank header area right of tabs must belong to WindowDragRegion")
+
+        // Start with Tab 0 selected so mouseDown on Tab 2 proves immediate tab activation too.
+        workspace.selectTab(t0)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(workspace.activeTabID, t0)
+
+        // Live NSWindow.sendEvent drag sequence on Tab 2 (x = 500 -> 360 -> 140) reorders [t0, t1, t2] -> [t2, t0, t1].
+        let initialOrigin = window.frame.origin
+        func makeMouseEvent(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat, time: TimeInterval) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type,
+                location: NSPoint(x: x, y: y),
+                modifierFlags: [],
+                timestamp: time,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 77,
+                clickCount: 1,
+                pressure: type == .leftMouseUp ? 0 : 1
+            )!
+        }
+        window.sendEvent(makeMouseEvent(.leftMouseDown, x: 500, y: tabY, time: 1.0))
+        XCTAssertEqual(workspace.activeTabID, t2, "Clicking Tab 2 must immediately activate Tab 2")
+        window.sendEvent(makeMouseEvent(.leftMouseDragged, x: 360, y: tabY, time: 1.016))
+        XCTAssertEqual(workspace.tabs.map(\.id), [t0, t2, t1])
+        window.sendEvent(makeMouseEvent(.leftMouseDragged, x: 140, y: tabY, time: 1.032))
+        XCTAssertEqual(workspace.tabs.map(\.id), [t2, t0, t1])
+        window.sendEvent(makeMouseEvent(.leftMouseUp, x: 140, y: tabY, time: 1.048))
+        XCTAssertEqual(window.frame.origin, initialOrigin, "Tab drag must never move the NSWindow")
+        XCTAssertFalse(window.isMovable)
+
+        // 6. Full MonitorRootView (1440x900) end-to-end verification: verify real app shell hit-testing
+        //    on tabs (x = 248 + tabOffset) vs 9pt top blank strip vs right blank header area.
+        let fullWindow = makeWindow()
+        defer { fullWindow.close() }
+        let dispatch = DispatchStore()
+        let supervisor = SupervisorStore()
+        let webPreview = WebPreviewStore()
+        let fullRoot = MonitorRootView(store: store)
+            .environmentObject(dispatch)
+            .environmentObject(supervisor)
+            .environmentObject(webPreview)
+        let fullHost = NSHostingView(rootView: fullRoot)
+        fullWindow.contentView = fullHost
+        fullWindow.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        fullHost.layoutSubtreeIfNeeded()
+        fullWindow.displayIfNeeded()
+        _ = fullWindow.perform(NSSelectorFromString("_resetDragMarginsIfNeeded"))
+
+        XCTAssertFalse(fullWindow.isMovable, "Real MonitorRootView window must keep isMovable == false at rest")
+        if let fullRegionData = fullWindow.value(forKey: "_lastDragRegionData") as? Data {
+            XCTAssertEqual(fullRegionData.count, 12, "Real MonitorRootView window must have empty server-side CGSDragRegion")
+        }
+        let fullTF = fullWindow.contentView?.superview ?? fullHost
+        let fullH = fullWindow.frame.height
+        // Pinned sidebar width = 248pt; first tab spans x = 248 .. 458 at y = fullH - 22.
+        let realTabHit = fullTF.hitTest(fullTF.convert(NSPoint(x: 340, y: fullH - 22), from: nil))
+        XCTAssertTrue(realTabHit is StripTabDragNSView, "Real MonitorRootView tab must hit StripTabDragNSView, got \(String(describing: realTabHit))")
+        let realTopBlankHit = fullTF.hitTest(fullTF.convert(NSPoint(x: 340, y: fullH - 4), from: nil))
+        XCTAssertFalse(realTopBlankHit is StripTabDragNSView, "Real MonitorRootView 9pt strip above tab must hit WindowDragRegion")
+        let realRightBlankHit = fullTF.hitTest(fullTF.convert(NSPoint(x: 900, y: fullH - 22), from: nil))
+        XCTAssertFalse(realRightBlankHit is StripTabDragNSView, "Real MonitorRootView empty header right of tab must hit WindowDragRegion")
     }
 
     @MainActor
