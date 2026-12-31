@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import Loop
 
@@ -427,5 +429,159 @@ final class WebPreviewTests: XCTestCase {
         // Matching binding resets cleanly back to default auto
         dispatch.resetNewTaskSubmissionBinding(matching: secondBinding)
         XCTAssertEqual(dispatch.currentNewTaskSubmissionBinding(), .defaultAuto)
+    }
+
+    @MainActor
+    func testSwappedLeftWebPreviewTogglesRoutesAndNeverDuplicates() {
+        let suiteName = "loop.tests.webpreview.swap.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let workspace = WorkspaceStore(defaults: defaults)
+        workspace.toggleWebPreview()
+        XCTAssertEqual(workspace.activeTab.left.target, .newChat)
+        XCTAssertEqual(workspace.activeTab.right?.target, .webPreview)
+
+        // Swap `.webPreview` to the left pane
+        workspace.swapPanes()
+        XCTAssertEqual(workspace.activeTab.left.target, .webPreview)
+        XCTAssertEqual(workspace.activeTab.right?.target, .newChat)
+        XCTAssertTrue(workspace.activeTabHasWebPreview)
+        XCTAssertEqual(workspace.activeTab.focusedSide, .left)
+
+        // Navigating to a non-preview target while left `.webPreview` is focused routes to the right pane
+        workspace.openMemory(placement: .currentPane)
+        XCTAssertEqual(workspace.activeTab.left.target, .webPreview)
+        XCTAssertEqual(workspace.activeTab.right?.target, .memory)
+        XCTAssertEqual(workspace.activeTab.focusedSide, .right)
+
+        // Calling openWebPreview in either placement focuses existing left preview instead of duplicating
+        workspace.openWebPreview(placement: .rightSplit)
+        XCTAssertEqual(workspace.activeTab.left.target, .webPreview)
+        XCTAssertEqual(workspace.activeTab.right?.target, .memory)
+        XCTAssertEqual(workspace.activeTab.focusedSide, .left)
+
+        // Toggling web preview off while `.webPreview` sits on the left promotes the right pane cleanly
+        workspace.toggleWebPreview()
+        XCTAssertFalse(workspace.activeTabHasSplit)
+        XCTAssertFalse(workspace.activeTabHasWebPreview)
+        XCTAssertEqual(workspace.activeTab.left.target, .memory)
+
+        // Even if `.webPreview` was left as the sole pane, toggling off resets cleanly to `.newChat`
+        workspace.toggleWebPreview()
+        workspace.swapPanes()
+        workspace.closeSplit(side: .right)
+        XCTAssertFalse(workspace.activeTabHasSplit)
+        XCTAssertEqual(workspace.activeTab.left.target, .webPreview)
+        workspace.toggleWebPreview()
+        XCTAssertFalse(workspace.activeTabHasWebPreview)
+        XCTAssertEqual(workspace.activeTab.left.target, .newChat)
+    }
+
+    @MainActor
+    func testLiveWorkspaceCanvasSwapPanesAndTabSwitchKeepWKWebViewMountedInWindow() throws {
+        _ = NSApplication.shared
+        let suiteName = "loop.tests.webpreview.host.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let htmlURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-web-preview-swap-\(UUID().uuidString).html")
+        try "<!doctype html><html><body style='background:#111;color:#fff'>Swap OK</body></html>"
+            .write(to: htmlURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: htmlURL) }
+
+        let monitor = MonitorStore()
+        let workspace = WorkspaceStore(defaults: defaults)
+        let dispatch = DispatchStore(defaults: defaults)
+        let supervisor = SupervisorStore()
+        let webPreview = WebPreviewStore()
+
+        workspace.toggleWebPreview()
+        webPreview.navigate(to: htmlURL.absoluteString)
+        let browserTabID = webPreview.activeTabID
+        let webView = webPreview.webView(for: browserTabID)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 760),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let root = WorkspaceCanvasView(store: monitor, workspace: workspace)
+            .environmentObject(dispatch)
+            .environmentObject(supervisor)
+            .environmentObject(webPreview)
+        let hosting = NSHostingView(rootView: root)
+        window.contentView = hosting
+        window.orderFront(nil)
+
+        func pumpLayout() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            hosting.layoutSubtreeIfNeeded()
+        }
+
+        pumpLayout()
+        XCTAssertTrue(webView.window === window, "Initial right split must mount WKWebView in window")
+        XCTAssertFalse(webView.isHiddenOrHasHiddenAncestor)
+        XCTAssertGreaterThan(webView.frame.width, 300)
+        XCTAssertGreaterThan(webView.frame.height, 300)
+
+        // Repeatedly swap panes (Right -> Left -> Right -> Left -> Right)
+        for step in 1...4 {
+            workspace.swapPanes()
+            pumpLayout()
+            XCTAssertTrue(webView.window === window, "Swap #\(step) must never detach WKWebView from window")
+            XCTAssertNotNil(webView.superview, "Swap #\(step) must preserve live superview")
+            XCTAssertFalse(webView.isHiddenOrHasHiddenAncestor)
+            XCTAssertGreaterThan(webView.frame.width, 300, "Swap #\(step) must maintain non-zero width")
+            XCTAssertGreaterThan(webView.frame.height, 300, "Swap #\(step) must maintain non-zero height")
+        }
+
+        // Viewport preset switches must keep the exact same mounted WKWebView live in window
+        webPreview.setViewportPreset(.mobile)
+        pumpLayout()
+        XCTAssertTrue(webView.window === window)
+        XCTAssertEqual(webView.frame.width, 390, accuracy: 1.0)
+
+        webPreview.setViewportPreset(.responsive)
+        pumpLayout()
+        XCTAssertTrue(webView.window === window)
+        XCTAssertGreaterThan(webView.frame.width, 500)
+
+        // Opening a second workspace tab with web preview and switching back must re-attach cleanly
+        let firstWorkspaceTabID = workspace.activeTabID
+        workspace.newTab()
+        pumpLayout()
+        workspace.toggleWebPreview()
+        pumpLayout()
+        XCTAssertTrue(webView.window === window, "Second workspace tab must claim shared WKWebView cleanly")
+
+        workspace.selectTab(firstWorkspaceTabID)
+        pumpLayout()
+        XCTAssertTrue(webView.window === window, "Returning to first workspace tab must re-claim WKWebView cleanly")
+    }
+
+    func testSplitHandleClampedFractionMonotonicWithoutLocalOffsetOscillation() {
+        let f1 = SplitHandleView.clampedFraction(start: 0.5, translationX: 100, totalWidth: 1000)
+        let f2 = SplitHandleView.clampedFraction(start: 0.5, translationX: 120, totalWidth: 1000)
+        let f3 = SplitHandleView.clampedFraction(start: 0.5, translationX: -150, totalWidth: 1000)
+        XCTAssertEqual(f1, 0.60, accuracy: 0.0001)
+        XCTAssertEqual(f2, 0.62, accuracy: 0.0001)
+        XCTAssertGreaterThan(f2, f1)
+        XCTAssertEqual(f3, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(
+            SplitHandleView.clampedFraction(start: 0.5, translationX: -900, totalWidth: 1000),
+            DS.Metric.splitFractionMin,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            SplitHandleView.clampedFraction(start: 0.5, translationX: 900, totalWidth: 1000),
+            DS.Metric.splitFractionMax,
+            accuracy: 0.0001
+        )
     }
 }

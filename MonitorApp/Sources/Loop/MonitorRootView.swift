@@ -110,6 +110,11 @@ struct MonitorRootView: View {
             }
             .onChange(of: proxy.size.width) { workspace.updateWindowWidth($0) }
             .onChange(of: store.selectedRef) { _ in workspace.followSelection(store: store) }
+            .onChange(of: workspace.activeTabHasWebPreview) { _, hasPreview in
+                if !hasPreview && webPreview.isInspectMode {
+                    webPreview.setInspectMode(false)
+                }
+            }
         }
         .background(FullSizeContentConfigurator())
         .background {
@@ -237,10 +242,15 @@ struct MonitorRootView: View {
 
                     ToolbarIconButton(system: "globe", size: 13,
                                       help: "网页预览  ⌘⇧B",
-                                      active: workspace.isRightPaneWebPreview) {
-                        let wasRightPreview = workspace.isRightPaneWebPreview
-                        workspace.toggleWebPreview()
-                        if wasRightPreview && !workspace.activeTabHasWebPreview && webPreview.isInspectMode {
+                                      active: workspace.activeTabHasWebPreview) {
+                        let hadPreview = workspace.activeTabHasWebPreview
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        tx.animation = nil
+                        withTransaction(tx) {
+                            workspace.toggleWebPreview()
+                        }
+                        if hadPreview && !workspace.activeTabHasWebPreview && webPreview.isInspectMode {
                             webPreview.setInspectMode(false)
                         }
                     }

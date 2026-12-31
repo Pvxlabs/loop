@@ -5,7 +5,7 @@ import WebKit
 /// Codex Desktop & Linear-grade embedded browser pane with zero-pollution Shadow DOM
 /// element inspection, multi-tab session persistence, and responsive viewport presets.
 struct WebPreviewView: View {
-    @ObservedObject var workspace: WorkspaceStore
+    let workspace: WorkspaceStore
     @EnvironmentObject private var webPreview: WebPreviewStore
 
     let side: PaneSide
@@ -119,7 +119,10 @@ struct WebPreviewView: View {
             if isSplit {
                 HStack(spacing: 2) {
                     Button {
-                        workspace.swapPanes()
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        tx.animation = nil
+                        withTransaction(tx) { workspace.swapPanes() }
                     } label: {
                         Image(systemName: "arrow.left.arrow.right")
                             .font(.system(size: 11, weight: .regular))
@@ -137,7 +140,10 @@ struct WebPreviewView: View {
                     .help("切换左右分屏")
 
                     Button {
-                        workspace.closeSplit(side: side)
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        tx.animation = nil
+                        withTransaction(tx) { workspace.closeSplit(side: side) }
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .regular))
@@ -496,33 +502,35 @@ struct WebPreviewView: View {
                 }
 
                 GeometryReader { geo in
-                    if let targetWidth = tab.viewportPreset.fixedWidth,
-                       geo.size.width > targetWidth + 16 {
-                        HStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            WebPreviewWebViewHost(
-                                store: webPreview,
-                                tabID: tab.id
-                            )
-                            .frame(width: targetWidth, height: geo.size.height)
-                            .background(DS.Palette.surface)
-                            .overlay(alignment: .leading) {
-                                Rectangle().fill(DS.Palette.border).frame(width: 1)
-                            }
-                            .overlay(alignment: .trailing) {
-                                Rectangle().fill(DS.Palette.border).frame(width: 1)
-                            }
-                            Spacer(minLength: 0)
+                    let constrainedWidth: CGFloat? = {
+                        guard let targetWidth = tab.viewportPreset.fixedWidth,
+                              geo.size.width > targetWidth + 16 else {
+                            return nil
                         }
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .background(DS.Palette.canvas)
-                    } else {
+                        return targetWidth
+                    }()
+                    let hostWidth = max(0, constrainedWidth ?? geo.size.width)
+
+                    ZStack {
                         WebPreviewWebViewHost(
                             store: webPreview,
                             tabID: tab.id
                         )
-                        .frame(width: geo.size.width, height: geo.size.height)
+                        .frame(width: hostWidth, height: max(0, geo.size.height))
+                        .background(DS.Palette.surface)
+                        .overlay(alignment: .leading) {
+                            if constrainedWidth != nil {
+                                Rectangle().fill(DS.Palette.border).frame(width: 1)
+                            }
+                        }
+                        .overlay(alignment: .trailing) {
+                            if constrainedWidth != nil {
+                                Rectangle().fill(DS.Palette.border).frame(width: 1)
+                            }
+                        }
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .background(constrainedWidth != nil ? DS.Palette.canvas : DS.Palette.surface)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -782,40 +790,163 @@ private struct LocalPortQuickPill: View {
     }
 }
 
-// MARK: - Persistent WKWebView NSViewRepresentable Host
+// MARK: - Persistent WKWebView NSViewRepresentable Host & Deterministic Slot Coordinator
 
-private struct WebPreviewWebViewHost: NSViewRepresentable {
+/// Arbitrates exclusive AppKit `NSView` ownership for each reusable `WKWebView` across pane swaps,
+/// split promotions, and workspace tab switches. Prevents a dying outgoing `NSViewRepresentable`
+/// from stealing the `WKWebView` back during its final pre-dismantle `updateNSView` pass.
+@MainActor
+final class WebPreviewSlotCoordinator {
+    static let shared = WebPreviewSlotCoordinator()
+
+    private final class WeakSlot {
+        weak var slot: WebPreviewWebViewHost.WebPreviewSlotView?
+        init(_ slot: WebPreviewWebViewHost.WebPreviewSlotView) { self.slot = slot }
+    }
+
+    private var slotsByWebView: [ObjectIdentifier: [WeakSlot]] = [:]
+
+    func register(_ slot: WebPreviewWebViewHost.WebPreviewSlotView, for webView: WKWebView) {
+        let key = ObjectIdentifier(webView)
+        var list = (slotsByWebView[key] ?? []).filter { $0.slot != nil && !$0.slot!.isDismantled }
+        // Preserve registration order so a late updateNSView on an outgoing slot never outranks
+        // a newly mounted incoming slot.
+        if !list.contains(where: { $0.slot === slot }) {
+            list.append(WeakSlot(slot))
+        }
+        slotsByWebView[key] = list
+        reconcile(webView: webView)
+    }
+
+    func unregister(_ slot: WebPreviewWebViewHost.WebPreviewSlotView, for webView: WKWebView?) {
+        guard let webView else { return }
+        let key = ObjectIdentifier(webView)
+        let list = (slotsByWebView[key] ?? []).filter {
+            guard let existing = $0.slot else { return false }
+            return existing !== slot && !existing.isDismantled
+        }
+        if list.isEmpty {
+            slotsByWebView.removeValue(forKey: key)
+        } else {
+            slotsByWebView[key] = list
+        }
+        reconcile(webView: webView)
+    }
+
+    func reconcile(webView: WKWebView) {
+        let key = ObjectIdentifier(webView)
+        let liveSlots = (slotsByWebView[key] ?? []).compactMap(\.slot).filter { !$0.isDismantled }
+        if liveSlots.isEmpty {
+            slotsByWebView.removeValue(forKey: key)
+            return
+        }
+        slotsByWebView[key] = liveSlots.map(WeakSlot.init)
+
+        if let visibleWindowed = liveSlots.last(where: { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor }) {
+            visibleWindowed.attachHostedWebView(webView)
+        } else if let anyWindowed = liveSlots.last(where: { $0.window != nil }) {
+            anyWindowed.attachHostedWebView(webView)
+        } else if webView.window == nil, let pending = liveSlots.last {
+            pending.attachHostedWebView(webView)
+        }
+    }
+}
+
+struct WebPreviewWebViewHost: NSViewRepresentable {
     let store: WebPreviewStore
     let tabID: UUID
 
     func makeNSView(context: Context) -> WebPreviewSlotView {
         let slot = WebPreviewSlotView()
-        slot.mount(webView: store.webView(for: tabID))
+        slot.setDesiredWebView(store.webView(for: tabID))
         return slot
     }
 
     func updateNSView(_ slot: WebPreviewSlotView, context: Context) {
-        slot.mount(webView: store.webView(for: tabID))
+        slot.setDesiredWebView(store.webView(for: tabID))
+    }
+
+    static func dismantleNSView(_ slot: WebPreviewSlotView, coordinator: ()) {
+        slot.dismantle()
     }
 
     final class WebPreviewSlotView: NSView {
+        private(set) var isDismantled = false
+        private weak var desiredWebView: WKWebView?
         private weak var hostedWebView: WKWebView?
 
-        func mount(webView: WKWebView) {
-            guard hostedWebView !== webView || webView.superview !== self else {
+        func setDesiredWebView(_ webView: WKWebView) {
+            guard !isDismantled else { return }
+            if let previous = desiredWebView, previous !== webView {
+                if hostedWebView === previous, previous.superview === self {
+                    previous.removeFromSuperview()
+                }
+                hostedWebView = nil
+                WebPreviewSlotCoordinator.shared.unregister(self, for: previous)
+            }
+            desiredWebView = webView
+            WebPreviewSlotCoordinator.shared.register(self, for: webView)
+        }
+
+        fileprivate func attachHostedWebView(_ webView: WKWebView) {
+            guard !isDismantled else { return }
+            if hostedWebView === webView, webView.superview === self {
+                if webView.frame != bounds {
+                    webView.frame = bounds
+                }
                 return
             }
-            hostedWebView?.removeFromSuperview()
+            if let previous = hostedWebView, previous !== webView, previous.superview === self {
+                previous.removeFromSuperview()
+            }
             webView.removeFromSuperview()
-            webView.translatesAutoresizingMaskIntoConstraints = false
+            webView.translatesAutoresizingMaskIntoConstraints = true
+            webView.autoresizingMask = [.width, .height]
+            webView.frame = bounds
             addSubview(webView)
-            NSLayoutConstraint.activate([
-                webView.leadingAnchor.constraint(equalTo: leadingAnchor),
-                webView.trailingAnchor.constraint(equalTo: trailingAnchor),
-                webView.topAnchor.constraint(equalTo: topAnchor),
-                webView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            ])
             hostedWebView = webView
+            needsLayout = true
+            needsDisplay = true
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let webView = desiredWebView {
+                WebPreviewSlotCoordinator.shared.reconcile(webView: webView)
+            }
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            if let webView = desiredWebView {
+                WebPreviewSlotCoordinator.shared.reconcile(webView: webView)
+            }
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            if let webView = hostedWebView, webView.superview === self, webView.frame != bounds {
+                webView.frame = bounds
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            if let webView = hostedWebView, webView.superview === self, webView.frame != bounds {
+                webView.frame = bounds
+            }
+        }
+
+        func dismantle() {
+            guard !isDismantled else { return }
+            isDismantled = true
+            let previous = desiredWebView
+            desiredWebView = nil
+            if let hosted = hostedWebView, hosted.superview === self {
+                hosted.removeFromSuperview()
+            }
+            hostedWebView = nil
+            WebPreviewSlotCoordinator.shared.unregister(self, for: previous)
         }
     }
 }

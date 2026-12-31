@@ -335,6 +335,10 @@ private final class WebTabSessionController: NSObject, WKNavigationDelegate, WKU
         handleNavigationError(error)
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        store?.handleWebContentProcessDidTerminate(tabID: tabID)
+    }
+
     private func handleNavigationError(_ error: Error) {
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
@@ -948,6 +952,17 @@ final class WebPreviewStore: ObservableObject {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         tabs[idx].isLoading = false
         tabs[idx].errorMessage = message
+    }
+
+    fileprivate func handleWebContentProcessDidTerminate(tabID: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        pinsByTab[tabID] = []
+        tabs[idx].isLoading = false
+        if let view = controllersByTab[tabID]?.webView, view.url != nil {
+            view.reload()
+        } else if let resolved = tabs[idx].resolvedURL {
+            navigate(to: resolved.absoluteString, in: tabID)
+        }
     }
 
     fileprivate func handleInspectorMessage(tabID: UUID, type: String, payload: [String: Any]) {

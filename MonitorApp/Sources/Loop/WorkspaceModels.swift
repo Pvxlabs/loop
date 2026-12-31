@@ -337,7 +337,8 @@ final class WorkspaceStore: ObservableObject {
         openSystemTarget(.webPreview, placement: placement)
     }
 
-    /// Toggles the right-hand `.webPreview` split pane in the active workspace tab.
+    /// Toggles the `.webPreview` pane in the active workspace tab symmetrically (closing it whether
+    /// it currently sits on the right or was swapped to the left, and never duplicating `.webPreview`).
     func toggleWebPreview() {
         if isSettingsMode {
             isSettingsMode = false
@@ -346,6 +347,15 @@ final class WorkspaceStore: ObservableObject {
             if tab.right?.target.isWebPreview == true {
                 tab.right = nil
                 tab.focusedSide = .left
+            } else if tab.left.target.isWebPreview {
+                if let right = tab.right {
+                    tab.left = right
+                    tab.right = nil
+                    tab.focusedSide = .left
+                } else {
+                    tab.left = WorkspacePane(target: .newChat)
+                    tab.focusedSide = .left
+                }
             } else {
                 if tab.right == nil {
                     tab.right = WorkspacePane(target: .webPreview)
@@ -401,10 +411,24 @@ final class WorkspaceStore: ObservableObject {
         switch placement {
         case .currentPane:
             updateActiveTab { tab in
+                if target.isWebPreview {
+                    if tab.left.target.isWebPreview {
+                        tab.focusedSide = .left
+                        return
+                    }
+                    if tab.right?.target.isWebPreview == true {
+                        tab.focusedSide = .right
+                        return
+                    }
+                }
                 self.setFocusedPane(&tab, target: target)
             }
         case .rightSplit:
             updateActiveTab { tab in
+                if target.isWebPreview && tab.left.target.isWebPreview {
+                    tab.focusedSide = .left
+                    return
+                }
                 if tab.right == nil {
                     tab.right = WorkspacePane(target: target)
                 } else {
@@ -723,13 +747,22 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func setFocusedPane(_ tab: inout WorkspaceTab, target: PaneTarget) {
-        if !target.isWebPreview,
-           tab.focusedSide == .right,
-           tab.right?.target.isWebPreview == true,
-           !tab.left.target.isWebPreview {
-            tab.left.target = target
-            tab.focusedSide = .left
-            return
+        if !target.isWebPreview {
+            if tab.focusedSide == .right,
+               tab.right?.target.isWebPreview == true,
+               !tab.left.target.isWebPreview {
+                tab.left.target = target
+                tab.focusedSide = .left
+                return
+            }
+            if tab.focusedSide == .left,
+               tab.left.target.isWebPreview,
+               let right = tab.right,
+               !right.target.isWebPreview {
+                tab.right?.target = target
+                tab.focusedSide = .right
+                return
+            }
         }
         if tab.focusedSide == .right, tab.right != nil {
             tab.right?.target = target

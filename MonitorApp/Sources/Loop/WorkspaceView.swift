@@ -390,8 +390,14 @@ struct WorkspaceCanvasView: View {
         self.flushLeadingTab = flushLeadingTab
     }
 
+    private static let splitCoordinateSpace = "workspace.split.canvas"
+
+    @State private var liveSplitFraction: CGFloat? = nil
+    @State private var isDraggingSplit = false
+
     private var tab: WorkspaceTab { workspace.activeTab }
     private var borderWidth: CGFloat { 1 / max(displayScale, 1) }
+    private var effectiveSplitFraction: CGFloat { liveSplitFraction ?? workspace.splitFraction }
     private var firstTabFlushActive: Bool {
         flushLeadingTab && workspace.tabs.first?.id == workspace.activeTabID
     }
@@ -438,15 +444,29 @@ struct WorkspaceCanvasView: View {
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .leading)
+                .allowsHitTesting(!isDraggingSplit)
 
                 if tab.right != nil {
                     SplitHandleView(
-                        fraction: $workspace.splitFraction,
-                        totalWidth: max(1, proxy.size.width - 1)
+                        committedFraction: $workspace.splitFraction,
+                        liveFraction: $liveSplitFraction,
+                        isDragging: $isDraggingSplit,
+                        totalWidth: max(1, proxy.size.width - 1),
+                        coordinateSpaceName: Self.splitCoordinateSpace
                     )
                     .frame(width: DS.Metric.splitHandleHitWidth, height: proxy.size.height)
                     .offset(x: widths.left + 0.5 - DS.Metric.splitHandleHitWidth / 2)
                 }
+            }
+            .coordinateSpace(name: Self.splitCoordinateSpace)
+        }
+        .onChange(of: workspace.splitFraction) { _, _ in
+            if !isDraggingSplit { liveSplitFraction = nil }
+        }
+        .onChange(of: tab.hasSplit) { _, hasSplit in
+            if !hasSplit {
+                liveSplitFraction = nil
+                isDraggingSplit = false
             }
         }
         .background(DS.Palette.surface)
@@ -461,7 +481,7 @@ struct WorkspaceCanvasView: View {
         guard tab.right != nil else { return (max(0, total), 0) }
         let available = max(0, total - 1)
         let fraction = min(DS.Metric.splitFractionMax,
-                           max(DS.Metric.splitFractionMin, workspace.splitFraction))
+                           max(DS.Metric.splitFractionMin, effectiveSplitFraction))
         let left = round(available * fraction)
         return (left, max(0, available - left))
     }
@@ -470,36 +490,78 @@ struct WorkspaceCanvasView: View {
 // MARK: - Split handle (zero-width layout impact, centered overlay hit zone)
 
 struct SplitHandleView: View {
-    @Binding var fraction: CGFloat
+    @Binding var committedFraction: CGFloat
+    @Binding var liveFraction: CGFloat?
+    @Binding var isDragging: Bool
     let totalWidth: CGFloat
+    let coordinateSpaceName: String
 
     @State private var dragStart: CGFloat?
     @State private var hovering = false
 
+    static func clampedFraction(start: CGFloat, translationX: CGFloat, totalWidth: CGFloat) -> CGFloat {
+        let delta = totalWidth > 0 ? translationX / totalWidth : 0
+        return min(DS.Metric.splitFractionMax, max(DS.Metric.splitFractionMin, start + delta))
+    }
+
     var body: some View {
         ZStack {
             Rectangle()
-                .fill((hovering || dragStart != nil) ? DS.Palette.accent.opacity(0.75) : Color.clear)
+                .fill((hovering || isDragging) ? DS.Palette.accent.opacity(0.75) : Color.clear)
                 .frame(width: 1.5)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .onHover { inside in
             hovering = inside
-            if inside { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
+            if inside || isDragging { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
         }
         .gesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 0, coordinateSpace: .named(coordinateSpaceName))
                 .onChanged { value in
-                    let start = dragStart ?? fraction
-                    if dragStart == nil { dragStart = start }
-                    let delta = totalWidth > 0 ? value.translation.width / totalWidth : 0
-                    fraction = min(DS.Metric.splitFractionMax,
-                                   max(DS.Metric.splitFractionMin, start + delta))
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        let start = dragStart ?? (liveFraction ?? committedFraction)
+                        if dragStart == nil { dragStart = start }
+                        if !isDragging { isDragging = true }
+                        liveFraction = Self.clampedFraction(
+                            start: start,
+                            translationX: value.translation.width,
+                            totalWidth: totalWidth
+                        )
+                    }
+                    NSCursor.resizeLeftRight.set()
                 }
-                .onEnded { _ in dragStart = nil }
+                .onEnded { _ in
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        if let finalFraction = liveFraction {
+                            committedFraction = finalFraction
+                        }
+                        liveFraction = nil
+                        dragStart = nil
+                        isDragging = false
+                    }
+                    if hovering { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
+                }
         )
-        .simultaneousGesture(TapGesture(count: 2).onEnded { _ in fraction = 0.5 })
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded { _ in
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                tx.animation = nil
+                withTransaction(tx) {
+                    liveFraction = nil
+                    dragStart = nil
+                    isDragging = false
+                    committedFraction = 0.5
+                }
+            }
+        )
         .accessibilityLabel("调整左右分屏比例")
         .help("拖拽调整比例 · 双击恢复 50:50")
     }
@@ -511,7 +573,7 @@ struct SplitHandleView: View {
 /// reader store, so two panes never share `MonitorStore.selected` or a single composer.
 struct WorkspacePaneView: View {
     @ObservedObject var store: MonitorStore
-    @ObservedObject var workspace: WorkspaceStore
+    let workspace: WorkspaceStore
     @EnvironmentObject private var dispatch: DispatchStore
     @ObservedObject private var turnMetaStore = ConversationTurnStore.shared
 
@@ -533,7 +595,7 @@ struct WorkspacePaneView: View {
          isSplit: Bool,
          paneHeight: CGFloat = 720) {
         _store = ObservedObject(wrappedValue: store)
-        _workspace = ObservedObject(wrappedValue: workspace)
+        self.workspace = workspace
         self.side = side
         self.pane = pane
         self.isFocused = isFocused
@@ -691,14 +753,20 @@ struct WorkspacePaneView: View {
                 iconSize: 11.5,
                 help: "切换左右分屏"
             ) {
-                workspace.swapPanes()
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                tx.animation = nil
+                withTransaction(tx) { workspace.swapPanes() }
             }
             PaneFloatingIconButton(
                 systemName: "xmark",
                 iconSize: 11,
                 help: "关闭此分屏"
             ) {
-                workspace.closeSplit(side: side)
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                tx.animation = nil
+                withTransaction(tx) { workspace.closeSplit(side: side) }
             }
         }
     }
@@ -1015,7 +1083,7 @@ private struct NewChatLaunchState: Equatable {
 
 private struct NewPaneChatView: View {
     @ObservedObject var store: MonitorStore
-    @ObservedObject var workspace: WorkspaceStore
+    let workspace: WorkspaceStore
     @EnvironmentObject private var dispatch: DispatchStore
     @EnvironmentObject private var webPreview: WebPreviewStore
     let onCreated: (String) -> Void
