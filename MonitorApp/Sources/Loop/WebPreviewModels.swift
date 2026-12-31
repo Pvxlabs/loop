@@ -571,6 +571,13 @@ enum WebPreviewPromptFormatter {
 
         if !pins.isEmpty {
             let snapshotHint = hasAnnotatedSnapshot ? "（已附带框选编号视口截图）" : ""
+            let orderedPins = PinnedDOMElement.reindex(pins)
+            if let firstComment = orderedPins.first(where: { !$0.comment.isEmpty })?.comment {
+                let headline = collapseWhitespace(firstComment)
+                if !headline.isEmpty {
+                    return "\(headline)\n\n请根据以下网页元素指向批注\(snapshotHint)修改对应前端代码：\n\n\(block)"
+                }
+            }
             return "请根据以下网页元素指向批注\(snapshotHint)修改对应前端代码：\n\n\(block)"
         }
         return "请排查并修复当前网页预览捕获的 Console 报错：\n\n\(block)"

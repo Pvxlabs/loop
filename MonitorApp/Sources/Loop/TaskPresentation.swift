@@ -106,6 +106,25 @@ enum TaskTitleFormatter {
             }
         }
 
+        // 2b. Extract semantic pin comment from legacy WebPreview pin-only prompts
+        if text.hasPrefix("请根据以下网页元素指向批注") {
+            let commentPrefix = "- Comment:"
+            for rawLine in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+                let trimmedLine = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedLine.hasPrefix(commentPrefix) {
+                    let comment = String(trimmedLine.dropFirst(commentPrefix.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !comment.isEmpty && !comment.contains("已标记目标元素，详见总体修改说明") {
+                        text = comment
+                        break
+                    }
+                }
+            }
+            if text.hasPrefix("请根据以下网页元素指向批注") {
+                text = "修改网页元素批注"
+            }
+        }
+
         // 3. Strip fenced code blocks and XML-like tags
         text = stripFencedCodeBlocks(text)
         text = text.replacingOccurrences(of: #"<[^>]{1,80}>"#, with: " ", options: .regularExpression)

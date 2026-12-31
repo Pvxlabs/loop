@@ -675,4 +675,52 @@ final class WebPreviewTests: XCTestCase {
         webPreview.reconcileOpenPaneTabs(keeping: workspace.openWebPreviewPaneIDs)
         XCTAssertNil(webPreview.boundTaskRef(for: previewPaneID))
     }
+
+    @MainActor
+    func testUnifiedGlassToolbarAndSidebarAlignedTargetPillClamping() throws {
+        // 1. Top toolbar height matches ManagedJobsPanelView master bar (32pt)
+        XCTAssertEqual(WebPreviewView.toolbarBarHeight, ManagedJobsPanelView<EmptyView>.barHeight)
+        XCTAssertEqual(WebPreviewView.toolbarBarHeight, 32)
+
+        // 2. Target conversation pill clamps long Chinese task titles to <= 96pt text width (<= 136pt total pill)
+        // while keeping short host/title labels compact without unnecessary padding
+        let shortWidth = WebPreviewView.clampedTargetLabelWidth(for: "p620")
+        let longTitle = "请根据以下网页元素指向批注（已附带框选编号视口截图）修改对应前端代码并对齐玻璃工具栏"
+        let clampedLongWidth = WebPreviewView.clampedTargetLabelWidth(for: longTitle)
+        XCTAssertLessThan(shortWidth, 50)
+        XCTAssertEqual(clampedLongWidth, WebPreviewView.maxTargetLabelTextWidth)
+        XCTAssertLessThanOrEqual(WebPreviewView.maxTargetPillTotalWidth, 136)
+
+        // 3. Pin-only prompt formatting leads with real inline pin comment and TaskTitleFormatter distills legacy prompts
+        let tabID = UUID()
+        let pin = PinnedDOMElement(
+            index: 1,
+            tabID: tabID,
+            pageURL: "localhost:3003/terminal",
+            selector: ".signal-header",
+            tagName: "div",
+            comment: "收敛顶部工具条圆角与图标间距"
+        )
+        let composed = WebPreviewPromptFormatter.composePrompt(
+            userText: "",
+            pageURL: "localhost:3003/terminal",
+            viewportPreset: .responsive,
+            pins: [pin],
+            hasAnnotatedSnapshot: true
+        )
+        XCTAssertTrue(composed.hasPrefix("收敛顶部工具条圆角与图标间距\n\n"))
+        XCTAssertEqual(TaskTitleFormatter.distill(composed), "收敛顶部工具条圆角与图标间距")
+
+        let legacyBoilerplate = """
+        请根据以下网页元素指向批注（已附带框选编号视口截图）修改对应前端代码：
+
+        [Web UI Element Annotations]
+        Page Address: localhost:3003/terminal (Viewport: Desktop (Responsive))
+
+        #1 <button.create-signal>
+        - Comment: 主按钮改为紧凑胶囊样式
+        - Selector: button.create-signal
+        """
+        XCTAssertEqual(TaskTitleFormatter.distill(legacyBoilerplate), "主按钮改为紧凑胶囊样式")
+    }
 }

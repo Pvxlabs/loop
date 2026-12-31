@@ -3,8 +3,19 @@ import SwiftUI
 import WebKit
 
 /// Codex Desktop & Linear-grade embedded browser pane with zero-pollution Shadow DOM
-/// element inspection, single-pane Design Preview Development Mode, and docked task composer.
+/// element inspection, single-pane Design Preview Development Mode, unified glass top bar,
+/// and docked task composer.
 struct WebPreviewView: View {
+    static let toolbarBarHeight: CGFloat = ManagedJobsPanelView<EmptyView>.barHeight
+    static let maxTargetLabelTextWidth: CGFloat = 96
+    static let maxTargetPillTotalWidth: CGFloat = 136
+
+    static func clampedTargetLabelWidth(for title: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        let measured = (title as NSString).size(withAttributes: [.font: font]).width
+        return min(maxTargetLabelTextWidth, max(20, ceil(measured) + 2))
+    }
+
     @ObservedObject var store: MonitorStore
     @ObservedObject var workspace: WorkspaceStore
     @EnvironmentObject private var dispatch: DispatchStore
@@ -18,12 +29,9 @@ struct WebPreviewView: View {
 
     @State private var addressInput: String = ""
     @FocusState private var isAddressFocused: Bool
-    @State private var swapHovering = false
-    @State private var closeSplitHovering = false
     @State private var inspectHovering = false
     @State private var consoleHovering = false
     @State private var viewportHovering = false
-    @State private var targetPillHovering = false
 
     private static let inspectBlue = Color(red: 0.23, green: 0.51, blue: 0.96)
 
@@ -42,18 +50,18 @@ struct WebPreviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            navigationToolbar
-            Rectangle()
-                .fill(DS.Palette.divider)
-                .frame(height: 1)
+            GlassEffectContainer(spacing: 8) {
+                navigationToolbar
+                    .frame(height: Self.toolbarBarHeight)
+                    .loopGlassSurface(cornerRadius: DS.Glass.cornerRadius, elevated: false)
+            }
+            .padding(.top, 10)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
 
             previewBody
 
             if !siblingHasComposer {
-                Rectangle()
-                    .fill(DS.Palette.divider)
-                    .frame(height: 1)
-
                 bottomComposerDock
             }
         }
@@ -88,18 +96,18 @@ struct WebPreviewView: View {
         addressInput = currentTab.urlString
     }
 
-    // MARK: - Top Navigation Toolbar (Single Compact Bar)
+    // MARK: - Top Unified Glass Toolbar (Matched 1:1 with Task Page Runtime Master Bar)
 
     private var navigationToolbar: some View {
         let tab = currentTab
         let pinCount = webPreview.pins(for: paneID).count
         let errorCount = tab.consoleErrors.count
 
-        return HStack(spacing: 5) {
+        return HStack(spacing: 0) {
             HStack(spacing: 2) {
-                WebToolbarIconButton(
+                WebGlassIconButton(
                     systemName: "chevron.left",
-                    size: 11.5,
+                    iconSize: 11.5,
                     disabled: !tab.canGoBack,
                     help: "后退"
                 ) {
@@ -108,9 +116,9 @@ struct WebPreviewView: View {
                     webPreview.goBack(in: paneID)
                 }
 
-                WebToolbarIconButton(
+                WebGlassIconButton(
                     systemName: "chevron.right",
-                    size: 11.5,
+                    iconSize: 11.5,
                     disabled: !tab.canGoForward,
                     help: "前进"
                 ) {
@@ -119,9 +127,9 @@ struct WebPreviewView: View {
                     webPreview.goForward(in: paneID)
                 }
 
-                WebToolbarIconButton(
+                WebGlassIconButton(
                     systemName: tab.isLoading ? "xmark" : "arrow.clockwise",
-                    size: 11.5,
+                    iconSize: 11.5,
                     disabled: tab.resolvedURL == nil && !tab.isLoading,
                     help: tab.isLoading ? "停止加载" : "刷新"
                 ) {
@@ -129,100 +137,78 @@ struct WebPreviewView: View {
                     webPreview.activateTab(id: paneID)
                     webPreview.reloadOrStop(in: paneID)
                 }
-            }
 
-            inspectModeCapsule(pinCount: pinCount, hasLoadedPage: tab.resolvedURL != nil)
+                inspectModeIconButton(pinCount: pinCount, hasLoadedPage: tab.resolvedURL != nil)
+            }
+            .padding(.leading, 4)
+            .padding(.trailing, 5)
 
             addressBarField(tab: tab)
+                .padding(.trailing, 6)
 
-            viewportPresetMenu(current: tab.viewportPreset)
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 1, height: 16)
 
-            consoleErrorCapsule(errorCount: errorCount, tab: tab)
+            HStack(spacing: 2) {
+                viewportPresetMenu(current: tab.viewportPreset)
 
-            WebToolbarIconButton(
-                systemName: "arrow.up.right.square",
-                size: 12,
-                disabled: tab.resolvedURL == nil,
-                help: "在系统浏览器中打开"
-            ) {
-                webPreview.openInExternalBrowser(in: paneID)
-            }
+                consoleErrorButton(errorCount: errorCount, tab: tab)
 
-            if isSplit {
-                Rectangle()
-                    .fill(DS.Palette.divider)
-                    .frame(width: 1, height: 14)
-                    .padding(.horizontal, 2)
+                WebGlassIconButton(
+                    systemName: "arrow.up.right.square",
+                    iconSize: 11.5,
+                    disabled: tab.resolvedURL == nil,
+                    help: "在系统浏览器中打开"
+                ) {
+                    webPreview.openInExternalBrowser(in: paneID)
+                }
 
-                HStack(spacing: 2) {
-                    Button {
+                if isSplit {
+                    WebGlassIconButton(
+                        systemName: "arrow.left.arrow.right",
+                        iconSize: 11.5,
+                        help: "切换左右分屏"
+                    ) {
                         var tx = Transaction()
                         tx.disablesAnimations = true
                         tx.animation = nil
                         withTransaction(tx) { workspace.swapPanes() }
-                    } label: {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(swapHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                            .frame(width: 25, height: 25)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(swapHovering ? DS.Palette.hover : Color.clear)
-                            )
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .onHover { swapHovering = $0 }
-                    .help("切换左右分屏")
 
-                    Button {
+                    WebGlassIconButton(
+                        systemName: "xmark",
+                        iconSize: 11,
+                        help: "关闭此分屏"
+                    ) {
                         var tx = Transaction()
                         tx.disablesAnimations = true
                         tx.animation = nil
                         withTransaction(tx) { workspace.closeSplit(side: side) }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(closeSplitHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                            .frame(width: 25, height: 25)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(closeSplitHovering ? DS.Palette.hover : Color.clear)
-                            )
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .onHover { closeSplitHovering = $0 }
-                    .help("关闭此分屏")
                 }
             }
+            .padding(.leading, 4)
+            .padding(.trailing, 3)
         }
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-        .background(DS.Palette.surface)
+        .frame(maxWidth: .infinity, minHeight: Self.toolbarBarHeight, maxHeight: Self.toolbarBarHeight)
     }
 
-    private func inspectModeCapsule(pinCount: Int, hasLoadedPage: Bool) -> some View {
+    private func inspectModeIconButton(pinCount: Int, hasLoadedPage: Bool) -> some View {
         let armed = webPreview.isInspectMode && webPreview.activeTabID == paneID
         let hasPins = pinCount > 0
         let fgColor: Color = {
-            if !hasLoadedPage { return DS.Palette.textTertiary }
-            if armed { return Self.inspectBlue }
-            if hasPins { return DS.Palette.textPrimary }
+            if !hasLoadedPage { return DS.Palette.textTertiary.opacity(0.45) }
+            if armed || hasPins { return Self.inspectBlue }
             return inspectHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary
         }()
-        let bgColor: Color = {
-            if armed { return Self.inspectBlue.opacity(inspectHovering ? 0.20 : 0.14) }
-            if hasPins { return Self.inspectBlue.opacity(inspectHovering ? 0.12 : 0.08) }
-            return inspectHovering && hasLoadedPage ? DS.Palette.hover : DS.Palette.surfaceSecondary
+        let fillOpacity: Double = {
+            if !hasLoadedPage { return 0 }
+            if armed { return inspectHovering ? 0.24 : 0.16 }
+            if hasPins { return inspectHovering ? 0.16 : 0.10 }
+            return 0
         }()
-        let strokeColor: Color = {
-            if armed { return Self.inspectBlue.opacity(0.55) }
-            if hasPins { return Self.inspectBlue.opacity(0.32) }
-            return DS.Palette.border.opacity(0.85)
-        }()
+        let helpText = hasPins ? "提出修改（已标记 \(pinCount) 处）  ⌘⇧C" : "提出修改  ⌘⇧C"
 
         return Button {
             onFocusPane()
@@ -230,26 +216,42 @@ struct WebPreviewView: View {
                 webPreview.toggleInspectMode(in: paneID)
             }
         } label: {
-            HStack(spacing: 4.5) {
+            ZStack(alignment: .topTrailing) {
                 Image(systemName: "cursorarrow.rays")
-                    .font(.system(size: 11, weight: armed ? .semibold : .medium))
-                Text(hasPins ? "提出修改 · \(pinCount)" : "提出修改")
-                    .interfaceFont(size: 11.5, weight: armed || hasPins ? .medium : .regular)
-                    .monospacedDigit()
-                    .lineLimit(1)
+                    .font(.system(size: 12, weight: armed ? .semibold : .regular))
+                    .foregroundStyle(fgColor)
+                    .shadow(color: armed ? Self.inspectBlue.opacity(0.35) : .clear, radius: 3, y: 0)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle()
+                            .fill(
+                                (armed || hasPins)
+                                    ? Self.inspectBlue.opacity(fillOpacity)
+                                    : Color.primary.opacity(!hasLoadedPage ? 0 : (inspectHovering ? 0.08 : 0))
+                            )
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                armed ? Self.inspectBlue.opacity(0.42) : Color.clear,
+                                lineWidth: 1
+                            )
+                    )
+
+                if hasPins {
+                    Circle()
+                        .fill(Self.inspectBlue)
+                        .frame(width: 5, height: 5)
+                        .offset(x: -3, y: 3)
+                }
             }
-            .foregroundStyle(fgColor)
-            .padding(.horizontal, 9)
-            .frame(height: 25)
-            .background(Capsule().fill(bgColor))
-            .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 1))
-            .contentShape(Capsule())
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .focusable(false)
         .disabled(!hasLoadedPage)
         .onHover { inspectHovering = $0 }
-        .help("提出修改  ⌘⇧C")
+        .help(helpText)
         .accessibilityLabel(hasPins ? "提出修改，已标记 \(pinCount) 处" : "提出修改")
     }
 
@@ -277,15 +279,15 @@ struct WebPreviewView: View {
                         addressInput = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10.5))
                             .foregroundStyle(DS.Palette.textTertiary)
                     }
                     .buttonStyle(.plain)
                     .focusable(false)
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 25)
+            .padding(.horizontal, 9)
+            .frame(height: 22)
 
             if tab.isLoading {
                 GeometryReader { geo in
@@ -300,17 +302,17 @@ struct WebPreviewView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 25)
+        .frame(height: 22)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(DS.Palette.surfaceSecondary)
+            Capsule()
+                .fill(Color.primary.opacity(isAddressFocused ? 0.08 : 0.045))
         )
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .clipShape(Capsule())
         .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            Capsule()
                 .strokeBorder(
-                    isAddressFocused ? DS.Palette.accent.opacity(0.55) : DS.Palette.border.opacity(0.85),
-                    lineWidth: 1
+                    isAddressFocused ? DS.Palette.accent.opacity(0.45) : Color.primary.opacity(0.075),
+                    lineWidth: 0.8
                 )
         )
     }
@@ -332,34 +334,31 @@ struct WebPreviewView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: current.symbolName)
-                    .font(.system(size: 11, weight: .regular))
-                if isConstrained {
+            if isConstrained {
+                HStack(spacing: 3.5) {
+                    Image(systemName: current.symbolName)
+                        .font(.system(size: 10.5, weight: .regular))
                     Text(current.shortLabel)
-                        .font(DS.Font.mono(10.5))
+                        .font(DS.Font.mono(9.5, weight: .medium))
                         .monospacedDigit()
                 }
+                .foregroundStyle(DS.Palette.accent)
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background(Capsule().fill(DS.Palette.accent.opacity(0.12)))
+                .overlay(Capsule().strokeBorder(DS.Palette.accent.opacity(0.32), lineWidth: 0.8))
+                .contentShape(Capsule())
+            } else {
+                Image(systemName: current.symbolName)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(viewportHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle()
+                            .fill(Color.primary.opacity(viewportHovering ? 0.08 : 0))
+                    )
+                    .contentShape(Circle())
             }
-            .foregroundStyle(isConstrained ? DS.Palette.accent : (viewportHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary))
-            .padding(.horizontal, isConstrained ? 7 : 6)
-            .frame(height: 25)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(
-                        isConstrained
-                            ? DS.Palette.accent.opacity(0.11)
-                            : (viewportHovering ? DS.Palette.hover : Color.clear)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(
-                        isConstrained ? DS.Palette.accent.opacity(0.32) : Color.clear,
-                        lineWidth: 1
-                    )
-            )
-            .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -368,23 +367,13 @@ struct WebPreviewView: View {
         .help("视口尺寸：\(current.title)")
     }
 
-    private func consoleErrorCapsule(errorCount: Int, tab: WebBrowserTab) -> some View {
+    private func consoleErrorButton(errorCount: Int, tab: WebBrowserTab) -> some View {
         let hasErrors = errorCount > 0
         let attached = webPreview.attachConsoleErrors && hasErrors
         let fgColor: Color = {
             if attached { return DS.Palette.error }
             if hasErrors { return DS.Palette.warning }
-            return consoleHovering ? DS.Palette.textSecondary : DS.Palette.textTertiary
-        }()
-        let bgColor: Color = {
-            if attached { return DS.Palette.error.opacity(0.14) }
-            if hasErrors { return DS.Palette.warning.opacity(0.11) }
-            return consoleHovering ? DS.Palette.hover : Color.clear
-        }()
-        let borderColor: Color = {
-            if attached { return DS.Palette.error.opacity(0.42) }
-            if hasErrors { return DS.Palette.warning.opacity(0.30) }
-            return Color.clear
+            return consoleHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary
         }()
         let tooltip: String = {
             guard hasErrors else { return "Console 无报错" }
@@ -401,21 +390,40 @@ struct WebPreviewView: View {
                 webPreview.attachConsoleErrors.toggle()
             }
         } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: attached ? "checkmark.circle.fill" : (hasErrors ? "exclamationmark.triangle.fill" : "exclamationmark.triangle"))
-                    .font(.system(size: 10.5, weight: .medium))
-                if hasErrors {
+            if hasErrors {
+                HStack(spacing: 3) {
+                    Image(systemName: attached ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .medium))
                     Text("\(errorCount)")
-                        .font(DS.Font.mono(10.5, weight: .medium))
+                        .font(DS.Font.mono(9.5, weight: .medium))
                         .monospacedDigit()
                 }
+                .foregroundStyle(fgColor)
+                .padding(.horizontal, 6.5)
+                .frame(height: 22)
+                .background(
+                    Capsule()
+                        .fill(attached ? DS.Palette.error.opacity(0.14) : DS.Palette.warning.opacity(0.12))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            attached ? DS.Palette.error.opacity(0.42) : DS.Palette.warning.opacity(0.30),
+                            lineWidth: 0.8
+                        )
+                )
+                .contentShape(Capsule())
+            } else {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(consoleHovering ? DS.Palette.textSecondary : DS.Palette.textTertiary)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle()
+                            .fill(Color.primary.opacity(consoleHovering ? 0.08 : 0))
+                    )
+                    .contentShape(Circle())
             }
-            .foregroundStyle(fgColor)
-            .padding(.horizontal, hasErrors ? 7 : 6)
-            .frame(height: 25)
-            .background(Capsule().fill(bgColor))
-            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 1))
-            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -468,7 +476,7 @@ struct WebPreviewView: View {
                         .foregroundStyle(DS.Palette.accent)
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 14)
                 .frame(height: 28)
                 .background(DS.Palette.error.opacity(0.07))
                 .overlay(alignment: .bottom) {
@@ -534,7 +542,19 @@ struct WebPreviewView: View {
             targetTask: task,
             explicitWebTabID: paneID,
             isTargetResolving: resolving,
-            trailingAccessory: AnyView(previewTargetPill(task: task, isResolving: resolving)),
+            trailingAccessory: AnyView(
+                PreviewTargetPillButton(
+                    store: store,
+                    workspace: workspace,
+                    dispatch: dispatch,
+                    webPreview: webPreview,
+                    paneID: paneID,
+                    isSplit: isSplit,
+                    boundTaskRef: boundTaskRef,
+                    task: task,
+                    isResolving: resolving
+                )
+            ),
             onTaskCreated: { createdRef in
                 webPreview.bindTask(createdRef, to: paneID)
             },
@@ -546,6 +566,24 @@ struct WebPreviewView: View {
         .id(threadKey)
         .background(DS.Palette.surface)
     }
+}
+
+// MARK: - Sidebar-Aligned Compact Target / Thread Pill (Pure SwiftUI Layout + Native NSMenu)
+
+private struct PreviewTargetPillButton: View {
+    @ObservedObject var store: MonitorStore
+    @ObservedObject var workspace: WorkspaceStore
+    @ObservedObject var dispatch: DispatchStore
+    @ObservedObject var webPreview: WebPreviewStore
+
+    let paneID: UUID
+    let isSplit: Bool
+    let boundTaskRef: String?
+    let task: ObservedTask?
+    let isResolving: Bool
+
+    @State private var hovering = false
+    @State private var anchorHolder = PopupMenuAnchorHolder()
 
     private var availableTargetProjects: [String] {
         switch dispatch.selectedTarget {
@@ -556,173 +594,234 @@ struct WebPreviewView: View {
         }
     }
 
-    private func previewTargetPill(task: ObservedTask?, isResolving: Bool) -> some View {
-        let recentThreads = Array(workspace.sidebarThreads(store: store).prefix(8))
-        let selectedProjectName: String? = {
-            let trimmed = dispatch.selectedProject.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return (trimmed as NSString).lastPathComponent
-        }()
+    private var selectedProjectName: String? {
+        let trimmed = dispatch.selectedProject.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return (trimmed as NSString).lastPathComponent
+    }
 
-        return Menu {
-            if let ref = boundTaskRef {
-                if !isSplit {
-                    Button {
-                        var tx = Transaction()
-                        tx.disablesAnimations = true
-                        tx.animation = nil
-                        withTransaction(tx) {
-                            workspace.splitDesignPreviewWithConversation(taskRef: ref)
-                        }
-                    } label: {
-                        Label("在左侧分屏查看对话", systemImage: "rectangle.split.2x1")
-                    }
-                }
-                if let task {
-                    Button {
-                        var tx = Transaction()
-                        tx.disablesAnimations = true
-                        tx.animation = nil
-                        withTransaction(tx) {
-                            workspace.open(task: task, store: store, placement: .newTab)
-                        }
-                    } label: {
-                        Label("在新标签页查看对话", systemImage: "plus.square.on.square")
-                    }
-                }
-                Divider()
-                Button {
-                    webPreview.unbindTask(for: paneID)
-                } label: {
-                    Label("切换为新建任务", systemImage: "plus.bubble")
-                }
-            } else {
-                Section("运行主机") {
-                    Button {
-                        dispatch.selectedTarget = .local
-                        Task { await dispatch.probeSelectedTargetIfNeeded() }
-                    } label: {
-                        Label(
-                            "此计算机",
-                            systemImage: dispatch.selectedTarget == .local ? "checkmark" : "laptopcomputer"
-                        )
-                    }
-                    ForEach(dispatch.hosts) { host in
-                        Button {
-                            dispatch.selectedTarget = .ssh(alias: host.alias)
-                            Task { await dispatch.probeSelectedTargetIfNeeded() }
-                        } label: {
-                            let selected = dispatch.selectedTarget == .ssh(alias: host.alias)
-                            Label(host.alias, systemImage: selected ? "checkmark" : "network")
-                        }
-                    }
-                }
+    private var displayTitle: String {
+        if let task {
+            return store.threadTitle(for: task)
+        }
+        if isResolving {
+            return "连接中…"
+        }
+        if let proj = selectedProjectName {
+            return "\(dispatch.selectedTarget.displayName) · \(proj)"
+        }
+        return dispatch.selectedTarget.displayName
+    }
 
-                let projects = availableTargetProjects
-                if !projects.isEmpty {
-                    Menu("工作目录") {
-                        Button {
-                            dispatch.selectedProject = ""
-                        } label: {
-                            Label(
-                                "自动路由",
-                                systemImage: dispatch.selectedProject.isEmpty ? "checkmark" : "sparkles"
-                            )
-                        }
-                        Divider()
-                        ForEach(projects, id: \.self) { path in
-                            let leaf = (path as NSString).lastPathComponent
-                            Button {
-                                dispatch.selectedProject = path
-                            } label: {
-                                Label(
-                                    leaf,
-                                    systemImage: dispatch.selectedProject == path ? "checkmark" : "folder"
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+    var body: some View {
+        let title = displayTitle
+        let clampedLabelWidth = WebPreviewView.clampedTargetLabelWidth(for: title)
 
-            if !recentThreads.isEmpty {
-                Divider()
-                Menu("关联已有会话") {
-                    ForEach(recentThreads) { thread in
-                        Button {
-                            webPreview.bindTask(thread.task.taskRef, to: paneID)
-                        } label: {
-                            let isCurrent = task.map { store.threadIdentity(for: $0) == thread.id } ?? false
-                            Label(
-                                thread.title,
-                                systemImage: isCurrent ? "checkmark" : "bubble.left.and.bubble.right"
-                            )
-                        }
-                    }
-                }
-            }
+        return Button {
+            presentNativeMenu()
         } label: {
-            HStack(spacing: 4.5) {
+            HStack(spacing: 5) {
                 if let task {
+                    let status = store.status(of: task)
                     StatusGlyphView(
-                        glyph: store.status(of: task).glyph,
-                        color: store.status(of: task).color,
-                        size: 9
+                        glyph: status.glyph,
+                        color: status.color,
+                        size: 10
                     )
-                    Text(store.threadTitle(for: task))
-                        .interfaceFont(size: 11, weight: .medium)
-                        .foregroundStyle(targetPillHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 132, alignment: .leading)
+                    .frame(width: 12, height: 12)
                 } else if isResolving {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.6)
+                    LayerSpinner(color: DS.Palette.running)
                         .frame(width: 10, height: 10)
-                    Text("连接中…")
-                        .interfaceFont(size: 11, weight: .regular)
-                        .foregroundStyle(DS.Palette.textSecondary)
-                        .lineLimit(1)
+                        .frame(width: 12, height: 12)
                 } else {
                     Image(systemName: dispatch.selectedTarget.isSSH ? "network" : "laptopcomputer")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(targetPillHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
-                    Text(
-                        selectedProjectName.map { "\(dispatch.selectedTarget.displayName) · \($0)" }
-                            ?? dispatch.selectedTarget.displayName
-                    )
-                    .interfaceFont(size: 11, weight: .regular)
-                    .foregroundStyle(targetPillHovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 140, alignment: .leading)
+                        .foregroundStyle(hovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                        .frame(width: 12, height: 12)
                 }
+
+                Text(title)
+                    .interfaceFont(size: 11.5, weight: .regular)
+                    .foregroundStyle(hovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: clampedLabelWidth, alignment: .leading)
+
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(DS.Palette.textTertiary)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .frame(height: 24)
+            .frame(maxWidth: WebPreviewView.maxTargetPillTotalWidth)
             .background(
                 Capsule()
-                    .fill(targetPillHovering ? Color.primary.opacity(0.06) : Color.clear)
+                    .fill(hovering ? Color.primary.opacity(0.06) : Color.clear)
             )
+            .background(PopupMenuAnchorRepresentable(holder: anchorHolder))
             .contentShape(Capsule())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .focusable(false)
         .fixedSize()
-        .onHover { targetPillHovering = $0 }
-        .help(task != nil ? "当前关联会话（点击可分屏查看或切换为新任务）" : "目标运行主机与工作目录")
+        .onHover { hovering = $0 }
+        .help(
+            task.map { "\(store.threadTitle(for: $0))\n点击可分屏查看会话或切换为新建任务" }
+                ?? "目标运行主机：\(displayTitle)"
+        )
+    }
+
+    private func presentNativeMenu() {
+        guard let anchorView = anchorHolder.view else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        var retainedActions: [ClosureMenuTarget] = []
+
+        func addAction(
+            _ title: String,
+            symbol: String? = nil,
+            checked: Bool = false,
+            to targetMenu: NSMenu = menu,
+            handler: @escaping @MainActor () -> Void
+        ) {
+            let item = NSMenuItem(title: title, action: #selector(ClosureMenuTarget.invoke), keyEquivalent: "")
+            let target = ClosureMenuTarget(handler: handler)
+            retainedActions.append(target)
+            item.target = target
+            item.representedObject = target
+            if checked {
+                item.state = .on
+            } else if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+                item.image = img.withSymbolConfiguration(cfg) ?? img
+            }
+            targetMenu.addItem(item)
+        }
+
+        if let ref = boundTaskRef {
+            if !isSplit {
+                addAction("在左侧分屏查看对话", symbol: "rectangle.split.2x1") {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        workspace.splitDesignPreviewWithConversation(taskRef: ref)
+                    }
+                }
+            }
+            if let task {
+                addAction("在新标签页查看对话", symbol: "plus.square.on.square") {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        workspace.open(task: task, store: store, placement: .newTab)
+                    }
+                }
+            }
+            menu.addItem(.separator())
+            addAction("切换为新建任务", symbol: "plus.bubble") {
+                webPreview.unbindTask(for: paneID)
+            }
+        } else {
+            let header = NSMenuItem(title: "运行主机", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+
+            addAction("此计算机", symbol: "laptopcomputer", checked: dispatch.selectedTarget == .local) {
+                dispatch.selectedTarget = .local
+                Task { await dispatch.probeSelectedTargetIfNeeded() }
+            }
+            for host in dispatch.hosts {
+                let selected = dispatch.selectedTarget == .ssh(alias: host.alias)
+                addAction(host.alias, symbol: "network", checked: selected) {
+                    dispatch.selectedTarget = .ssh(alias: host.alias)
+                    Task { await dispatch.probeSelectedTargetIfNeeded() }
+                }
+            }
+
+            let projects = availableTargetProjects
+            if !projects.isEmpty {
+                menu.addItem(.separator())
+                let projectSubmenu = NSMenu(title: "工作目录")
+                projectSubmenu.autoenablesItems = false
+                addAction("自动路由", symbol: "sparkles", checked: dispatch.selectedProject.isEmpty, to: projectSubmenu) {
+                    dispatch.selectedProject = ""
+                }
+                projectSubmenu.addItem(.separator())
+                for path in projects {
+                    let leaf = (path as NSString).lastPathComponent
+                    addAction(leaf, symbol: "folder", checked: dispatch.selectedProject == path, to: projectSubmenu) {
+                        dispatch.selectedProject = path
+                    }
+                }
+                let subItem = NSMenuItem(title: "工作目录", action: nil, keyEquivalent: "")
+                subItem.submenu = projectSubmenu
+                menu.addItem(subItem)
+            }
+        }
+
+        let recentThreads = Array(workspace.sidebarThreads(store: store).prefix(8))
+        if !recentThreads.isEmpty {
+            menu.addItem(.separator())
+            let threadSubmenu = NSMenu(title: "关联已有会话")
+            threadSubmenu.autoenablesItems = false
+            for thread in recentThreads {
+                let isCurrent = task.map { store.threadIdentity(for: $0) == thread.id } ?? false
+                addAction(thread.title, symbol: "bubble.left.and.bubble.right", checked: isCurrent, to: threadSubmenu) {
+                    webPreview.bindTask(thread.task.taskRef, to: paneID)
+                }
+            }
+            let subItem = NSMenuItem(title: "关联已有会话", action: nil, keyEquivalent: "")
+            subItem.submenu = threadSubmenu
+            menu.addItem(subItem)
+        }
+
+        anchorHolder.retainedTargets = retainedActions
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchorView.bounds.height + 4), in: anchorView)
+        anchorHolder.retainedTargets = []
     }
 }
 
-// MARK: - Compact Toolbar Icon Button
+@MainActor
+private final class PopupMenuAnchorHolder {
+    weak var view: NSView?
+    var retainedTargets: [ClosureMenuTarget] = []
+}
 
-private struct WebToolbarIconButton: View {
+private struct PopupMenuAnchorRepresentable: NSViewRepresentable {
+    let holder: PopupMenuAnchorHolder
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        holder.view = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        holder.view = nsView
+    }
+}
+
+@MainActor
+private final class ClosureMenuTarget: NSObject {
+    private let handler: @MainActor () -> Void
+
+    init(handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+    }
+
+    @objc func invoke() {
+        handler()
+    }
+}
+
+// MARK: - Circular Glass Toolbar Icon Button (Matched 1:1 with PaneFloatingIconButton)
+
+private struct WebGlassIconButton: View {
     let systemName: String
-    var size: CGFloat = 12
+    var iconSize: CGFloat = 11.5
+    var active: Bool = false
     var disabled: Bool = false
     let help: String
     let action: () -> Void
@@ -732,18 +831,18 @@ private struct WebToolbarIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: size, weight: .regular))
+                .font(.system(size: iconSize, weight: .regular))
                 .foregroundStyle(
                     disabled
-                        ? DS.Palette.textTertiary.opacity(0.45)
-                        : (hovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
+                        ? DS.Palette.textTertiary.opacity(0.42)
+                        : (active || hovering ? DS.Palette.textPrimary : DS.Palette.textSecondary)
                 )
-                .frame(width: 25, height: 25)
+                .frame(width: 26, height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(!disabled && hovering ? DS.Palette.hover : Color.clear)
+                    Circle()
+                        .fill(Color.primary.opacity(disabled ? 0 : (active ? 0.12 : (hovering ? 0.08 : 0))))
                 )
-                .contentShape(Rectangle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .focusable(false)
