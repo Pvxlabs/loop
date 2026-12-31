@@ -16,6 +16,103 @@ struct WorkspaceTabStrip: View {
         let needsScroll: Bool
     }
 
+    static let tabHeight: CGFloat = 35
+    static let dragActivationThreshold: CGFloat = 3.5
+    static let slotSwapHysteresis: CGFloat = 0.54
+
+    static func tabStride(tabWidth: CGFloat) -> CGFloat {
+        max(1, tabWidth - Layout.overlap)
+    }
+
+    static func totalRowWidth(tabCount: Int, tabWidth: CGFloat) -> CGFloat {
+        guard tabCount > 0 else { return 0 }
+        return CGFloat(tabCount) * tabWidth - CGFloat(max(0, tabCount - 1)) * Layout.overlap
+    }
+
+    static func tabFrame(at index: Int, tabWidth: CGFloat, height: CGFloat = tabHeight) -> CGRect {
+        CGRect(x: CGFloat(index) * tabStride(tabWidth: tabWidth), y: 0, width: tabWidth, height: height)
+    }
+
+    /// Flipped (`y = 0` at top) hit rect for a tab's `×` close button (`20x20pt` target around `16x16pt` circle).
+    static func closeButtonHitRect(forTabFrame frame: CGRect, compact: Bool, isActive: Bool) -> CGRect {
+        let trailingPad: CGFloat = compact ? 11 : 14
+        let bottomPad: CGFloat = isActive ? 1 : 3
+        let centerX = frame.maxX - trailingPad - 8
+        let centerY = (frame.height - bottomPad) / 2
+        return CGRect(x: centerX - 10, y: centerY - 10, width: 20, height: 20)
+    }
+
+    /// Hit-tests tabs respecting visual Z-order (`active` > `hovered` > back-to-front) inside `8pt` overlap zones.
+    static func hitTestTabIndex(
+        at point: CGPoint,
+        tabIDs: [UUID],
+        activeTabID: UUID,
+        hoveredTabID: UUID?,
+        tabWidth: CGFloat,
+        height: CGFloat = tabHeight
+    ) -> Int? {
+        guard !tabIDs.isEmpty, point.y >= 0, point.y <= height else { return nil }
+        var orderedIndices: [Int] = []
+        orderedIndices.reserveCapacity(tabIDs.count)
+        if let activeIdx = tabIDs.firstIndex(of: activeTabID) {
+            orderedIndices.append(activeIdx)
+        }
+        if let hoveredTabID,
+           hoveredTabID != activeTabID,
+           let hoveredIdx = tabIDs.firstIndex(of: hoveredTabID) {
+            orderedIndices.append(hoveredIdx)
+        }
+        for idx in tabIDs.indices.reversed() where !orderedIndices.contains(idx) {
+            orderedIndices.append(idx)
+        }
+        for idx in orderedIndices {
+            if tabFrame(at: idx, tabWidth: tabWidth, height: height).contains(point) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    /// Clamped absolute leading-X coordinate inside the tab row for a dragged tab.
+    static func clampedTabX(
+        initialSlot: Int,
+        rawDeltaX: CGFloat,
+        tabCount: Int,
+        tabWidth: CGFloat
+    ) -> CGFloat {
+        guard tabCount > 1 else { return 0 }
+        let stride = tabStride(tabWidth: tabWidth)
+        let initialX = CGFloat(initialSlot) * stride
+        let maxX = CGFloat(tabCount - 1) * stride
+        return min(max(initialX + rawDeltaX, 0), maxX)
+    }
+
+    /// Computes the Chrome-style clamped target slot and zero-jump cursor-locked residual `offset(x:)`.
+    static func targetSlotForDrag(
+        initialSlot: Int,
+        currentSlot: Int,
+        rawDeltaX: CGFloat,
+        tabCount: Int,
+        tabWidth: CGFloat
+    ) -> (slot: Int, residualOffsetX: CGFloat) {
+        guard tabCount > 1 else { return (0, 0) }
+        let stride = tabStride(tabWidth: tabWidth)
+        let minDX = -CGFloat(initialSlot) * stride
+        let maxDX = CGFloat(tabCount - 1 - initialSlot) * stride
+        let clampedDX = min(max(rawDeltaX, minDX), maxDX)
+        let virtualSlot = CGFloat(initialSlot) + clampedDX / stride
+
+        var slot = min(max(currentSlot, 0), tabCount - 1)
+        while slot < tabCount - 1 && virtualSlot > CGFloat(slot) + slotSwapHysteresis {
+            slot += 1
+        }
+        while slot > 0 && virtualSlot < CGFloat(slot) - slotSwapHysteresis {
+            slot -= 1
+        }
+        let residual = clampedDX - CGFloat(slot - initialSlot) * stride
+        return (slot, residual)
+    }
+
     static func computeLayout(tabCount: Int, availableWidth: CGFloat) -> Layout {
         let clampedAvailable = max(0, floor(availableWidth))
         guard tabCount > 0 else {
@@ -45,6 +142,9 @@ struct WorkspaceTabStrip: View {
     let flushLeadingEdge: Bool
     let webPreviewTitleRevision: UInt64
     @State private var hoveredTabID: UUID?
+    @State private var closeHoveredTabID: UUID?
+    @State private var draggedTabID: UUID?
+    @State private var draggedTabX: CGFloat = 0
 
     init(
         store: MonitorStore,
@@ -72,11 +172,13 @@ struct WorkspaceTabStrip: View {
                         proxy.scrollTo(workspace.activeTabID, anchor: .trailing)
                     }
                     .onChange(of: workspace.activeTabID) { _, activeID in
+                        guard draggedTabID == nil else { return }
                         withAnimation(.easeOut(duration: 0.16)) {
                             proxy.scrollTo(activeID, anchor: .center)
                         }
                     }
                     .onChange(of: workspace.tabs.count) { _, _ in
+                        guard draggedTabID == nil else { return }
                         withAnimation(.easeOut(duration: 0.16)) {
                             proxy.scrollTo(workspace.activeTabID, anchor: .trailing)
                         }
@@ -90,19 +192,61 @@ struct WorkspaceTabStrip: View {
         .captureGeometry("list")
     }
 
+    private func canCloseTab(_ tab: WorkspaceTab, totalCount: Int) -> Bool {
+        totalCount > 1 || !tab.left.target.isNewChat || tab.hasSplit
+    }
+
+    private func syncFirstTabLeadingLiftState(tabs: [WorkspaceTab], draggedID: UUID?, tabX: CGFloat) {
+        let lifted = flushLeadingEdge &&
+            draggedID != nil &&
+            tabs.first?.id == draggedID &&
+            tabX > 0.5
+        if workspace.isFirstTabDraggedOffLeadingEdge != lifted {
+            workspace.isFirstTabDraggedOffLeadingEdge = lifted
+        }
+    }
+
     private var tabRow: some View {
         _ = webPreviewTitleRevision
         let tabs = workspace.tabs
-        return HStack(spacing: -Layout.overlap) {
+        let stride = Self.tabStride(tabWidth: layout.tabWidth)
+        let rowWidth = Self.totalRowWidth(tabCount: tabs.count, tabWidth: layout.tabWidth)
+        let tabSnapshots: [TabDragItemSnapshot] = tabs.map { tab in
+            TabDragItemSnapshot(
+                id: tab.id,
+                title: workspace.tabTitle(tab, store: store),
+                isActive: tab.id == workspace.activeTabID,
+                canClose: canCloseTab(tab, totalCount: tabs.count)
+            )
+        }
+
+        return ZStack(alignment: .topLeading) {
+            // ScrollViewReader anchor frames when needsScroll is true (>10 tabs)
+            HStack(spacing: -Layout.overlap) {
+                ForEach(tabs) { tab in
+                    Color.clear
+                        .frame(width: layout.tabWidth, height: 1)
+                        .id(tab.id)
+                }
+            }
+            .allowsHitTesting(false)
+
             ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
+                let slotX = CGFloat(index) * stride
                 let isActive = tab.id == workspace.activeTabID
-                let isHovered = tab.id == hoveredTabID
-                let isFlushFirst = index == 0 && flushLeadingEdge
+                let isDraggingThis = tab.id == draggedTabID
+                let chipX = isDraggingThis ? draggedTabX : slotX
+                let isLiftedFromSlot = isDraggingThis && abs(draggedTabX - slotX) > 0.5
+                let isHovered = draggedTabID == nil && tab.id == hoveredTabID
+                let isCloseHovered = draggedTabID == nil && tab.id == closeHoveredTabID
+                let isFlushFirst = index == 0 && flushLeadingEdge && !(isDraggingThis && draggedTabX > 0.5)
                 let nextTab = index + 1 < tabs.count ? tabs[index + 1] : nil
                 let showTrailingDivider: Bool = {
                     guard let next = nextTab else { return false }
-                    if isActive || isHovered { return false }
-                    if next.id == workspace.activeTabID || next.id == hoveredTabID { return false }
+                    if isActive || isHovered || isDraggingThis { return false }
+                    if next.id == workspace.activeTabID || next.id == hoveredTabID || next.id == draggedTabID {
+                        return false
+                    }
                     return true
                 }()
 
@@ -110,23 +254,80 @@ struct WorkspaceTabStrip: View {
                     title: workspace.tabTitle(tab, store: store),
                     width: layout.tabWidth,
                     isActive: isActive,
+                    isHovered: isHovered,
+                    isCloseHovered: isCloseHovered,
                     isFlushFirst: isFlushFirst,
+                    isDragging: isLiftedFromSlot,
                     hasSplit: tab.hasSplit,
-                    canClose: tabs.count > 1 || !tab.left.target.isNewChat || tab.hasSplit,
-                    showTrailingDivider: showTrailingDivider,
-                    onSelect: { workspace.selectTabAndSyncSettings(tab.id) },
-                    onClose: { workspace.closeTab(tab.id) },
-                    onHoverChanged: { inside in
-                        if inside {
-                            hoveredTabID = tab.id
-                        } else if hoveredTabID == tab.id {
-                            hoveredTabID = nil
-                        }
-                    }
+                    canClose: canCloseTab(tab, totalCount: tabs.count),
+                    showTrailingDivider: showTrailingDivider
                 )
-                .id(tab.id)
-                .zIndex(isActive ? 2 : (isHovered ? 1 : 0))
+                .offset(x: chipX)
+                .transaction { tx in
+                    if isDraggingThis {
+                        tx.disablesAnimations = true
+                        tx.animation = nil
+                    }
+                }
+                .zIndex(isDraggingThis ? 10 : (isActive ? 2 : (isHovered ? 1 : 0)))
             }
+        }
+        .frame(width: rowWidth, height: Self.tabHeight, alignment: .topLeading)
+        .overlay {
+            WorkspaceTabDragOverlay(
+                tabs: tabSnapshots,
+                activeTabID: workspace.activeTabID,
+                tabWidth: layout.tabWidth,
+                onHoverChanged: { nextHovered, nextCloseHovered in
+                    if hoveredTabID != nextHovered { hoveredTabID = nextHovered }
+                    if closeHoveredTabID != nextCloseHovered { closeHoveredTabID = nextCloseHovered }
+                },
+                onSelectTab: { id in
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        workspace.selectTabAndSyncSettings(id)
+                    }
+                },
+                onCloseTab: { id in
+                    if hoveredTabID == id { hoveredTabID = nil }
+                    if closeHoveredTabID == id { closeHoveredTabID = nil }
+                    workspace.closeTab(id)
+                },
+                onDragPositionChanged: { id, tabX in
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        draggedTabID = id
+                        draggedTabX = tabX
+                        syncFirstTabLeadingLiftState(tabs: workspace.tabs, draggedID: id, tabX: tabX)
+                    }
+                },
+                onMoveTab: { id, targetSlot, tabX in
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        draggedTabID = id
+                        draggedTabX = tabX
+                    }
+                    withAnimation(.snappy(duration: 0.18, extraBounce: 0)) {
+                        workspace.moveTab(id: id, toIndex: targetSlot)
+                    }
+                    withTransaction(tx) {
+                        syncFirstTabLeadingLiftState(tabs: workspace.tabs, draggedID: id, tabX: tabX)
+                    }
+                },
+                onDragEnded: {
+                    withAnimation(.snappy(duration: 0.15, extraBounce: 0)) {
+                        draggedTabID = nil
+                        workspace.isFirstTabDraggedOffLeadingEdge = false
+                    }
+                }
+            )
+            .frame(width: rowWidth, height: Self.tabHeight)
         }
     }
 }
@@ -268,27 +469,310 @@ struct ChromeTabOutlineShape: Shape {
     }
 }
 
+struct TabDragItemSnapshot: Equatable {
+    let id: UUID
+    let title: String
+    let isActive: Bool
+    let canClose: Bool
+}
+
+/// Dedicated AppKit event surface covering the tab row (`mouseDownCanMoveWindow == false`).
+/// Guarantees clicking or dragging on ANY tab never initiates an `NSWindow` titlebar drag,
+/// while implementing 120Hz cursor-locked Chrome horizontal tab reordering, immediate
+/// mouse-down tab activation, close-button click/cancel tracking, and middle-click close.
+struct WorkspaceTabDragOverlay: NSViewRepresentable {
+    let tabs: [TabDragItemSnapshot]
+    let activeTabID: UUID
+    let tabWidth: CGFloat
+    let onHoverChanged: (UUID?, UUID?) -> Void
+    let onSelectTab: (UUID) -> Void
+    let onCloseTab: (UUID) -> Void
+    let onDragPositionChanged: (UUID, CGFloat) -> Void
+    let onMoveTab: (UUID, Int, CGFloat) -> Void
+    let onDragEnded: () -> Void
+
+    func makeNSView(context: Context) -> StripTabDragNSView {
+        let view = StripTabDragNSView()
+        applyProps(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: StripTabDragNSView, context: Context) {
+        applyProps(to: nsView)
+    }
+
+    private func applyProps(to view: StripTabDragNSView) {
+        view.tabs = tabs
+        view.activeTabID = activeTabID
+        view.tabWidth = tabWidth
+        view.onHoverChanged = onHoverChanged
+        view.onSelectTab = onSelectTab
+        view.onCloseTab = onCloseTab
+        view.onDragPositionChanged = onDragPositionChanged
+        view.onMoveTab = onMoveTab
+        view.onDragEnded = onDragEnded
+        view.reconcileActiveDragIfNeeded()
+    }
+}
+
+final class StripTabDragNSView: NSView {
+    var tabs: [TabDragItemSnapshot] = []
+    var activeTabID: UUID = UUID()
+    var tabWidth: CGFloat = WorkspaceTabStrip.Layout.maxTabWidth
+    var onHoverChanged: ((UUID?, UUID?) -> Void)?
+    var onSelectTab: ((UUID) -> Void)?
+    var onCloseTab: ((UUID) -> Void)?
+    var onDragPositionChanged: ((UUID, CGFloat) -> Void)?
+    var onMoveTab: ((UUID, Int, CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    private var trackingArea: NSTrackingArea?
+    private var currentHoveredTabID: UUID?
+    private var currentCloseHoveredTabID: UUID?
+
+    // Active interaction state
+    private var pressingCloseTabID: UUID?
+    private var draggedTabID: UUID?
+    private var dragStartWindowX: CGFloat = 0
+    private var dragInitialSlot: Int = 0
+    private var dragCurrentSlot: Int = 0
+    private var hasExceededThreshold = false
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func reconcileActiveDragIfNeeded() {
+        if let activeDrag = draggedTabID, !tabs.contains(where: { $0.id == activeDrag }) {
+            let wasDragging = hasExceededThreshold
+            draggedTabID = nil
+            hasExceededThreshold = false
+            if wasDragging { onDragEnded?() }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let options: NSTrackingArea.Options = [
+            .mouseEnteredAndExited,
+            .mouseMoved,
+            .activeAlways,
+            .inVisibleRect,
+        ]
+        let area = NSTrackingArea(rect: bounds, options: options, owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func resolveHit(at localPoint: CGPoint) -> (index: Int, tab: TabDragItemSnapshot, onCloseButton: Bool)? {
+        let ids = tabs.map(\.id)
+        guard let idx = WorkspaceTabStrip.hitTestTabIndex(
+            at: localPoint,
+            tabIDs: ids,
+            activeTabID: activeTabID,
+            hoveredTabID: currentHoveredTabID,
+            tabWidth: tabWidth,
+            height: bounds.height > 0 ? bounds.height : WorkspaceTabStrip.tabHeight
+        ) else {
+            return nil
+        }
+        let tab = tabs[idx]
+        let showingClose = (tab.isActive || currentHoveredTabID == tab.id || pressingCloseTabID == tab.id) && tab.canClose
+        if showingClose {
+            let frame = WorkspaceTabStrip.tabFrame(
+                at: idx,
+                tabWidth: tabWidth,
+                height: bounds.height > 0 ? bounds.height : WorkspaceTabStrip.tabHeight
+            )
+            let closeRect = WorkspaceTabStrip.closeButtonHitRect(
+                forTabFrame: frame,
+                compact: tabWidth < 160,
+                isActive: tab.isActive
+            )
+            if closeRect.contains(localPoint) {
+                return (idx, tab, true)
+            }
+        }
+        return (idx, tab, false)
+    }
+
+    private func updateHover(with event: NSEvent) {
+        guard draggedTabID == nil else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if let hit = resolveHit(at: pt) {
+            let closeID: UUID? = hit.onCloseButton ? hit.tab.id : nil
+            publishHover(tabID: hit.tab.id, closeID: closeID, tooltip: hit.onCloseButton ? "关闭标签页" : hit.tab.title)
+        } else {
+            publishHover(tabID: nil, closeID: nil, tooltip: nil)
+        }
+    }
+
+    private func publishHover(tabID: UUID?, closeID: UUID?, tooltip: String?) {
+        if toolTip != tooltip {
+            toolTip = tooltip
+        }
+        if currentHoveredTabID != tabID || currentCloseHoveredTabID != closeID {
+            currentHoveredTabID = tabID
+            currentCloseHoveredTabID = closeID
+            onHoverChanged?(tabID, closeID)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updateHover(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHover(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard draggedTabID == nil, pressingCloseTabID == nil else { return }
+        publishHover(tabID: nil, closeID: nil, tooltip: nil)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard let hit = resolveHit(at: pt) else { return }
+
+        if hit.onCloseButton {
+            pressingCloseTabID = hit.tab.id
+            publishHover(tabID: hit.tab.id, closeID: hit.tab.id, tooltip: "关闭标签页")
+            return
+        }
+
+        pressingCloseTabID = nil
+        // Chrome activates a tab immediately on mouse-down so dragging always moves the active tab.
+        if hit.tab.id != activeTabID {
+            activeTabID = hit.tab.id
+            onSelectTab?(hit.tab.id)
+        }
+        draggedTabID = hit.tab.id
+        dragStartWindowX = event.locationInWindow.x
+        dragInitialSlot = hit.index
+        dragCurrentSlot = hit.index
+        hasExceededThreshold = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let closeID = pressingCloseTabID {
+            let pt = convert(event.locationInWindow, from: nil)
+            if let idx = tabs.firstIndex(where: { $0.id == closeID }) {
+                let frame = WorkspaceTabStrip.tabFrame(
+                    at: idx,
+                    tabWidth: tabWidth,
+                    height: bounds.height > 0 ? bounds.height : WorkspaceTabStrip.tabHeight
+                )
+                let closeRect = WorkspaceTabStrip.closeButtonHitRect(
+                    forTabFrame: frame,
+                    compact: tabWidth < 160,
+                    isActive: tabs[idx].isActive
+                )
+                let stillInside = closeRect.contains(pt)
+                publishHover(tabID: stillInside ? closeID : nil, closeID: stillInside ? closeID : nil, tooltip: nil)
+            }
+            return
+        }
+
+        guard let tabID = draggedTabID else { return }
+        guard tabs.count > 1 else { return }
+
+        let rawDX = event.locationInWindow.x - dragStartWindowX
+        if !hasExceededThreshold {
+            guard abs(rawDX) >= WorkspaceTabStrip.dragActivationThreshold else { return }
+            hasExceededThreshold = true
+            publishHover(tabID: nil, closeID: nil, tooltip: nil)
+        }
+
+        let tabX = WorkspaceTabStrip.clampedTabX(
+            initialSlot: dragInitialSlot,
+            rawDeltaX: rawDX,
+            tabCount: tabs.count,
+            tabWidth: tabWidth
+        )
+        let computed = WorkspaceTabStrip.targetSlotForDrag(
+            initialSlot: dragInitialSlot,
+            currentSlot: dragCurrentSlot,
+            rawDeltaX: rawDX,
+            tabCount: tabs.count,
+            tabWidth: tabWidth
+        )
+        if computed.slot != dragCurrentSlot {
+            dragCurrentSlot = computed.slot
+            onMoveTab?(tabID, computed.slot, tabX)
+        } else {
+            onDragPositionChanged?(tabID, tabX)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let closeID = pressingCloseTabID {
+            pressingCloseTabID = nil
+            let pt = convert(event.locationInWindow, from: nil)
+            if let idx = tabs.firstIndex(where: { $0.id == closeID }) {
+                let frame = WorkspaceTabStrip.tabFrame(
+                    at: idx,
+                    tabWidth: tabWidth,
+                    height: bounds.height > 0 ? bounds.height : WorkspaceTabStrip.tabHeight
+                )
+                let closeRect = WorkspaceTabStrip.closeButtonHitRect(
+                    forTabFrame: frame,
+                    compact: tabWidth < 160,
+                    isActive: tabs[idx].isActive
+                )
+                if closeRect.contains(pt) {
+                    onCloseTab?(closeID)
+                    return
+                }
+            }
+            updateHover(with: event)
+            return
+        }
+
+        let wasDragging = hasExceededThreshold && draggedTabID != nil
+        draggedTabID = nil
+        hasExceededThreshold = false
+        if wasDragging {
+            onDragEnded?()
+        }
+        updateHover(with: event)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        // Chrome desktop middle-click closes the clicked tab when closable.
+        if event.buttonNumber == 2 {
+            let pt = convert(event.locationInWindow, from: nil)
+            if let hit = resolveHit(at: pt), hit.tab.canClose {
+                onCloseTab?(hit.tab.id)
+                return
+            }
+        }
+        super.otherMouseUp(with: event)
+    }
+}
+
 private struct WorkspaceTabChip: View {
     let title: String
     let width: CGFloat
     let isActive: Bool
+    let isHovered: Bool
+    let isCloseHovered: Bool
     let isFlushFirst: Bool
+    let isDragging: Bool
     let hasSplit: Bool
     let canClose: Bool
     let showTrailingDivider: Bool
-    let onSelect: () -> Void
-    let onClose: () -> Void
-    let onHoverChanged: (Bool) -> Void
 
-    @State private var hovering = false
-    @State private var closeHovering = false
     @Environment(\.displayScale) private var displayScale
 
-    private static let tabHeight: CGFloat = 35
+    private static let tabHeight: CGFloat = WorkspaceTabStrip.tabHeight
     private var hairlineWidth: CGFloat { 1 / max(displayScale, 1) }
 
     var body: some View {
-        let showingClose = (isActive || hovering) && canClose
+        let showingClose = (isActive || isHovered) && canClose && !isDragging
         let compact = width < 160
         // Keep horizontal padding invariant across hover / close-button visibility so the
         // title never shifts or jitters when the close button fades in on hover.
@@ -305,6 +789,7 @@ private struct WorkspaceTabChip: View {
                 )
                 .fill(DS.Palette.surface)
                 .padding(.bottom, -1)
+                .shadow(color: .black.opacity(isDragging ? 0.14 : 0), radius: isDragging ? 5 : 0, y: 1)
                 ChromeTabOutlineShape(
                     topRadius: tabTopRadius,
                     bottomRadius: 8,
@@ -313,7 +798,7 @@ private struct WorkspaceTabChip: View {
                     leadingBottomExtension: isFlushFirst ? 1 : 0
                 )
                 .stroke(DS.Palette.border, lineWidth: hairlineWidth)
-            } else if hovering {
+            } else if isHovered {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(0.06))
                     .padding(.leading, isFlushFirst ? 2 : 9)
@@ -330,7 +815,7 @@ private struct WorkspaceTabChip: View {
                 }
                 Text(title)
                     .interfaceFont(size: 12.5, weight: isActive ? .medium : .regular)
-                    .foregroundStyle(isActive ? DS.Palette.textPrimary : (hovering ? DS.Palette.textPrimary : DS.Palette.textSecondary))
+                    .foregroundStyle(isActive ? DS.Palette.textPrimary : (isHovered ? DS.Palette.textPrimary : DS.Palette.textSecondary))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -341,41 +826,26 @@ private struct WorkspaceTabChip: View {
         }
         .overlay(alignment: .trailing) {
             if showingClose {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(closeHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
-                        .frame(width: 16, height: 16)
-                        .background(
-                            Circle()
-                                .fill(closeHovering ? Color.primary.opacity(0.10) : Color.clear)
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .onHover { closeHovering = $0 }
-                .padding(.trailing, compact ? 11 : 14)
-                .padding(.bottom, isActive ? 1 : 3)
-                .help("关闭标签页")
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(isCloseHovered ? DS.Palette.textPrimary : DS.Palette.textTertiary)
+                    .frame(width: 16, height: 16)
+                    .background(
+                        Circle()
+                            .fill(isCloseHovered ? Color.primary.opacity(0.10) : Color.clear)
+                    )
+                    .padding(.trailing, compact ? 11 : 14)
+                    .padding(.bottom, isActive ? 1 : 3)
             } else if showTrailingDivider {
                 Rectangle()
                     .fill(Color.primary.opacity(0.14))
                     .frame(width: 1, height: 15)
                     .padding(.trailing, 4)
                     .padding(.bottom, 3)
-                    .allowsHitTesting(false)
             }
         }
         .frame(width: width, height: Self.tabHeight)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .onHover { inside in
-            hovering = inside
-            if !inside { closeHovering = false }
-            onHoverChanged(inside)
-        }
-        .help(title)
+        .allowsHitTesting(false)
     }
 }
 
@@ -403,7 +873,7 @@ struct WorkspaceCanvasView: View {
     private var borderWidth: CGFloat { 1 / max(displayScale, 1) }
     private var effectiveSplitFraction: CGFloat { liveSplitFraction ?? workspace.splitFraction }
     private var firstTabFlushActive: Bool {
-        flushLeadingTab && workspace.tabs.first?.id == workspace.activeTabID
+        flushLeadingTab && workspace.tabs.first?.id == workspace.activeTabID && !workspace.isFirstTabDraggedOffLeadingEdge
     }
     private var canvasShape: PanelShape {
         PanelShape(

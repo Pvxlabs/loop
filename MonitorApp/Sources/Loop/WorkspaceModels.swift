@@ -201,6 +201,9 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var workspaceCollapsed = false
     @Published private(set) var recentLimit = 10
     @Published private(set) var expandedProjects: Set<String>
+    /// True while the leading tab (index 0) is actively dragged away from `x == 0`,
+    /// allowing the canvas top-left corner to round smoothly instead of leaving a sharp notch.
+    @Published var isFirstTabDraggedOffLeadingEdge = false
     /// When true, the left sidebar switches into Linear-style Settings navigation.
     @Published private(set) var isSettingsMode = false
     @Published private(set) var activeSettingsSection: SettingsSection = .instructions
@@ -561,6 +564,16 @@ final class WorkspaceStore: ObservableObject {
         guard tabs.contains(where: { $0.id == id }) else { return }
         activeTabID = id
         reconcileSidebarForLayout()
+    }
+
+    /// Reorders `id` to `targetIndex` in-place during Chrome-style horizontal tab dragging.
+    func moveTab(id: UUID, toIndex targetIndex: Int) {
+        guard tabs.count > 1,
+              let fromIndex = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let clamped = Swift.max(0, Swift.min(tabs.count - 1, targetIndex))
+        guard fromIndex != clamped else { return }
+        let moved = tabs.remove(at: fromIndex)
+        tabs.insert(moved, at: clamped)
     }
 
     func newTab() {

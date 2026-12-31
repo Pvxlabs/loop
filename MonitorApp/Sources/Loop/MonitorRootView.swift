@@ -207,15 +207,24 @@ struct MonitorRootView: View {
                         availableWidth: max(0, tabZoneGeo.size.width - leadingInset)
                     )
                     HStack(spacing: 0) {
-                        WorkspaceTabStrip(
-                            store: store,
-                            workspace: workspace,
-                            layout: layout,
-                            flushLeadingEdge: pinnedSidebar,
-                            webPreviewTitleRevision: webPreview.titleRevision
-                        )
-                        .padding(.top, 9)
-                        .padding(.leading, leadingInset)
+                        VStack(spacing: 0) {
+                            WindowDragRegion()
+                                .frame(height: 9)
+                            HStack(spacing: 0) {
+                                if leadingInset > 0 {
+                                    WindowDragRegion()
+                                        .frame(width: leadingInset, height: 35)
+                                }
+                                WorkspaceTabStrip(
+                                    store: store,
+                                    workspace: workspace,
+                                    layout: layout,
+                                    flushLeadingEdge: pinnedSidebar,
+                                    webPreviewTitleRevision: webPreview.titleRevision
+                                )
+                                .frame(width: layout.stripWidth, height: 35, alignment: .bottomLeading)
+                            }
+                        }
                         .frame(
                             width: layout.stripWidth + leadingInset,
                             height: DS.Metric.contentHeaderHeight,
@@ -281,7 +290,12 @@ struct MonitorRootView: View {
         }
         .frame(height: DS.Metric.contentHeaderHeight)
         .captureGeometry("header")
-        .background(DS.Palette.canvas)
+        .background {
+            ZStack {
+                DS.Palette.canvas
+                WindowDragRegion()
+            }
+        }
     }
 
     private func toggleSidebarSearch() {

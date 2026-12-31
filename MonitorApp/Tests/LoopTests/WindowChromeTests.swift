@@ -173,6 +173,150 @@ final class WindowChromeTests: XCTestCase {
     }
 
     @MainActor
+    func testChromeTabDragReordersTabsWithoutMovingWindowAndPreservesBlankAreaWindowDrag() {
+        _ = NSApplication.shared
+        let store = MonitorStore()
+        let workspace = WorkspaceStore()
+        workspace.newTab()
+        workspace.newTab()
+        XCTAssertEqual(workspace.tabs.count, 3)
+        let t0 = workspace.tabs[0].id
+        let t1 = workspace.tabs[1].id
+        let t2 = workspace.tabs[2].id
+
+        // 1. StripTabDragNSView explicitly blocks NSWindow titlebar dragging on every tab pixel.
+        let dragCaptureView = StripTabDragNSView(frame: NSRect(x: 0, y: 0, width: 614, height: 35))
+        XCTAssertFalse(dragCaptureView.mouseDownCanMoveWindow)
+        XCTAssertTrue(dragCaptureView.isFlipped)
+
+        // 2. Dragging Tab 2 (index 2, width 210, stride 202) to the front (index 0) swaps cleanly
+        //    with zero-jump cursor-locked residual offsets at each slot crossing.
+        let step1 = WorkspaceTabStrip.targetSlotForDrag(
+            initialSlot: 2,
+            currentSlot: 2,
+            rawDeltaX: -60,
+            tabCount: 3,
+            tabWidth: 210
+        )
+        XCTAssertEqual(step1.slot, 2)
+        XCTAssertEqual(step1.residualOffsetX, -60, accuracy: 0.001)
+
+        // Crosses Tab 1 midpoint (-115pt < -0.54 * 202 = -109.08pt): swaps to slot 1 with exact cursor continuity.
+        let step2 = WorkspaceTabStrip.targetSlotForDrag(
+            initialSlot: 2,
+            currentSlot: 2,
+            rawDeltaX: -115,
+            tabCount: 3,
+            tabWidth: 210
+        )
+        XCTAssertEqual(step2.slot, 1)
+        // Screen X continuity: 2 * 202 - 115 == 1 * 202 + residualOffsetX (289 == 202 + 87)
+        XCTAssertEqual(1 * 202 + step2.residualOffsetX, 2 * 202 - 115, accuracy: 0.001)
+        workspace.moveTab(id: t2, toIndex: step2.slot)
+        XCTAssertEqual(workspace.tabs.map(\.id), [t0, t2, t1])
+
+        // Continues left past Tab 0 midpoint (-320pt): swaps to slot 0 and clamps at rail edge (-404pt).
+        let step3 = WorkspaceTabStrip.targetSlotForDrag(
+            initialSlot: 2,
+            currentSlot: 1,
+            rawDeltaX: -320,
+            tabCount: 3,
+            tabWidth: 210
+        )
+        XCTAssertEqual(step3.slot, 0)
+        XCTAssertEqual(0 * 202 + step3.residualOffsetX, 2 * 202 - 320, accuracy: 0.001)
+        workspace.moveTab(id: t2, toIndex: step3.slot)
+        XCTAssertEqual(workspace.tabs.map(\.id), [t2, t0, t1])
+
+        let clampedLeft = WorkspaceTabStrip.targetSlotForDrag(
+            initialSlot: 2,
+            currentSlot: 0,
+            rawDeltaX: -520,
+            tabCount: 3,
+            tabWidth: 210
+        )
+        XCTAssertEqual(clampedLeft.slot, 0)
+        XCTAssertEqual(clampedLeft.residualOffsetX, 0, accuracy: 0.001)
+
+        // 3. Z-ordered hit-testing prioritizes the active tab inside 8pt overlap zones,
+        //    and close-button hit rect stays strictly localized to the trailing `×` target.
+        let overlapPoint = CGPoint(x: 205, y: 18)
+        XCTAssertEqual(
+            WorkspaceTabStrip.hitTestTabIndex(
+                at: overlapPoint,
+                tabIDs: [t2, t0, t1],
+                activeTabID: t2,
+                hoveredTabID: t0,
+                tabWidth: 210
+            ),
+            0
+        )
+        let tab0Frame = WorkspaceTabStrip.tabFrame(at: 0, tabWidth: 210)
+        let closeRect = WorkspaceTabStrip.closeButtonHitRect(forTabFrame: tab0Frame, compact: false, isActive: true)
+        XCTAssertTrue(closeRect.contains(CGPoint(x: 188, y: 17)))
+        XCTAssertFalse(closeRect.contains(CGPoint(x: 105, y: 17)))
+
+        // 4. Direct clampedTabX stays strictly locked to cursor across swaps and clamped at [0, 404].
+        XCTAssertEqual(
+            WorkspaceTabStrip.clampedTabX(initialSlot: 2, rawDeltaX: -115, tabCount: 3, tabWidth: 210),
+            289,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            WorkspaceTabStrip.clampedTabX(initialSlot: 2, rawDeltaX: -520, tabCount: 3, tabWidth: 210),
+            0,
+            accuracy: 0.001
+        )
+
+        // 5. Mounted 44pt header AppKit hit-testing: tab pixels hit StripTabDragNSView, while the 9pt
+        //    top band above tabs and empty space right of tabs hit WindowDragRegion instead.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 44),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        FullSizeContentConfigurator.configure(window)
+
+        let layout = WorkspaceTabStrip.computeLayout(tabCount: workspace.tabs.count, availableWidth: 960)
+        let headerBar = HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                WindowDragRegion()
+                    .frame(height: 9)
+                WorkspaceTabStrip(store: store, workspace: workspace, layout: layout, flushLeadingEdge: true)
+                    .frame(width: layout.stripWidth, height: 35, alignment: .bottomLeading)
+            }
+            .frame(width: layout.stripWidth, height: 44, alignment: .bottomLeading)
+
+            WindowDragRegion()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(width: 1000, height: 44)
+        .background(WindowDragRegion())
+
+        let host = NSHostingView(rootView: headerBar)
+        window.contentView = host
+        window.orderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.layoutSubtreeIfNeeded()
+
+        // Non-flipped NSWindow coordinates: y=18 is inside the bottom 35pt tab row; y=40 is inside the top 9pt blank band.
+        let tabHit = host.hitTest(NSPoint(x: 300, y: 18))
+        XCTAssertTrue(tabHit is StripTabDragNSView, "Clicking/dragging a tab must hit StripTabDragNSView, got \(String(describing: tabHit))")
+        XCTAssertEqual(tabHit?.mouseDownCanMoveWindow, false)
+
+        let topBandHit = host.hitTest(NSPoint(x: 300, y: 40))
+        XCTAssertNotNil(topBandHit)
+        XCTAssertFalse(topBandHit is StripTabDragNSView, "9pt blank strip above tabs must belong to WindowDragRegion")
+
+        let rightBlankHit = host.hitTest(NSPoint(x: 780, y: 18))
+        XCTAssertNotNil(rightBlankHit)
+        XCTAssertFalse(rightBlankHit is StripTabDragNSView, "Blank header area right of tabs must belong to WindowDragRegion")
+    }
+
+    @MainActor
     private func makeWindow() -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),

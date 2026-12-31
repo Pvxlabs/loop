@@ -2044,7 +2044,34 @@ enum DispatchClient {
         process.standardInput = stdinPipe
 
         final class PipeAccumulator: @unchecked Sendable {
-            var data = Data()
+            private let lock = NSLock()
+            private var storage = Data()
+            func append(_ bytes: UnsafeRawBufferPointer) {
+                guard !bytes.isEmpty else { return }
+                lock.lock()
+                storage.append(bytes.bindMemory(to: UInt8.self))
+                lock.unlock()
+            }
+            var snapshot: Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }
+        }
+        final class ExitSignal: @unchecked Sendable {
+            private let lock = NSLock()
+            private var exitedAt: Date?
+            func markExited() {
+                lock.lock()
+                if exitedAt == nil { exitedAt = Date() }
+                lock.unlock()
+            }
+            func shouldStopDraining(graceSeconds: TimeInterval = 0.08) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard let exitedAt else { return false }
+                return Date().timeIntervalSince(exitedAt) >= graceSeconds
+            }
         }
         final class TimeoutFlag: @unchecked Sendable {
             private let lock = NSLock()
@@ -2063,6 +2090,43 @@ enum DispatchClient {
             }
         }
 
+        func drainPipe(fd: Int32, into box: PipeAccumulator, exitSignal: ExitSignal) {
+            var buffer = [UInt8](repeating: 0, count: 32 * 1024)
+            while true {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let rc = Darwin.poll(&pfd, 1, 40)
+                if rc > 0 {
+                    if (pfd.revents & Int16(POLLIN | POLLHUP)) != 0 {
+                        let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                            guard let base = rawBuf.baseAddress else { return 0 }
+                            return Darwin.read(fd, base, rawBuf.count)
+                        }
+                        if n > 0 {
+                            buffer.withUnsafeBytes { rawBuf in
+                                box.append(UnsafeRawBufferPointer(rebasing: rawBuf.prefix(n)))
+                            }
+                            continue
+                        }
+                        if n == 0 {
+                            break
+                        }
+                        if errno == EINTR {
+                            continue
+                        }
+                        break
+                    }
+                    if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                        break
+                    }
+                } else if rc < 0 && errno != EINTR {
+                    break
+                }
+                if exitSignal.shouldStopDraining() {
+                    break
+                }
+            }
+        }
+
         do {
             try process.run()
         } catch {
@@ -2071,6 +2135,7 @@ enum DispatchClient {
 
         let pid = process.processIdentifier
         let timeoutFlag = TimeoutFlag()
+        let exitSignal = ExitSignal()
         let clampedTimeout = max(0.5, timeoutSeconds)
         let watchdog = DispatchWorkItem {
             guard process.isRunning, timeoutFlag.markTimedOut() else { return }
@@ -2101,28 +2166,33 @@ enum DispatchClient {
         }
 
         let stdoutReader = stdoutPipe.fileHandleForReading
+        let stdoutFD = stdoutReader.fileDescriptor
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            stdoutBox.data = (try? stdoutReader.readToEnd()) ?? Data()
+            drainPipe(fd: stdoutFD, into: stdoutBox, exitSignal: exitSignal)
             ioGroup.leave()
         }
 
         let stderrReader = stderrPipe.fileHandleForReading
+        let stderrFD = stderrReader.fileDescriptor
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            stderrBox.data = (try? stderrReader.readToEnd()) ?? Data()
+            drainPipe(fd: stderrFD, into: stderrBox, exitSignal: exitSignal)
             ioGroup.leave()
         }
 
         process.waitUntilExit()
         watchdog.cancel()
-        // Bound post-exit pipe drain to 1s so an inherited grandchild fd can never hang the UI.
+        exitSignal.markExited()
+        // Wait for incremental pipe readers to drain buffered bytes and exit after 80ms post-exit grace.
         _ = ioGroup.wait(timeout: .now() + 1.0)
         try? stdoutReader.close()
         try? stderrReader.close()
 
+        let stdoutData = stdoutBox.snapshot
+        let stderrData = stderrBox.snapshot
         if timeoutFlag.didTimeout {
-            let errText = String(data: stderrBox.data, encoding: .utf8)?
+            let errText = String(data: stderrData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let msg = errText.isEmpty
                 ? "命令执行超时（\(Int(ceil(clampedTimeout)))s），请检查目标节点网络或 SSH 连接"
@@ -2130,9 +2200,9 @@ enum DispatchClient {
             return (-124, "", msg, nil)
         }
 
-        let out = captureRawStdout ? "" : (String(data: stdoutBox.data, encoding: .utf8) ?? "")
-        let err = String(data: stderrBox.data, encoding: .utf8) ?? ""
-        return (process.terminationStatus, out, err, captureRawStdout ? stdoutBox.data : nil)
+        let out = captureRawStdout ? "" : (String(data: stdoutData, encoding: .utf8) ?? "")
+        let err = String(data: stderrData, encoding: .utf8) ?? ""
+        return (process.terminationStatus, out, err, captureRawStdout ? stdoutData : nil)
     }
 }
 

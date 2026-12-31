@@ -124,6 +124,17 @@ struct ActivityView: View, Equatable {
     let onCancelJob: (@MainActor (ManagedJob) async -> String?)?
     let onAnnotateVerdict: (@MainActor (ManagedJob, String) async -> String?)?
 
+    static func visibleTranscriptTurns(from turns: [ObservedTask]) -> [ObservedTask] {
+        guard let tail = turns.last else { return [] }
+        let partition = MonitorStore.partitionTurns(turns, fallback: tail)
+        let hiddenQueuedRefs = Set(partition.queuedBehindActive.map(\.taskRef))
+        return turns.filter { turn in
+            if hiddenQueuedRefs.contains(turn.taskRef) { return false }
+            if turns.count > 1 && MonitorStore.isUnstartedCancelledTurn(turn) { return false }
+            return true
+        }
+    }
+
     init(
         turns: [ObservedTask],
         threadIdentity: String,
@@ -445,17 +456,6 @@ private struct ActivityContentView: View {
         return pending
     }
 
-    static func visibleTranscriptTurns(from turns: [ObservedTask]) -> [ObservedTask] {
-        guard let tail = turns.last else { return [] }
-        let partition = MonitorStore.partitionTurns(turns, fallback: tail)
-        let hiddenQueuedRefs = Set(partition.queuedBehindActive.map(\.taskRef))
-        return turns.filter { turn in
-            if hiddenQueuedRefs.contains(turn.taskRef) { return false }
-            if turns.count > 1 && MonitorStore.isUnstartedCancelledTurn(turn) { return false }
-            return true
-        }
-    }
-
     private var turnRefsKey: String {
         turns.map {
             let qKey = $0.pendingQuestion.map { "\($0.toolUseId ?? ""):\($0.question.count):\($0.effectiveQuestions.count)" } ?? ""
@@ -473,7 +473,7 @@ private struct ActivityContentView: View {
     }
 
     private func computeSections() -> [RenderedTurnSection] {
-        Self.visibleTranscriptTurns(from: turns).map { turn in
+        ActivityView.visibleTranscriptTurns(from: turns).map { turn in
             let feed = coordinator.store(for: turn)
             let isRunning = !Self.isTerminal(turn)
             let knownPrompt = turnMetaStore.prompt(for: turn.taskRef)
