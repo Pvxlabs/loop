@@ -395,7 +395,10 @@ fn cruise(
                 let norm = s.trim().to_ascii_lowercase();
                 if norm.is_empty() {
                     Value::Null
-                } else if matches!(norm.as_str(), "auto" | "all" | "hygiene" | "rumination" | "proposal") {
+                } else if matches!(
+                    norm.as_str(),
+                    "auto" | "all" | "hygiene" | "rumination" | "proposal"
+                ) {
                     json!(norm)
                 } else {
                     return Err(Failure::api(400, "INVALID_QUERY"));
@@ -450,6 +453,27 @@ fn flywheel_dataprep_route(
     query: &BTreeMap<String, Value>,
     body: &Value,
 ) -> Response {
+    if method == "GET" && path == "/v1/flywheel/state" {
+        if !allowed(query, &["strategy"]) {
+            return Err(Failure::api(400, "INVALID_QUERY"));
+        }
+        let strategy = match query.get("strategy") {
+            None => Value::Null,
+            Some(v) => {
+                let s = text(v);
+                if s.is_empty() || !IDENTIFIER.is_match(s) {
+                    return Err(Failure::api(400, "INVALID_QUERY"));
+                }
+                json!(s)
+            }
+        };
+        return read(
+            call,
+            "store",
+            "flywheel_state",
+            json!({"strategy": strategy}),
+        );
+    }
     if !query.is_empty() {
         return Err(Failure::api(400, "INVALID_QUERY"));
     }
@@ -467,7 +491,13 @@ fn flywheel_dataprep_route(
             let parsed = cruise_json_body(body)?;
             write(call, "store", "dataprep_schedule", parsed)
         }
-        (_, "/v1/flywheel/dataprep")
+        ("POST", "/v1/flywheel/cycle") => {
+            let parsed = cruise_json_body(body)?;
+            write(call, "store", "flywheel_cycle", parsed)
+        }
+        (_, "/v1/flywheel/state")
+        | (_, "/v1/flywheel/cycle")
+        | (_, "/v1/flywheel/dataprep")
         | (_, "/v1/flywheel/dataprep/run")
         | (_, "/v1/flywheel/dataprep/schedule") => Err(Failure::api(405, "READ_ONLY")),
         _ => Err(Failure::api(404, "NOT_FOUND")),
@@ -750,7 +780,7 @@ fn request(a: &Value, call: &Callback) -> Response {
     if path == "/v1/cruise" || path.starts_with("/v1/cruise/") {
         return cruise(call, method, &path, &query, &a["body"]);
     }
-    if path == "/v1/flywheel/dataprep" || path.starts_with("/v1/flywheel/dataprep/") {
+    if path == "/v1/flywheel" || path.starts_with("/v1/flywheel/") {
         return flywheel_dataprep_route(call, method, &path, &query, &a["body"]);
     }
     if path == "/v1/capsules" || path.starts_with("/v1/capsules/") {

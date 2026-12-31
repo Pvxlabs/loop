@@ -99,7 +99,7 @@ fn default_true() -> bool {
 }
 
 fn default_threads() -> usize {
-    16
+    20
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

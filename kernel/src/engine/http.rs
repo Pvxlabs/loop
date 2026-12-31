@@ -6,7 +6,7 @@
 //! shares one server-side archive preference.
 
 use crate::engine::{
-    Result, Store, capsules, cruise, dataprep,
+    Result, Store, capsules, cruise, dataprep, flywheel,
     mcp_surface::Surface,
     memory, model, projection, routing_policy,
     store::{ArchiveWrite, ArchivedTaskRow},
@@ -75,6 +75,7 @@ fn write(store: &Store, surface: Option<&Surface>, args: &Value) -> Value {
         ("store", "dataprep_schedule") => {
             update_dataprep_schedule(store, arguments).map_err(static_err)
         }
+        ("store", "flywheel_cycle") => update_flywheel_cycle(store, arguments),
         ("store", "upsert_capsule") => upsert_capsule(store, arguments).map_err(static_err),
         ("store", "delete_capsule") => delete_capsule(store, arguments).map_err(static_err),
         ("store", "routing_policy") => update_routing_policy_federated(store, surface, arguments),
@@ -502,6 +503,49 @@ fn update_routing_policy_federated(
     Ok(local_saved)
 }
 
+fn flywheel_state(
+    store: &Store,
+    arguments: &Value,
+) -> std::result::Result<Value, (u16, &'static str)> {
+    let dir = dataprep::data_dir_for_db(store.path());
+    let strategy = arguments["strategy"].as_str();
+    let snap = flywheel::get_snapshot(&dir, strategy).map_err(|err| {
+        if err.starts_with("INVALID_") {
+            (400, "INVALID_QUERY")
+        } else if err == "FLYWHEEL_STATE_CORRUPT" {
+            (503, "FLYWHEEL_STATE_CORRUPT")
+        } else {
+            (503, "PROJECTION_UNAVAILABLE")
+        }
+    })?;
+    serde_json::to_value(snap).map_err(|_| (503, "PROJECTION_UNAVAILABLE"))
+}
+
+fn update_flywheel_cycle(store: &Store, arguments: &Value) -> std::result::Result<Value, ApiErr> {
+    let req: flywheel::FlywheelCycleMutation = serde_json::from_value(arguments.clone())
+        .map_err(|_| (400, Cow::Borrowed("INVALID_QUERY")))?;
+    let dir = dataprep::data_dir_for_db(store.path());
+    let mem_dir = memory::memory_root_for_db(store.path());
+    let snap = flywheel::mutate_cycle(&dir, &mem_dir, req).map_err(|err| {
+        if err == "CYCLE_ID_MISMATCH" {
+            (409, Cow::Owned(err))
+        } else if err.starts_with("INVALID_")
+            || err.starts_with("BLIND_OOS_")
+            || err.starts_with("OUTCOME_NOTE_")
+            || err.starts_with("HOLDOUT_LOCKED_")
+            || err.starts_with("PROMOTION_REQUIRES_")
+            || err == "EXPECTED_CYCLE_ID_REQUIRED"
+        {
+            (400, Cow::Owned(err))
+        } else if err == "FLYWHEEL_STATE_CORRUPT" {
+            (503, Cow::Borrowed("FLYWHEEL_STATE_CORRUPT"))
+        } else {
+            (503, Cow::Borrowed("PROJECTION_UNAVAILABLE"))
+        }
+    })?;
+    serde_json::to_value(snap).map_err(|_| (503, Cow::Borrowed("PROJECTION_UNAVAILABLE")))
+}
+
 fn dataprep_state(store: &Store) -> std::result::Result<Value, (u16, &'static str)> {
     let dir = dataprep::data_dir_for_db(store.path());
     let snap = dataprep::get_snapshot(&dir);
@@ -658,6 +702,7 @@ fn read(store: &Store, heartbeat: &AtomicU64, surface: Option<&Surface>, args: &
         ("store", "list_capsules") => list_capsules(store).map_err(static_err),
         ("store", "routing_policy") => get_routing_policy(store).map_err(static_err),
         ("store", "cruise_state") => cruise_state_federated(store, surface, arguments),
+        ("store", "flywheel_state") => flywheel_state(store, arguments).map_err(static_err),
         ("store", "dataprep_state") => dataprep_state(store).map_err(static_err),
         ("surface", "engine_status") => invoke_surface(surface, "loop_engine_status", arguments),
         ("surface", "peek_pane") => resolve_task_node_argument(store, arguments)
@@ -2209,5 +2254,94 @@ mod tests {
                 .contains("Inspect codebase")),
             "terminal compact activity should drop ephemeral plan events: {page_terminal}"
         );
+    }
+
+    #[test]
+    fn http_flywheel_state_and_cycle_routes_enforce_anti_leakage() {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::Duration,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("flywheel_http.sqlite3")).unwrap());
+        let token = "abcdefghijklmnopqrstuvwxyz012345";
+        let runtime = crate::observer_http::Runtime::default();
+        let heartbeat = Arc::new(AtomicU64::new(model::unix_now()));
+        let make = || callback(store.clone(), token.into(), heartbeat.clone());
+        let bound = runtime
+            .invoke(
+                "observer_http.bind",
+                &json!({"port": 0, "audit_methods": false}),
+                make(),
+            )
+            .unwrap();
+        runtime
+            .invoke("observer_http.start", &bound, make())
+            .unwrap();
+        let port = bound["address"][1].as_u64().unwrap() as u16;
+
+        let http_call = |method: &str, path: &str, body: Option<&str>| -> (u16, Value) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = match body {
+                Some(b) => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                ),
+                None => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            };
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).unwrap();
+            let (head, resp_body) = buf.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, serde_json::from_str(resp_body).unwrap())
+        };
+
+        let (status, snap) = http_call("GET", "/v1/flywheel/state?strategy=orion-s2", None);
+        assert_eq!(status, 200);
+        assert_eq!(snap["schema_version"], "3");
+        assert_eq!(snap["selected_strategy_id"], "orion-s2");
+        assert_eq!(snap["active_cycle"]["stage"], "live_monitor");
+
+        // Overlapping train_delta_dates and blind_oos_date must fail with 400 BLIND_OOS_OVERLAPS_TRAIN.
+        let (status, err) = http_call(
+            "POST",
+            "/v1/flywheel/cycle",
+            Some(
+                r#"{"strategy_id":"orion-s2","action":"save_diagnosis","train_delta_dates":["2026-12-30"],"blind_oos_date":"2026-12-30"}"#,
+            ),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(err["error"], "BLIND_OOS_OVERLAPS_TRAIN");
+
+        // Valid disjoint split advances cleanly to base_training.
+        let (status, advanced) = http_call(
+            "POST",
+            "/v1/flywheel/cycle",
+            Some(
+                r#"{"strategy_id":"orion-s2","action":"lock_and_advance","train_delta_dates":["2026-12-28","2026-12-29"],"blind_oos_date":"2026-12-30","bottleneck_summary":"US-open sweep loss"}"#,
+            ),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(advanced["active_cycle"]["stage"], "base_training");
+        assert_eq!(advanced["active_cycle"]["blind_oos_date"], "2026-12-30");
+
+        runtime
+            .invoke("observer_http.close", &bound, make())
+            .unwrap();
     }
 }

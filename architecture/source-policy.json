@@ -1609,6 +1609,12 @@
     "kernel/src/engine/mod.rs"
    ]
   },
+  "kernel/src/engine/flywheel.rs": {
+   "role": "runtime",
+   "dependencies": [
+    "kernel/src/engine/mod.rs"
+   ]
+  },
   "kernel/src/engine/mod.rs": {
    "role": "runtime",
    "dependencies": [
@@ -1623,6 +1629,7 @@
     "kernel/src/engine/experiments.rs",
     "kernel/src/engine/external/mod.rs",
     "kernel/src/engine/federation.rs",
+    "kernel/src/engine/flywheel.rs",
     "kernel/src/engine/http.rs",
     "kernel/src/engine/job_watcher.rs",
     "kernel/src/engine/jobs.rs",
