@@ -307,9 +307,11 @@ private final class WebTabSessionController: NSObject, WKNavigationDelegate, WKU
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         let key = Self.documentIdentity(for: webView.url)
-        if let prev = lastCommittedOriginAndPath, let key, prev != key {
-            store?.handleMainDocumentChanged(tabID: tabID)
-        }
+        let originOrPathChanged: Bool = {
+            guard let prev = lastCommittedOriginAndPath, let key else { return false }
+            return prev != key
+        }()
+        store?.handleDocumentCommitted(tabID: tabID, originOrPathChanged: originOrPathChanged)
         lastCommittedOriginAndPath = key
     }
 
@@ -714,6 +716,7 @@ final class WebPreviewStore: ObservableObject {
 
         if previousURL?.absoluteString != normalized.absoluteString {
             pinsByTab[tabID] = []
+            clearActiveConsoleErrors(for: tabID)
         }
 
         let view = webView(for: tabID)
@@ -1108,8 +1111,10 @@ final class WebPreviewStore: ObservableObject {
     func clearActiveConsoleErrors(for targetTabID: UUID? = nil) {
         let tabID = targetTabID ?? activeTabID
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
-        tabs[idx].consoleErrors.removeAll()
-        if tabID == activeTabID {
+        if !tabs[idx].consoleErrors.isEmpty {
+            tabs[idx].consoleErrors.removeAll()
+        }
+        if tabID == activeTabID && attachConsoleErrors {
             attachConsoleErrors = false
         }
     }
@@ -1299,8 +1304,9 @@ final class WebPreviewStore: ObservableObject {
         tabs[idx].errorMessage = nil
     }
 
-    fileprivate func handleMainDocumentChanged(tabID: UUID) {
-        if !(pinsByTab[tabID]?.isEmpty ?? true) {
+    func handleDocumentCommitted(tabID: UUID, originOrPathChanged: Bool) {
+        clearActiveConsoleErrors(for: tabID)
+        if originOrPathChanged, !(pinsByTab[tabID]?.isEmpty ?? true) {
             pinsByTab[tabID] = []
         }
     }
@@ -1339,6 +1345,7 @@ final class WebPreviewStore: ObservableObject {
     fileprivate func handleWebContentProcessDidTerminate(tabID: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         pinsByTab[tabID] = []
+        clearActiveConsoleErrors(for: tabID)
         tabs[idx].isLoading = false
         if let view = controllersByTab[tabID]?.webView, view.url != nil {
             view.reload()

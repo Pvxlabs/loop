@@ -704,6 +704,18 @@ private struct PreviewTargetPillButton: View {
 
     @State private var hovering = false
     @State private var anchorHolder = PopupMenuAnchorHolder()
+    @ObservedObject private var turnStore = ConversationTurnStore.shared
+
+    private var isPendingFollowUpActive: Bool {
+        guard let task else { return false }
+        let threadID = store.threadIdentity(for: task)
+        guard let pending = turnStore.pendingFollowUp,
+              pending.threadIdentity == threadID,
+              let assigned = pending.assignedTaskRef else {
+            return false
+        }
+        return !assigned.isEmpty
+    }
 
     private var availableTargetProjects: [String] {
         switch dispatch.selectedTarget {
@@ -741,7 +753,11 @@ private struct PreviewTargetPillButton: View {
             presentNativeMenu()
         } label: {
             HStack(spacing: 5) {
-                if let task {
+                if isPendingFollowUpActive {
+                    LayerSpinner(color: DS.Palette.running)
+                        .frame(width: 10, height: 10)
+                        .frame(width: 12, height: 12)
+                } else if let task {
                     let status = store.status(of: task)
                     StatusGlyphView(
                         glyph: status.glyph,

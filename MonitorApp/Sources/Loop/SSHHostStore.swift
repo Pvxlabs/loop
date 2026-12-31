@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -1103,13 +1104,19 @@ enum DispatchError: LocalizedError {
 }
 
 enum DispatchClient {
-    private static let sshControlArgs = [
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=~/.ssh/cm-loop-%C",
-        "-o", "ControlPersist=120",
+    /// Explicitly disable OpenSSH ControlMaster/ControlPersist multiplexing for short-lived
+    /// RPC/attachment processes: `ControlPersist=120` forks a background `[mux]` daemon that
+    /// inherits `stderr` pipes (blocking `readToEnd()` for 120s), and stale mux sockets ignore
+    /// `ConnectTimeout` after sleep or Wi-Fi/Tailscale transitions.
+    static let sshControlArgs = [
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "TCPKeepAlive=yes",
+        "-o", "ServerAliveInterval=4",
+        "-o", "ServerAliveCountMax=2",
     ]
 
-    private static func sshArgs(timeout: Int, alias: String, command: String) -> [String] {
+    static func sshArgs(timeout: Int, alias: String, command: String) -> [String] {
         ["-o", "BatchMode=yes", "-o", "ConnectTimeout=\(timeout)"] + sshControlArgs + ["-T", alias, command]
     }
 
@@ -1918,8 +1925,25 @@ enum DispatchClient {
         }.value
     }
 
-    static func runProcess(executable: String, arguments: [String], stdinData: Data?) -> (status: Int32, stdout: String, stderr: String) {
-        let raw = runProcess(executable: executable, arguments: arguments, stdinData: stdinData, captureRawStdout: false)
+    private static let ignoreSigpipeOnce: Void = {
+        Darwin.signal(SIGPIPE, SIG_IGN)
+    }()
+
+    static let defaultProcessTimeoutSeconds: TimeInterval = 22
+
+    static func runProcess(
+        executable: String,
+        arguments: [String],
+        stdinData: Data?,
+        timeoutSeconds: TimeInterval = defaultProcessTimeoutSeconds
+    ) -> (status: Int32, stdout: String, stderr: String) {
+        let raw = runProcess(
+            executable: executable,
+            arguments: arguments,
+            stdinData: stdinData,
+            captureRawStdout: false,
+            timeoutSeconds: timeoutSeconds
+        )
         return (raw.status, raw.stdout, raw.stderr)
     }
 
@@ -1927,8 +1951,11 @@ enum DispatchClient {
         executable: String,
         arguments: [String],
         stdinData: Data?,
-        captureRawStdout: Bool
+        captureRawStdout: Bool,
+        timeoutSeconds: TimeInterval = defaultProcessTimeoutSeconds
     ) -> (status: Int32, stdout: String, stderr: String, rawStdout: Data?) {
+        _ = ignoreSigpipeOnce
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -1941,24 +1968,96 @@ enum DispatchClient {
         let stdinPipe = Pipe()
         process.standardInput = stdinPipe
 
+        final class PipeAccumulator: @unchecked Sendable {
+            var data = Data()
+        }
+        final class TimeoutFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var didTimeout: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+            func markTimedOut() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if value { return false }
+                value = true
+                return true
+            }
+        }
+
         do {
             try process.run()
         } catch {
             return (-1, "", error.localizedDescription, nil)
         }
 
-        if let stdinData {
-            stdinPipe.fileHandleForWriting.write(stdinData)
+        let pid = process.processIdentifier
+        let timeoutFlag = TimeoutFlag()
+        let clampedTimeout = max(0.5, timeoutSeconds)
+        let watchdog = DispatchWorkItem {
+            guard process.isRunning, timeoutFlag.markTimedOut() else { return }
+            process.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                if process.isRunning && pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
         }
-        try? stdinPipe.fileHandleForWriting.close()
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + clampedTimeout,
+            execute: watchdog
+        )
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let ioGroup = DispatchGroup()
+        let stdoutBox = PipeAccumulator()
+        let stderrBox = PipeAccumulator()
+
+        let stdinWriter = stdinPipe.fileHandleForWriting
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let stdinData, !stdinData.isEmpty {
+                try? stdinWriter.write(contentsOf: stdinData)
+            }
+            try? stdinWriter.close()
+            ioGroup.leave()
+        }
+
+        let stdoutReader = stdoutPipe.fileHandleForReading
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stdoutBox.data = (try? stdoutReader.readToEnd()) ?? Data()
+            ioGroup.leave()
+        }
+
+        let stderrReader = stderrPipe.fileHandleForReading
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stderrBox.data = (try? stderrReader.readToEnd()) ?? Data()
+            ioGroup.leave()
+        }
+
         process.waitUntilExit()
+        watchdog.cancel()
+        // Bound post-exit pipe drain to 1s so an inherited grandchild fd can never hang the UI.
+        _ = ioGroup.wait(timeout: .now() + 1.0)
+        try? stdoutReader.close()
+        try? stderrReader.close()
 
-        let out = captureRawStdout ? "" : (String(data: outData, encoding: .utf8) ?? "")
-        let err = String(data: errData, encoding: .utf8) ?? ""
-        return (process.terminationStatus, out, err, captureRawStdout ? outData : nil)
+        if timeoutFlag.didTimeout {
+            let errText = String(data: stderrBox.data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let msg = errText.isEmpty
+                ? "命令执行超时（\(Int(ceil(clampedTimeout)))s），请检查目标节点网络或 SSH 连接"
+                : errText
+            return (-124, "", msg, nil)
+        }
+
+        let out = captureRawStdout ? "" : (String(data: stdoutBox.data, encoding: .utf8) ?? "")
+        let err = String(data: stderrBox.data, encoding: .utf8) ?? ""
+        return (process.terminationStatus, out, err, captureRawStdout ? stdoutBox.data : nil)
     }
 }
 
@@ -2662,15 +2761,18 @@ final class DispatchStore: ObservableObject {
             if monitor.view != .recent && monitor.view != .active {
                 monitor.view = .recent
             }
+            // Release submission spinner immediately upon engine acceptance; observer refresh
+            // runs asynchronously so cross-node HTTP polls never block the composer UI.
+            isSubmitting = false
             monitor.wakePolling()
-            await monitor.refresh()
-            let observedNow = monitor.allTasks.first(where: { $0.taskRef == taskRef })
-            if observedNow != nil {
-                monitor.beginSelection(taskRef)
-            }
-            let claimedReady = observedNow?.executionRef?.isEmpty == false
-            if !claimedReady {
-                Task { @MainActor in
+            Task { @MainActor in
+                await monitor.refresh()
+                let observedNow = monitor.allTasks.first(where: { $0.taskRef == taskRef })
+                if observedNow != nil {
+                    monitor.beginSelection(taskRef)
+                }
+                let claimedReady = observedNow?.executionRef?.isEmpty == false
+                if !claimedReady {
                     for _ in 0..<12 {
                         try? await Task.sleep(nanoseconds: 450_000_000)
                         monitor.wakePolling()
@@ -2711,14 +2813,18 @@ final class DispatchStore: ObservableObject {
 
     /// Same follow-up path, returning the created turn reference.
     @discardableResult
-    func cancelTask(_ task: ObservedTask, monitor: MonitorStore) async -> Bool {
-        guard !cancellingTaskRefs.contains(task.taskRef) else { return false }
-        cancellingTaskRefs.insert(task.taskRef)
+    func cancelTask(_ task: ObservedTask, monitor: MonitorStore, overrideTaskRef: String? = nil) async -> Bool {
+        let refToCancel = overrideTaskRef ?? task.taskRef
+        guard !cancellingTaskRefs.contains(refToCancel) else { return false }
+        cancellingTaskRefs.insert(refToCancel)
         submitError = nil
-        defer { cancellingTaskRefs.remove(task.taskRef) }
+        defer { cancellingTaskRefs.remove(refToCancel) }
         do {
             let target = targetForTask(task)
-            try await DispatchClient.cancelTask(target: target, taskRef: task.taskRef)
+            try await DispatchClient.cancelTask(target: target, taskRef: refToCancel)
+            if ConversationTurnStore.shared.pendingFollowUp?.assignedTaskRef == refToCancel {
+                ConversationTurnStore.shared.pendingFollowUp = nil
+            }
             monitor.wakePolling()
             await monitor.refresh()
             return true
@@ -2822,19 +2928,20 @@ final class DispatchStore: ObservableObject {
             if monitor.view != .recent && monitor.view != .active {
                 monitor.view = .recent
             }
+            // Release submission spinner immediately upon engine acceptance; observer refresh
+            // runs asynchronously so cross-node HTTP polls never block the composer UI.
+            isSubmitting = false
             monitor.wakePolling()
-            await monitor.refresh()
-            monitor.advanceSelectionWithinThread(to: taskRef, expectedThreadIdentity: resolvedThreadID)
-            ConversationTurnStore.shared.clearPendingFollowUpIfAppeared(in: monitor.allTasks)
+            Task { @MainActor in
+                await monitor.refresh()
+                monitor.advanceSelectionWithinThread(to: taskRef, expectedThreadIdentity: resolvedThreadID)
+                ConversationTurnStore.shared.clearPendingFollowUpIfAppeared(in: monitor.allTasks)
 
-            // Always drive fast convergence until the follow-up turn is both observed
-            // in `allTasks` and assigned its claimed `executionRef` (so `ActivityStore` starts live streaming).
-            let alreadyClaimed: Bool = {
-                guard let observed = monitor.allTasks.first(where: { $0.taskRef == taskRef }) else { return false }
-                return observed.executionRef?.isEmpty == false || observed.hasCanonicalTerminalState
-            }()
-            if !alreadyClaimed || ConversationTurnStore.shared.pendingFollowUp?.id == pendingID {
-                Task { @MainActor in
+                let alreadyClaimed: Bool = {
+                    guard let observed = monitor.allTasks.first(where: { $0.taskRef == taskRef }) else { return false }
+                    return observed.executionRef?.isEmpty == false || observed.hasCanonicalTerminalState
+                }()
+                if !alreadyClaimed || ConversationTurnStore.shared.pendingFollowUp?.id == pendingID {
                     for _ in 0..<16 {
                         try? await Task.sleep(nanoseconds: 450_000_000)
                         monitor.wakePolling()

@@ -110,6 +110,7 @@ enum WebInspectorScript {
 
   var consoleWindowStart = 0;
   var consoleWindowCount = 0;
+  var isPageUnloading = false;
 
   function formatConsoleArg(val) {
     if (val === null) return "null";
@@ -140,6 +141,7 @@ enum WebInspectorScript {
   }
 
   function reportConsoleEntry(level, message, source) {
+    if (isPageUnloading) return;
     var now = Date.now();
     if (now - consoleWindowStart > 1000) {
       consoleWindowStart = now;
@@ -162,6 +164,14 @@ enum WebInspectorScript {
   }
 
   (function installConsoleTap() {
+    window.addEventListener("pagehide", function () {
+      isPageUnloading = true;
+    });
+
+    window.addEventListener("pageshow", function () {
+      isPageUnloading = false;
+    });
+
     try {
       var origError = console.error;
       console.error = function () {

@@ -203,6 +203,7 @@ struct TaskComposerCard: View {
     @State private var learnBannerClearTask: Task<Void, Never>? = nil
     @State private var targetTracker = ComposerTargetIdentityTracker()
     @State private var lastAppliedRestoredDraftID: UUID? = nil
+    @ObservedObject private var turnStore = ConversationTurnStore.shared
     @Environment(\.isWorkspacePaneDimmed) private var isPaneDimmed
 
     /// Recognizes `/learn ...`, `学习：...`, or `学一下：...` direct-teaching prompts.
@@ -256,7 +257,21 @@ struct TaskComposerCard: View {
         return merged
     }
 
+    private var pendingAssignedTaskRefForActiveThread: String? {
+        guard case .followUp(_, let threadID) = mode,
+              !isSubmissionInFlight,
+              !dispatch.isSubmitting,
+              let pending = turnStore.pendingFollowUp,
+              pending.threadIdentity == threadID,
+              let assigned = pending.assignedTaskRef,
+              !assigned.isEmpty else {
+            return nil
+        }
+        return assigned
+    }
+
     private var isFollowUpTurnBusy: Bool {
+        if pendingAssignedTaskRefForActiveThread != nil { return true }
         guard case .followUp(let task, _) = mode else { return false }
         let terminalStates = ["COMPLETED", "FAILED", "CANCELLED", "STOPPED"]
         if task.timestamps.completedAt != nil ||
@@ -322,6 +337,10 @@ struct TaskComposerCard: View {
     }
 
     private var isCancellingActiveTask: Bool {
+        if let assigned = pendingAssignedTaskRefForActiveThread,
+           dispatch.isCancelling(assigned) {
+            return true
+        }
         guard let task = activeFollowUpTask else { return false }
         return dispatch.isCancelling(task.taskRef)
     }
@@ -331,6 +350,9 @@ struct TaskComposerCard: View {
     /// agent pauses for user input / completes / cancels.
     private var isAgentActivelyThinking: Bool {
         guard isFollowUpTurnBusy, let task = activeFollowUpTask else { return false }
+        if pendingAssignedTaskRefForActiveThread != nil {
+            return !isCancellingActiveTask
+        }
         guard store.errorCategory == nil else { return false }
         if let liveness = store.health?.authorityLiveness, liveness.uppercased() != "LIVE" {
             return false
@@ -726,7 +748,7 @@ struct TaskComposerCard: View {
                             lineWidth: 1
                         )
                     )
-                if dispatch.isSubmitting || isCancellingActiveTask {
+                if isSubmissionInFlight || dispatch.isSubmitting || isCancellingActiveTask {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.65)
@@ -764,8 +786,9 @@ struct TaskComposerCard: View {
 
     private func cancelActiveTask() {
         guard let task = activeFollowUpTask, isFollowUpTurnBusy, !isCancellingActiveTask else { return }
+        let overrideRef = pendingAssignedTaskRefForActiveThread
         Task {
-            _ = await dispatch.cancelTask(task, monitor: store)
+            _ = await dispatch.cancelTask(task, monitor: store, overrideTaskRef: overrideRef)
         }
     }
 
@@ -1240,7 +1263,7 @@ struct TaskComposerCard: View {
         Task {
             var finalAttachments = draftAttachments
             var hasSnapshot = false
-            if hasWebContext {
+            if !capturedPins.isEmpty {
                 let snapshotURL = await webPreview.captureAnnotatedSnapshot(for: capturedTabID)
                 if let snapshotURL {
                     finalAttachments.append(ComposerAttachment(url: snapshotURL))
@@ -1521,6 +1544,7 @@ struct PaneComposerView: View {
     @State private var isSubmissionInFlight = false
     @State private var sendButtonHovering = false
     @State private var targetTracker = ComposerTargetIdentityTracker()
+    @ObservedObject private var turnStore = ConversationTurnStore.shared
 
     static func submissionTargetIdentity(for task: ObservedTask?, in store: MonitorStore) -> String {
         guard let task else { return "__new_task__" }
@@ -1565,7 +1589,21 @@ struct PaneComposerView: View {
         self.onFocus = onFocus
     }
 
+    private var pendingAssignedTaskRefForTarget: String? {
+        guard let task = targetTask,
+              !isSubmissionInFlight,
+              !dispatch.isSubmitting,
+              let pending = turnStore.pendingFollowUp,
+              pending.threadIdentity == store.threadIdentity(for: task),
+              let assigned = pending.assignedTaskRef,
+              !assigned.isEmpty else {
+            return nil
+        }
+        return assigned
+    }
+
     private var isFollowUpTurnBusy: Bool {
+        if pendingAssignedTaskRefForTarget != nil { return true }
         guard let task = targetTask else { return false }
         let terminalStates = ["COMPLETED", "FAILED", "CANCELLED", "STOPPED"]
         if task.timestamps.completedAt != nil ||
@@ -1609,6 +1647,10 @@ struct PaneComposerView: View {
     }
 
     private var isCancellingActiveTask: Bool {
+        if let assigned = pendingAssignedTaskRefForTarget,
+           dispatch.isCancelling(assigned) {
+            return true
+        }
         guard let task = targetTask else { return false }
         return dispatch.isCancelling(task.taskRef)
     }
@@ -1618,6 +1660,9 @@ struct PaneComposerView: View {
     /// agent pauses for user input / completes / cancels.
     private var isAgentActivelyThinking: Bool {
         guard isFollowUpTurnBusy, let task = targetTask else { return false }
+        if pendingAssignedTaskRefForTarget != nil {
+            return !isCancellingActiveTask
+        }
         guard store.errorCategory == nil else { return false }
         if let liveness = store.health?.authorityLiveness, liveness.uppercased() != "LIVE" {
             return false
@@ -1849,7 +1894,7 @@ struct PaneComposerView: View {
                 Circle()
                     .fill(circleFill)
                     .frame(width: 26, height: 26)
-                if dispatch.isSubmitting || isCancellingActiveTask {
+                if isSubmissionInFlight || dispatch.isSubmitting || isCancellingActiveTask {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.6)
@@ -1883,8 +1928,9 @@ struct PaneComposerView: View {
 
     private func cancelActiveTask() {
         guard let task = targetTask, isFollowUpTurnBusy, !isCancellingActiveTask else { return }
+        let overrideRef = pendingAssignedTaskRefForTarget
         Task {
-            _ = await dispatch.cancelTask(task, monitor: store)
+            _ = await dispatch.cancelTask(task, monitor: store, overrideTaskRef: overrideRef)
         }
     }
 
@@ -1937,7 +1983,7 @@ struct PaneComposerView: View {
         Task {
             var finalAttachments = draftAttachments
             var hasSnapshot = false
-            if hasWebContext {
+            if !capturedPins.isEmpty {
                 let snapshotURL = await webPreview.captureAnnotatedSnapshot(for: capturedTabID)
                 if let snapshotURL {
                     finalAttachments.append(ComposerAttachment(url: snapshotURL))

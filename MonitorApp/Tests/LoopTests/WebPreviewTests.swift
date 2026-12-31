@@ -959,4 +959,116 @@ final class WebPreviewTests: XCTestCase {
         XCTAssertEqual(webPreview.boundTaskRef(for: paneID), "tsk_live_2")
         XCTAssertEqual(webPreview.recentFiveHistory.first?.urlString, webPreview.tab(for: paneID).urlString)
     }
+
+    @MainActor
+    func testDocumentCommitClearsStaleConsoleErrorsOnReloadAndPreservesOrClearsPinsByRoute() {
+        let suiteName = "loop.tests.webpreview.commit.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = WebPreviewStore(defaults: defaults)
+        let activeTabID = store.activeTabID
+        store.ensureTab(id: activeTabID)
+        let bgTabID = UUID()
+        store.ensureTab(id: bgTabID)
+
+        let pin = PinnedDOMElement(
+            index: 1,
+            tabID: activeTabID,
+            pageURL: "http://192.168.3.171:3003/",
+            selector: "#hero-title",
+            tagName: "div",
+            comment: "微调字重"
+        )
+        store.restorePins([pin], for: activeTabID)
+        store.recordConsoleError(
+            WebConsoleEntry(
+                level: "unhandledrejection",
+                message: "Unhandled Rejection: ChunkLoadError: Failed to load chunk /_next/static/chunks/hmr-client.js"
+            ),
+            for: activeTabID
+        )
+        store.recordConsoleError(
+            WebConsoleEntry(level: "error", message: "Background tab error"),
+            for: bgTabID
+        )
+        store.attachConsoleErrors = true
+
+        // 1. Background tab commit clears only background tab's errors without untoggling active tab attachment
+        store.handleDocumentCommitted(tabID: bgTabID, originOrPathChanged: false)
+        XCTAssertTrue(store.consoleErrors(for: bgTabID).isEmpty)
+        XCTAssertEqual(store.consoleErrors(for: activeTabID).count, 1)
+        XCTAssertTrue(store.attachConsoleErrors)
+
+        // 2. Same-URL reload commit clears stale console errors (e.g. pre-reload aborted ChunkLoadError)
+        //    and resets attachConsoleErrors while preserving same-route pins
+        store.handleDocumentCommitted(tabID: activeTabID, originOrPathChanged: false)
+        XCTAssertTrue(store.consoleErrors(for: activeTabID).isEmpty)
+        XCTAssertFalse(store.attachConsoleErrors)
+        XCTAssertEqual(store.pins(for: activeTabID).count, 1)
+
+        // 3. Cross-route commit clears both console errors and pins
+        store.recordConsoleError(
+            WebConsoleEntry(level: "error", message: "Transient route error"),
+            for: activeTabID
+        )
+        store.attachConsoleErrors = true
+        store.handleDocumentCommitted(tabID: activeTabID, originOrPathChanged: true)
+        XCTAssertTrue(store.consoleErrors(for: activeTabID).isEmpty)
+        XCTAssertFalse(store.attachConsoleErrors)
+        XCTAssertTrue(store.pins(for: activeTabID).isEmpty)
+    }
+
+    func testInspectorScriptGuardsConsoleTapAgainstPagehideTeardownNoise() {
+        XCTAssertTrue(WebInspectorScript.source.contains("var isPageUnloading = false;"))
+        XCTAssertTrue(WebInspectorScript.source.contains("if (isPageUnloading) return;"))
+        XCTAssertTrue(WebInspectorScript.source.contains("window.addEventListener(\"pagehide\""))
+        XCTAssertTrue(WebInspectorScript.source.contains("window.addEventListener(\"pageshow\""))
+    }
+
+    func testDispatchClientDisablesSSHControlPersistAndBoundsHungOrGrandchildPipeProcesses() {
+        // 1. OpenSSH ControlMaster/ControlPersist must be disabled so background `[mux]` daemons
+        //    never inherit stderr pipes and block follow-up submission for 120 seconds.
+        let sshArgs = DispatchClient.sshArgs(timeout: 8, alias: "imac", command: "echo ok")
+        XCTAssertTrue(sshArgs.contains("ControlMaster=no"))
+        XCTAssertTrue(sshArgs.contains("ControlPath=none"))
+        XCTAssertFalse(sshArgs.contains { $0.contains("ControlPersist") })
+
+        // 2. Large stdin (> 256 KB, exceeding the 64 KB macOS pipe buffer) + stdout/stderr echo
+        //    must drain concurrently without deadlocking.
+        let payload = Data(repeating: 0x41, count: 320 * 1024)
+        let echoOut = DispatchClient.runProcess(
+            executable: "/bin/sh",
+            arguments: ["-c", "wc -c | tr -d ' '; echo stderr_ok >&2"],
+            stdinData: payload,
+            timeoutSeconds: 5
+        )
+        XCTAssertEqual(echoOut.status, 0)
+        XCTAssertEqual(echoOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "\(320 * 1024)")
+        XCTAssertTrue(echoOut.stderr.contains("stderr_ok"))
+
+        // 3. Background grandchild inheriting stdout/stderr after direct child exits must return
+        //    within <= 2.5s instead of hanging until the grandchild exits.
+        let forkStart = Date()
+        let forkOut = DispatchClient.runProcess(
+            executable: "/bin/sh",
+            arguments: ["-c", "(sleep 30) & echo parent_done"],
+            stdinData: nil,
+            timeoutSeconds: 5
+        )
+        XCTAssertEqual(forkOut.status, 0)
+        XCTAssertTrue(forkOut.stdout.contains("parent_done"))
+        XCTAssertLessThan(Date().timeIntervalSince(forkStart), 2.5)
+
+        // 4. Hung direct child is terminated by watchdog with status -124 inside bounded timeout.
+        let timeoutStart = Date()
+        let timedOut = DispatchClient.runProcess(
+            executable: "/bin/sh",
+            arguments: ["-c", "sleep 30"],
+            stdinData: nil,
+            timeoutSeconds: 0.8
+        )
+        XCTAssertEqual(timedOut.status, -124)
+        XCTAssertLessThan(Date().timeIntervalSince(timeoutStart), 2.5)
+    }
 }
