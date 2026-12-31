@@ -133,6 +133,8 @@ struct SidebarView: View {
                             .id("nav::flywheel")
                         memoryRow
                             .id("nav::memory")
+                        cruiseRow
+                            .id("nav::cruise")
                         archivedRow
                             .id("nav::archived")
                     }
@@ -266,6 +268,45 @@ struct SidebarView: View {
             }
             Button("在新标签页打开") {
                 withoutAnimation { workspace.openMemory(placement: .newTab) }
+            }
+        }
+    }
+
+    private var pendingCruiseCount: Int {
+        store.cruiseProposals.reduce(into: 0) { count, proposal in
+            if proposal.status.lowercased() == "pending" {
+                count += 1
+            }
+        }
+    }
+
+    private var cruiseRow: some View {
+        SidebarNavRow(
+            system: "safari",
+            title: "Cruise",
+            selected: workspace.isFocusedPaneCruise,
+            badgeCount: pendingCruiseCount
+        ) {
+            let flags = NSEvent.modifierFlags
+            withoutAnimation {
+                if flags.contains(.command) {
+                    workspace.openCruise(placement: .newTab)
+                } else if flags.contains(.option) {
+                    workspace.openCruise(placement: .rightSplit)
+                } else {
+                    workspace.openCruise(placement: .currentPane)
+                }
+            }
+        }
+        .contextMenu {
+            Button("在当前窗格打开") {
+                withoutAnimation { workspace.openCruise(placement: .currentPane) }
+            }
+            Button("在右侧分屏打开") {
+                withoutAnimation { workspace.openCruise(placement: .rightSplit) }
+            }
+            Button("在新标签页打开") {
+                withoutAnimation { workspace.openCruise(placement: .newTab) }
             }
         }
     }
@@ -494,6 +535,7 @@ private struct SidebarNavRow: View {
     let system: String
     let title: String
     let selected: Bool
+    var badgeCount: Int = 0
     let action: () -> Void
 
     @State private var hovering = false
@@ -510,6 +552,12 @@ private struct SidebarNavRow: View {
                     .foregroundStyle(selected ? DS.Palette.textPrimary : DS.Palette.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(DS.Font.mono(10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(DS.Palette.textTertiary)
+                }
             }
             .padding(.leading, 8)
             .padding(.trailing, 8)

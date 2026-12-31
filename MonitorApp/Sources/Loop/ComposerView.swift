@@ -659,10 +659,6 @@ struct TaskComposerCard: View {
                         ComposerAttachButton(compact: false) {
                             appendPickedAttachments()
                         }
-                        readOnlyTogglePill
-                        if !dispatch.effectiveNewTaskReadOnly {
-                            isolationModePill
-                        }
 
                         if let learnMsg = learnStatusBanner {
                             Text(learnMsg)
@@ -712,87 +708,7 @@ struct TaskComposerCard: View {
         }
     }
 
-    private var readOnlyTogglePill: some View {
-        let isReadOnly = dispatch.effectiveNewTaskReadOnly
-        return Button {
-            guard !dispatch.boundAdoptedDraftReadOnly else { return }
-            withAnimation(.easeOut(duration: 0.14)) {
-                dispatch.readOnlyMode.toggle()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isReadOnly ? "eye.fill" : "eye")
-                    .font(.system(size: 10.5, weight: .medium))
-                Text("只读")
-                    .font(DS.Font.micro)
-            }
-            .foregroundStyle(isReadOnly ? DS.Palette.accent : DS.Palette.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule().fill(
-                    isReadOnly
-                        ? DS.Palette.accent.opacity(0.12)
-                        : DS.Palette.surfaceSecondary
-                )
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    isReadOnly
-                        ? DS.Palette.accent.opacity(0.38)
-                        : DS.Palette.border.opacity(0.8),
-                    lineWidth: 1
-                )
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("只读模式")
-    }
 
-    private var isolationModePill: some View {
-        let highlighted = dispatch.isolationMode == .worktree
-        return Menu {
-            ForEach(WorkspaceIsolationMode.allCases) { mode in
-                Button {
-                    dispatch.isolationMode = mode
-                } label: {
-                    if dispatch.isolationMode == mode {
-                        Label(mode.label, systemImage: "checkmark")
-                    } else {
-                        Text(mode.label)
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: dispatch.isolationMode == .shared ? "folder" : "arrow.triangle.branch")
-                    .font(.system(size: 10.5, weight: .medium))
-                Text(dispatch.isolationMode.label)
-                    .font(DS.Font.micro)
-            }
-            .foregroundStyle(highlighted ? DS.Palette.accent : DS.Palette.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule().fill(
-                    highlighted
-                        ? DS.Palette.accent.opacity(0.12)
-                        : DS.Palette.surfaceSecondary
-                )
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    highlighted
-                        ? DS.Palette.accent.opacity(0.38)
-                        : DS.Palette.border.opacity(0.8),
-                    lineWidth: 1
-                )
-            )
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .accessibilityLabel("工作区隔离模式")
-    }
 
     private func companionStopButton(diameter: CGFloat) -> some View {
         Button {

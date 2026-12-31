@@ -131,6 +131,84 @@ enum GeminiReviewHandoff {
         )
     }
 
+    static func formatBatchReviewPrompt(for proposals: [CruiseProposal]) -> String {
+        guard !proposals.isEmpty else { return "" }
+        if proposals.count == 1 {
+            return formatReviewPrompt(for: proposals[0])
+        }
+
+        var lines: [String] = [
+            "请一次性帮我审查并闭环处理以下 \(proposals.count) 条待决 Loop 巡航提案（按编号逐条核实对应仓库源码与现场状态，给出明确裁决并直接推进）：",
+        ]
+
+        for (index, proposal) in proposals.enumerated() {
+            let modeLabel = proposal.readOnly ? "只读核查" : "代码变更"
+            lines.append("")
+            lines.append("### \(index + 1). \(proposal.title)")
+            lines.append("- **提案 ID**: `\(proposal.id)` | **记忆体**: `\(proposal.capsuleId)`（\(proposal.capsuleName)） | **类型**: \(proposal.displayType) | **模式**: \(modeLabel)")
+            lines.append("- **影响说明**: \(proposal.displayImpact)")
+
+            if let url = proposal.validSourceURL {
+                lines.append("- **外部来源**: [\(proposal.displaySourceLabel)](\(url.absoluteString))")
+            }
+
+            let promptBody = proposal.actionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !promptBody.isEmpty {
+                lines.append("- **待核实执行指令 (`actionPrompt`)**:")
+                lines.append("```")
+                lines.append(promptBody)
+                lines.append("```")
+            }
+        }
+
+        lines.append("")
+        lines.append("处理要求：")
+        lines.append("1. 优先通过 `@Loop` / `@LR` 只读核查每条提案对应的最新源码与事实依据，识别已过时、已证伪或低价值的提案。")
+        lines.append("2. 对确认不成立或已过时的提案，给出清晰的忽略原因；对值得沉淀为长期规约的发现，提炼写入对应记忆胶囊。")
+        lines.append("3. 对确认成立（GO）的高价值提案，直接按仓库归属派发或执行最小收敛任务，并汇总每条提案的裁决与执行状态。")
+        return lines.joined(separator: "\n")
+    }
+
+    static func makeBatchShortcutPayload(
+        for proposals: [CruiseProposal],
+        autoSend: Bool = true
+    ) -> ShortcutPayload {
+        if proposals.count == 1 {
+            return makeShortcutPayload(for: proposals[0], autoSend: autoSend)
+        }
+        let nonEmptyCapsules = proposals
+            .map { $0.capsuleId.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let uniqueCapsules = Set(nonEmptyCapsules)
+        let sharedCapsuleID = uniqueCapsules.count == 1 ? (nonEmptyCapsules.first ?? "") : ""
+        let sharedCapsuleName: String = {
+            if !sharedCapsuleID.isEmpty,
+               let match = proposals.first(where: { $0.capsuleId == sharedCapsuleID }) {
+                return match.capsuleName
+            }
+            return "全部待审提案"
+        }()
+        let combinedIDs = proposals.map(\.id).joined(separator: ",")
+
+        return ShortcutPayload(
+            schemaVersion: 1,
+            kind: "cruise_proposal",
+            id: combinedIDs.isEmpty ? "crp_batch_0" : combinedIDs,
+            capsuleId: sharedCapsuleID,
+            capsuleName: sharedCapsuleName,
+            proposalType: "批量提案处理",
+            title: "批量处理 \(proposals.count) 条巡航提案",
+            impact: proposals.map(\.title).joined(separator: " · "),
+            sourceUrl: "",
+            sourceLabel: "",
+            actionPrompt: "",
+            targetMode: "task",
+            targetChat: "",
+            autoSend: autoSend,
+            prompt: formatBatchReviewPrompt(for: proposals)
+        )
+    }
+
     static func makeTaskCallbackPayload(
         taskRef: String,
         title: String,
@@ -178,6 +256,31 @@ enum GeminiReviewHandoff {
     ) -> Outcome {
         let resolvedAutoSend = autoSend ?? !NSEvent.modifierFlags.contains(.option)
         let payload = makeShortcutPayload(for: proposal, autoSend: resolvedAutoSend)
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(payload.prompt, forType: .string)
+
+        yieldFocusToGeminiIfRunning()
+
+        if let shortcutName = configuredShortcutName(defaults: defaults) {
+            runShortcutWithFallback(named: shortcutName, payload: payload)
+            return .triggeredShortcut(shortcutName)
+        }
+
+        return activateGeminiApp() ? .activatedGemini : .copiedOnly
+    }
+
+    @discardableResult
+    @MainActor
+    static func sendBatchToGemini(
+        _ proposals: [CruiseProposal],
+        defaults: UserDefaults = .standard,
+        autoSend: Bool? = nil
+    ) -> Outcome {
+        guard !proposals.isEmpty else { return .copiedOnly }
+        let resolvedAutoSend = autoSend ?? !NSEvent.modifierFlags.contains(.option)
+        let payload = makeBatchShortcutPayload(for: proposals, autoSend: resolvedAutoSend)
 
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()

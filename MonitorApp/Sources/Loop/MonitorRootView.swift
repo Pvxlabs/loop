@@ -104,7 +104,7 @@ struct MonitorRootView: View {
                             store.beginSelection(taskRef, executionRef: nil)
                         }
                     } else if kind == "cruiseProposal" {
-                        workspace.openFlywheel(placement: .currentPane)
+                        workspace.openCruise(placement: .currentPane)
                     }
                 }
             }

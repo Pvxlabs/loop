@@ -749,4 +749,99 @@ final class CruiseTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testWorkspaceCruiseRoutingSupportsCurrentPaneSplitAndNewTab() {
+        let suite = "com.pvxlabs.loop.cruise.workspace.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MonitorStore(service: SyntheticObserverService(scenario: .healthy), defaults: defaults)
+        let workspace = WorkspaceStore(defaults: defaults)
+
+        XCTAssertFalse(workspace.isFocusedPaneCruise)
+        workspace.openCruise(placement: .currentPane)
+        XCTAssertTrue(workspace.isFocusedPaneCruise)
+        XCTAssertEqual(workspace.threadTitle(for: .cruise, store: store), "Cruise")
+
+        // Clearing reader selection must never displace an open Cruise pane.
+        workspace.followSelection(store: store)
+        XCTAssertTrue(workspace.isFocusedPaneCruise)
+
+        workspace.openNewChat(placement: .currentPane)
+        XCTAssertFalse(workspace.isFocusedPaneCruise)
+        workspace.openCruise(placement: .rightSplit)
+        XCTAssertTrue(workspace.activeTabHasSplit)
+        XCTAssertEqual(workspace.activeTab.right?.target, .cruise)
+        XCTAssertTrue(workspace.isFocusedPaneCruise)
+
+        let previousCount = workspace.tabs.count
+        workspace.openCruise(placement: .newTab)
+        XCTAssertEqual(workspace.tabs.count, previousCount + 1)
+        XCTAssertEqual(workspace.activeTab.left.target, .cruise)
+        XCTAssertTrue(workspace.isFocusedPaneCruise)
+    }
+
+    func testBatchGeminiReviewHandoffFormatsAllProposalsAndRoutesCapsules() throws {
+        let p1 = CruiseProposal(
+            id: "crp_b1",
+            capsuleId: "terminal",
+            capsuleName: "terminal",
+            title: "核查localStorage无兜底调用",
+            proposalType: "缺陷修复",
+            impact: "避免隐私模式抛 SecurityError",
+            whyNow: "刚加固水合持久化",
+            actionPrompt: "只读核查 OverviewLiveSignalsRail.tsx"
+        )
+        let p2 = CruiseProposal(
+            id: "crp_b2",
+            capsuleId: "sniped",
+            capsuleName: "SNIPED",
+            title: "重连退避须待首帧再清零",
+            proposalType: "缺陷修复",
+            impact: "避免 500ms 恒定重连风暴",
+            whyNow: "刚补握手超时",
+            actionPrompt: "只读分析 arena-ws.ts 退避序列",
+            sourceUrl: "https://modelcontextprotocol.io/specification",
+            sourceLabel: "MCP Spec"
+        )
+
+        let multiPayload = GeminiReviewHandoff.makeBatchShortcutPayload(for: [p1, p2], autoSend: true)
+        let multiData = try GeminiReviewHandoff.encodeShortcutPayload(multiPayload)
+        let multiDict = try XCTUnwrap(JSONSerialization.jsonObject(with: multiData) as? [String: Any])
+
+        XCTAssertEqual(multiDict["kind"] as? String, "cruise_proposal")
+        XCTAssertEqual(multiDict["id"] as? String, "crp_b1,crp_b2")
+        // Multi-capsule batches leave capsule_id blank so Shortcut routes directly to Gemini Desktop
+        // rather than misrouting cross-repo proposals into one single-capsule review chat.
+        XCTAssertEqual(multiDict["capsule_id"] as? String, "")
+        XCTAssertEqual(multiDict["capsule_name"] as? String, "全部待审提案")
+        XCTAssertEqual(multiDict["auto_send"] as? Bool, true)
+
+        let prompt = multiPayload.prompt
+        XCTAssertTrue(prompt.contains("### 1. 核查localStorage无兜底调用"))
+        XCTAssertTrue(prompt.contains("### 2. 重连退避须待首帧再清零"))
+        XCTAssertTrue(prompt.contains("`crp_b1`"))
+        XCTAssertTrue(prompt.contains("`crp_b2`"))
+        XCTAssertTrue(prompt.contains("[MCP Spec](https://modelcontextprotocol.io/specification)"))
+        XCTAssertTrue(prompt.contains("只读核查 OverviewLiveSignalsRail.tsx"))
+        XCTAssertTrue(prompt.contains("只读分析 arena-ws.ts 退避序列"))
+
+        // Single-capsule multi-item batch preserves shared capsule_id.
+        let p3 = CruiseProposal(
+            id: "crp_b3",
+            capsuleId: "terminal",
+            capsuleName: "terminal",
+            title: "引用脚本失联静默回退核查",
+            proposalType: "缺陷修复",
+            impact: "避免运行旧内联快照",
+            whyNow: "0009 刚上线",
+            actionPrompt: "只读检查 store.rs"
+        )
+        let sameCapPayload = GeminiReviewHandoff.makeBatchShortcutPayload(for: [p1, p3], autoSend: false)
+        XCTAssertEqual(sameCapPayload.capsuleId, "terminal")
+        XCTAssertEqual(sameCapPayload.capsuleName, "terminal")
+        XCTAssertEqual(sameCapPayload.autoSend, false)
+    }
 }

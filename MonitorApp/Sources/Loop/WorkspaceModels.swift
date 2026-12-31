@@ -57,6 +57,7 @@ enum PaneTarget: Equatable, Hashable {
     case newChat
     case flywheel
     case memory
+    case cruise
     case archives
     case webPreview
     case settings(SettingsSection)
@@ -74,6 +75,11 @@ enum PaneTarget: Equatable, Hashable {
 
     var isMemory: Bool {
         if case .memory = self { return true }
+        return false
+    }
+
+    var isCruise: Bool {
+        if case .cruise = self { return true }
         return false
     }
 
@@ -242,6 +248,7 @@ final class WorkspaceStore: ObservableObject {
     var isFocusedPaneNewChat: Bool { focusedTarget.isNewChat }
     var isFocusedPaneFlywheel: Bool { focusedTarget.isFlywheel }
     var isFocusedPaneMemory: Bool { focusedTarget.isMemory }
+    var isFocusedPaneCruise: Bool { focusedTarget.isCruise }
     var isFocusedPaneArchives: Bool { focusedTarget.isArchives }
     var isFocusedPaneWebPreview: Bool { focusedTarget.isWebPreview }
 
@@ -379,6 +386,11 @@ final class WorkspaceStore: ObservableObject {
     func openMemory(placement: PanePlacement) {
         isSettingsMode = false
         openSystemTarget(.memory, placement: placement)
+    }
+
+    func openCruise(placement: PanePlacement) {
+        isSettingsMode = false
+        openSystemTarget(.cruise, placement: placement)
     }
 
     func openArchives(placement: PanePlacement) {
@@ -713,6 +725,7 @@ final class WorkspaceStore: ObservableObject {
         case .newChat: return "Start a Loop"
         case .flywheel: return "Flywheel"
         case .memory: return "Memory"
+        case .cruise: return "Cruise"
         case .archives: return "Archived"
         case .webPreview: return "Preview"
         case .settings(let section): return "Settings › \(section.title)"
@@ -817,7 +830,7 @@ final class WorkspaceStore: ObservableObject {
     private func syncFromSelection(_ ref: String?, store: MonitorStore) {
         if isActiveTabDesignPreview { return }
         guard let ref else {
-            if focusedTarget.isNewChat || focusedTarget.isFlywheel || focusedTarget.isMemory || focusedTarget.isArchives || focusedTarget.isWebPreview || focusedTarget.isSettings { return }
+            if focusedTarget.isNewChat || focusedTarget.isFlywheel || focusedTarget.isMemory || focusedTarget.isCruise || focusedTarget.isArchives || focusedTarget.isWebPreview || focusedTarget.isSettings { return }
             setFocusedTarget(.newChat)
             return
         }

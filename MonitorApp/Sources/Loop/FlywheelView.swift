@@ -27,11 +27,10 @@ struct FlywheelDashboardView: View {
     @State private var promoteNoteDraft: String = ""
     @State private var falsifyReasonDraft: String = ""
 
-    // Experiment Ledger & Cruise UI State
+    // Experiment Ledger UI State
     @State private var expandedExpRef: String?
     @State private var selectedExpTagFilter: String?
     @State private var selectedCompareRefs: [String] = []
-    @State private var showCruiseDrawer: Bool = false
 
     // Routine DataPrep Trigger & Schedule Draft State (P620 20-core default)
     @State private var prepUseCustomDate = false
@@ -58,9 +57,6 @@ struct FlywheelDashboardView: View {
         return "p620"
     }
 
-    private var pendingCruiseProposals: [CruiseProposal] {
-        store.cruiseProposals.filter { $0.status.lowercased() == "pending" }
-    }
 
     private var linkedCycleTasks: [ObservedTask] {
         let refs = Set(flywheel.cycleSnapshot?.activeCycle.linkedTaskRefs ?? [])
@@ -133,7 +129,6 @@ struct FlywheelDashboardView: View {
         .background(DS.Palette.surface)
         .onAppear {
             flywheel.startPolling(sshAlias: p620Alias)
-            Task { await store.refreshCruise() }
             syncScheduleDraftIfNeeded(flywheel.dataPrep?.dailySchedule)
             syncCycleDraftsIfNeeded(flywheel.cycleSnapshot)
         }
@@ -190,8 +185,7 @@ struct FlywheelDashboardView: View {
                     async let b: Void = flywheel.refreshDataPrep(sshAlias: p620Alias)
                     async let c: Void = flywheel.refreshStrategyExperiments(sshAlias: p620Alias)
                     async let d: Void = flywheel.probeColab(sshAlias: p620Alias)
-                    async let e: Void = store.refreshCruise()
-                    _ = await (a, b, c, d, e)
+                    _ = await (a, b, c, d)
                 }
             }
         }
@@ -1702,8 +1696,6 @@ struct FlywheelDashboardView: View {
             }
 
             linkedTasksAndHistorySection(recent: recent)
-
-            cruiseCompactDrawer
         }
     }
 
@@ -2051,88 +2043,6 @@ struct FlywheelDashboardView: View {
         }
     }
 
-    // MARK: - Compact Cruise 2.0 Discovery Drawer
-
-    private var cruiseCompactDrawer: some View {
-        let isCruising = !store.cruiseRunningCapsules.isEmpty
-        let proposals = pendingCruiseProposals
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.snappy(duration: 0.16)) {
-                        showCruiseDrawer.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showCruiseDrawer ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(DS.Palette.textTertiary)
-                        sectionHeader("CRUISE 2.0 · 记忆蒸馏与外环提案")
-                        statusBadge("\(proposals.count) PENDING", color: proposals.isEmpty ? DS.Palette.textTertiary : DS.Palette.accent)
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                headerActionButton(
-                    title: isCruising ? "巡航中…" : "触发巡航",
-                    icon: "radar",
-                    spinning: isCruising
-                ) {
-                    Task { await store.triggerCruiseRun(capsuleID: "strategy-dev", lane: "auto") }
-                }
-            }
-
-            if showCruiseDrawer || !proposals.isEmpty {
-                if proposals.isEmpty {
-                    Text("当前无待审提案")
-                        .font(DS.Font.mono(9.5))
-                        .foregroundStyle(DS.Palette.textTertiary)
-                } else {
-                    VStack(spacing: 8) {
-                        ForEach(proposals) { prop in
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(prop.title)
-                                        .interfaceFont(size: 12, weight: .semibold)
-                                        .foregroundStyle(DS.Palette.textPrimary)
-                                        .lineLimit(1)
-                                    Text(prop.displayImpact)
-                                        .font(DS.Font.meta)
-                                        .foregroundStyle(DS.Palette.textSecondary)
-                                        .lineLimit(2)
-                                }
-                                Spacer(minLength: 8)
-                                Button("忽略") {
-                                    Task { await store.decideCruiseProposal(id: prop.id, decision: "dismiss") }
-                                }
-                                .buttonStyle(.plain)
-                                .font(DS.Font.mono(9, weight: .medium))
-                                .foregroundStyle(DS.Palette.textTertiary)
-
-                                Button("采纳") {
-                                    let draft = store.stageAdoptedCruiseProposal(prop)
-                                    _ = dispatch.applyAdoptedCruiseDraft(draft, capsules: store.capsules)
-                                    workspace.openNewChat(placement: .currentPane)
-                                    Task { await store.decideCruiseProposal(id: prop.id, decision: "adopt") }
-                                }
-                                .buttonStyle(.plain)
-                                .font(DS.Font.mono(9, weight: .semibold))
-                                .foregroundStyle(DS.Palette.accent)
-                            }
-                            .padding(10)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(DS.Palette.surfaceSecondary.opacity(0.4)))
-                        }
-                    }
-                }
-            }
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(DS.Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DS.Palette.border, lineWidth: 1))
-    }
 
     // MARK: - Cross-Strategy loop-exp Ledger
 

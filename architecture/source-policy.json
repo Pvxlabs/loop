@@ -2105,6 +2105,9 @@
   "MonitorApp/Sources/Loop/AgentInstructionsService.swift": {
    "role": "ui"
   },
+  "MonitorApp/Sources/Loop/CruiseView.swift": {
+   "role": "ui"
+  },
   "MonitorApp/Sources/Loop/FlywheelStore.swift": {
    "role": "ui"
   },
