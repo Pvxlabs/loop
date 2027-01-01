@@ -10,8 +10,6 @@ struct InspectorView: View {
     @ObservedObject private var turnMetaStore = ConversationTurnStore.shared
     @StateObject private var webPreview = WebPreviewStore()
     @State private var diagnosticsOpen = false
-    @State private var originDraft = ""
-    @State private var handoffFlash = false
 
     var body: some View {
         Group {
@@ -75,9 +73,6 @@ struct InspectorView: View {
         threadID: String,
         turnCount: Int
     ) -> some View {
-        let turns = store.conversationTurns(for: latestTurn)
-        let originTitle = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns)
-
         return HStack(spacing: 10) {
             Text(rootTurn.titleText)
                 .interfaceFont(size: 14, weight: .semibold)
@@ -107,61 +102,7 @@ struct InspectorView: View {
 
             Spacer(minLength: 8)
 
-            if let originTitle {
-                Button {
-                    originDraft = originTitle
-                    diagnosticsOpen = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "link")
-                            .font(.system(size: 9.5, weight: .medium))
-                        Text(originTitle)
-                            .font(DS.Font.micro)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .foregroundStyle(DS.Palette.textSecondary)
-                    .padding(.horizontal, 7)
-                    .frame(height: 22)
-                    .frame(maxWidth: 160)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(DS.Palette.surfaceSecondary))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(DS.Palette.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .help("源头 Gemini 对话：\(originTitle)（点击修改或复制）")
-            }
-
-            Button {
-                GeminiDesktopBridge.handoff(
-                    rootTitle: rootTurn.titleText,
-                    latestTurn: latestTurn,
-                    threadIdentity: threadID,
-                    turnCount: turnCount,
-                    turns: turns
-                )
-                handoffFlash = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                    handoffFlash = false
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: handoffFlash ? "checkmark" : "sparkles")
-                        .font(.system(size: 10.5, weight: .medium))
-                    Text(handoffFlash ? "已复制" : "回 Gemini")
-                        .font(DS.Font.micro)
-                }
-                .foregroundStyle(handoffFlash ? DS.Palette.success : DS.Palette.textPrimary)
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 6).fill(DS.Palette.surfaceSecondary))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DS.Palette.border, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("复制本会话最新进展并唤起 Gemini Desktop（粘贴即可继续接手）")
-
             ToolbarIconButton(system: "info.circle", size: 13, help: "任务概览 (Overview)", active: diagnosticsOpen) {
-                originDraft = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns) ?? ""
                 diagnosticsOpen.toggle()
             }
             .nativeFloatingPopover(isPresented: $diagnosticsOpen, preferredEdge: .minY) {
@@ -175,31 +116,6 @@ struct InspectorView: View {
                         }
                     }
                     MetadataGrid(rows: latestTurn.overviewRows)
-
-                    Divider().overlay(DS.Palette.divider)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            SectionLabel(title: "GEMINI 源头对话")
-                            Spacer(minLength: 8)
-                            if let saved = turnMetaStore.geminiOrigin(for: threadID) {
-                                CopyButton(text: saved, label: "复制名称")
-                            }
-                        }
-                        HStack(spacing: 8) {
-                            TextField("输入源头 Gemini Desktop 对话名称…", text: $originDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .font(DS.Font.meta)
-                                .onSubmit {
-                                    turnMetaStore.setGeminiOrigin(originDraft, for: threadID)
-                                }
-                            Button("保存") {
-                                turnMetaStore.setGeminiOrigin(originDraft, for: threadID)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
                 }
                 .padding(16)
                 .frame(width: 440)

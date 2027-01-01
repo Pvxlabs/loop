@@ -87,6 +87,14 @@ struct SidebarThreadSnapshot {
     let id: String
     let title: String
     let task: ObservedTask
+    let runningOrderDate: Date?
+
+    init(id: String, title: String, task: ObservedTask, runningOrderDate: Date? = nil) {
+        self.id = id
+        self.title = title
+        self.task = task
+        self.runningOrderDate = runningOrderDate
+    }
 }
 
 struct AdoptedCruiseDraft: Equatable, Sendable {
@@ -367,6 +375,7 @@ final class MonitorStore: ObservableObject {
         cachedAllTasks = mergedAll
         cachedThreadIndex = threadIdx
         cachedDerivedKey = key
+        let turnStore = ConversationTurnStore.shared
         cachedSidebarSnapshot = threadIdx.threads.compactMap { record -> SidebarThreadSnapshot? in
             let representative = Self.partitionTurns(record.turns, fallback: record.latestTurn).primaryTurn
             guard !archivedFast(representative) && !archivedFast(record.latestTurn) else { return nil }
@@ -374,7 +383,12 @@ final class MonitorStore: ObservableObject {
             return SidebarThreadSnapshot(
                 id: record.id,
                 title: resolvedTitle(for: root, latest: representative),
-                task: representative
+                task: representative,
+                runningOrderDate: Self.computeRunningOrderDate(
+                    threadID: record.id,
+                    turns: record.turns,
+                    turnStore: turnStore
+                )
             )
         }
     }
@@ -1266,6 +1280,50 @@ final class MonitorStore: ObservableObject {
         task.state.uppercased() == "CANCELLED" &&
             (task.executionRef ?? "").isEmpty &&
             task.timestamps.startedAt == nil
+    }
+
+    /// Stable ordering timestamp for the sidebar `Running` section:
+    /// - Initial single-turn task: anchored strictly to `root.startedDate` (descending, so older tasks stay below
+    ///   and live `lastProgressAt` / `updatedAt` ticks never reorder running rows).
+    /// - Re-prompted task (follow-up turn, mid-flight steer/queue, or `WAITING_INPUT` reply): advances to the
+    ///   newest user prompt timestamp so sending a new prompt immediately moves the task back to the top.
+    static func computeRunningOrderDate(
+        threadID: String,
+        turns: [ObservedTask],
+        turnStore: ConversationTurnStore
+    ) -> Date? {
+        let effectiveTurns = turns.count > 1
+            ? turns.filter { !isUnstartedCancelledTurn($0) }
+            : turns
+        var best: Date?
+        func bump(_ candidate: Date?) {
+            guard let candidate else { return }
+            if let current = best {
+                if candidate > current { best = candidate }
+            } else {
+                best = candidate
+            }
+        }
+
+        if let root = effectiveTurns.first ?? turns.first {
+            bump(
+                root.startedDate
+                    ?? TimestampParser.date(from: root.timestamps.createdAt)
+                    ?? turnStore.entryCreatedDate(for: root.taskRef)
+            )
+        }
+        for followUp in effectiveTurns.dropFirst() {
+            bump(
+                turnStore.entryCreatedDate(for: followUp.taskRef)
+                    ?? TimestampParser.date(from: followUp.timestamps.createdAt)
+                    ?? followUp.startedDate
+            )
+        }
+        bump(turnStore.lastPromptDate(for: threadID))
+        if let pending = turnStore.pendingFollowUp, pending.threadIdentity == threadID {
+            bump(pending.sentAt)
+        }
+        return best
     }
 
     static func partitionTurns(_ turns: [ObservedTask], fallback: ObservedTask) -> ThreadTurnPartition {
@@ -2264,10 +2322,6 @@ final class MonitorStore: ObservableObject {
                     recentNextOffset = nextRecentOffset
                 }
             }
-            processAutoCallbacks(
-                activeTasks: nextActive,
-                recentTasks: fullRefreshDue ? recent : []
-            )
             if syntheticScenario == nil {
                 LoopNotificationManager.shared.processTasks(allTasks) { [weak self] task in
                     self?.threadTitle(for: task) ?? task.remoteDisplayTitle

@@ -1410,7 +1410,6 @@ private struct ConnectionSettingsView: View {
         case editHostChannel
         case addNode
         case editTmux
-        case editGeminiShortcut
 
         var id: String {
             switch self {
@@ -1418,7 +1417,6 @@ private struct ConnectionSettingsView: View {
             case .editHostChannel: return "editHostChannel"
             case .addNode: return "addNode"
             case .editTmux: return "editTmux"
-            case .editGeminiShortcut: return "editGeminiShortcut"
             }
         }
     }
@@ -1426,14 +1424,12 @@ private struct ConnectionSettingsView: View {
     @ObservedObject var store: MonitorStore
 
     @AppStorage(TmuxSessionAccess.templateKey) private var tmuxTemplate = TmuxSessionAccess.defaultTemplate
-    @AppStorage(GeminiReviewHandoff.shortcutNameKey) private var geminiShortcutName = ""
     @State private var activeModal: ActiveModal?
     @State private var modalError: String?
 
     @State private var endpointDraft = ""
     @State private var sshHostDraft = ""
     @State private var tmuxDraft = ""
-    @State private var geminiShortcutDraft = ""
 
     @State private var nodeLabel = ""
     @State private var nodeEndpoint = ""
@@ -1555,21 +1551,6 @@ private struct ConnectionSettingsView: View {
                     activeModal = .editTmux
                 }
             }
-
-            LinearSettingsSection("外部协作") {
-                LinearSettingsActionRow(
-                    title: "Gemini 审查快捷指令",
-                    icon: "sparkles",
-                    meta: geminiShortcutName.isEmpty ? "默认直接切到 Gemini.app" : geminiShortcutName,
-                    monoMeta: !geminiShortcutName.isEmpty,
-                    trailingValue: geminiShortcutName.isEmpty ? nil : "已配置",
-                    trailingColor: DS.Palette.accent
-                ) {
-                    geminiShortcutDraft = geminiShortcutName
-                    modalError = nil
-                    activeModal = .editGeminiShortcut
-                }
-            }
         }
         .linearModal(item: $activeModal) { modal in
             switch modal {
@@ -1581,8 +1562,6 @@ private struct ConnectionSettingsView: View {
                 addNodeModal
             case .editTmux:
                 editTmuxModal
-            case .editGeminiShortcut:
-                editGeminiShortcutModal
             }
         }
     }
@@ -1720,36 +1699,6 @@ private struct ConnectionSettingsView: View {
         }
     }
 
-    private var editGeminiShortcutModal: some View {
-        LinearSettingsModal(
-            title: "Gemini 审查快捷指令",
-            width: 460,
-            onClose: { activeModal = nil }
-        ) {
-            LinearModalCard {
-                LinearModalStackedField(label: "macOS 快捷指令名称") {
-                    LinearInlineField(
-                        placeholder: "留空则默认切到 Gemini.app",
-                        text: $geminiShortcutDraft,
-                        mono: false,
-                        width: nil,
-                        onSubmit: { saveGeminiShortcut() }
-                    )
-                }
-            }
-        } footerLeading: {
-            if !geminiShortcutDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                LinearPillButton(title: "恢复默认") {
-                    geminiShortcutDraft = ""
-                }
-            }
-        } footerTrailing: {
-            LinearPillButton(title: "取消") { activeModal = nil }
-            LinearPillButton(title: "保存", style: .primary) {
-                saveGeminiShortcut()
-            }
-        }
-    }
 
     private var statusGlyph: StatusGlyph {
         switch store.connection7 {
@@ -1813,14 +1762,6 @@ private struct ConnectionSettingsView: View {
         tmuxTemplate = trimmed
         statusIsError = false
         status = "tmux 启动命令已保存"
-        activeModal = nil
-    }
-
-    private func saveGeminiShortcut() {
-        let trimmed = geminiShortcutDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        geminiShortcutName = trimmed
-        statusIsError = false
-        status = trimmed.isEmpty ? "已恢复默认切到 Gemini.app" : "Gemini 快捷指令已保存"
         activeModal = nil
     }
 }

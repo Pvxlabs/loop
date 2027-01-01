@@ -689,12 +689,14 @@ final class ConversationTurnStore: ObservableObject {
     private static let geminiOriginsKey = "monitor.geminiOrigins.v1"
     private static let autoCallbackThreadsKey = "monitor.autoCallbackThreads.v1"
     private static let autoCallbackFiredKey = "monitor.autoCallbackFiredTaskRefs.v1"
+    private static let threadLastPromptAtKey = "monitor.threadLastPromptAt.v1"
     private static let maxStoredEntries = 1200
     private static let maxFiredTaskRefs = 500
 
     @Published private(set) var entries: [String: ConversationTurnMeta] = [:]
     @Published private(set) var geminiOrigins: [String: String] = [:]
     @Published private(set) var autoCallbackThreads: Set<String> = []
+    @Published private(set) var threadLastPromptAt: [String: String] = [:]
     @Published private(set) var revision: Int = 0
     @Published var pendingFollowUp: PendingFollowUp? {
         didSet {
@@ -726,6 +728,10 @@ final class ConversationTurnStore: ObservableObject {
         if let storedFired = defaults.stringArray(forKey: Self.autoCallbackFiredKey) {
             self.autoCallbackFiredTaskRefs = storedFired
             self.autoCallbackFiredSet = Set(storedFired)
+        }
+        if let promptData = defaults.data(forKey: Self.threadLastPromptAtKey),
+           let decodedPrompts = try? JSONDecoder().decode([String: String].self, from: promptData) {
+            self.threadLastPromptAt = decodedPrompts
         }
     }
 
@@ -802,6 +808,41 @@ final class ConversationTurnStore: ObservableObject {
         if let data = try? JSONEncoder().encode(geminiOrigins) {
             defaults.set(data, forKey: Self.geminiOriginsKey)
         }
+    }
+
+    func recordThreadPromptActivity(threadIdentity: String, at date: Date = Date()) {
+        let cleanID = threadIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty else { return }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let iso = formatter.string(from: date)
+        if let existingISO = threadLastPromptAt[cleanID],
+           let existingDate = TimestampParser.date(from: existingISO),
+           existingDate >= date {
+            return
+        }
+        threadLastPromptAt[cleanID] = iso
+        if threadLastPromptAt.count > Self.maxStoredEntries {
+            let sorted = threadLastPromptAt.sorted { $0.value < $1.value }
+            let dropCount = threadLastPromptAt.count - Self.maxStoredEntries
+            for (key, _) in sorted.prefix(dropCount) {
+                threadLastPromptAt.removeValue(forKey: key)
+            }
+        }
+        revision &+= 1
+        if let data = try? JSONEncoder().encode(threadLastPromptAt) {
+            defaults.set(data, forKey: Self.threadLastPromptAtKey)
+        }
+    }
+
+    func lastPromptDate(for threadIdentity: String) -> Date? {
+        guard let iso = threadLastPromptAt[threadIdentity] else { return nil }
+        return TimestampParser.date(from: iso)
+    }
+
+    func entryCreatedDate(for taskRef: String) -> Date? {
+        guard let iso = entries[taskRef]?.createdAt else { return nil }
+        return TimestampParser.date(from: iso)
     }
 
     func prompt(for taskRef: String) -> String? {
@@ -2998,6 +3039,7 @@ final class DispatchStore: ObservableObject {
             let target = targetForTask(queuedTask)
             try await DispatchClient.steerTask(target: target, taskRef: ref)
             let resolvedThreadID = monitor.threadIdentity(for: queuedTask)
+            ConversationTurnStore.shared.recordThreadPromptActivity(threadIdentity: resolvedThreadID)
             monitor.wakePolling()
             Task { @MainActor in
                 for _ in 0..<8 {
@@ -3058,6 +3100,7 @@ final class DispatchStore: ObservableObject {
         let sentAt = Date()
         let pendingID = UUID().uuidString
 
+        ConversationTurnStore.shared.recordThreadPromptActivity(threadIdentity: resolvedThreadID, at: sentAt)
         // 0ms optimistic user bubble (rendered in QueuedFollowUpStrip when queued behind an active turn)
         ConversationTurnStore.shared.pendingFollowUp = PendingFollowUp(
             id: pendingID,

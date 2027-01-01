@@ -1273,6 +1273,7 @@ struct TaskComposerCard: View {
                 do {
                     let target = turnStore.resolveTarget(for: waitingTask)
                     _ = try await DispatchClient.sendInput(target: target, taskRef: waitingTask.taskRef, input: content)
+                    turnStore.recordThreadPromptActivity(threadIdentity: store.threadIdentity(for: waitingTask))
                     if targetTracker.inFlightSubmissionID == submissionID {
                         targetTracker.inFlightSubmissionID = nil
                         isSubmissionInFlight = false

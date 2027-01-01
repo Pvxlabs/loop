@@ -107,7 +107,7 @@ struct SidebarView: View {
 
     private var threadsSidebar: some View {
         let all = workspace.sidebarThreads(store: store).filter(matchesSearch)
-        let running = WorkspaceStore.sortedByActivity(all.filter(\.isRunning))
+        let running = WorkspaceStore.sortedForRunning(all.filter(\.isRunning))
         let recent = WorkspaceStore.sortedByActivity(all.filter { !$0.isRunning })
         let groups = workspace.projectGroups(from: all)
         let visibleRecent = Array(recent.prefix(workspace.recentLimit))

@@ -844,4 +844,144 @@ final class CruiseTests: XCTestCase {
         XCTAssertEqual(sameCapPayload.capsuleName, "terminal")
         XCTAssertEqual(sameCapPayload.autoSend, false)
     }
+
+    @MainActor
+    func testRunningSectionOrdersByStartTimeDescendingIgnoresProgressTicksAndBumpsOnNewPrompt() throws {
+        let suite = "com.pvxlabs.loop.running.order.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let turnStore = ConversationTurnStore(defaults: defaults)
+        let base = try XCTUnwrap(SyntheticTasks.all().first)
+
+        func makeTurn(
+            ref: String,
+            createdAt: String,
+            startedAt: String?,
+            lastProgressAt: String?,
+            state: String = "RUNNING"
+        ) -> ObservedTask {
+            ObservedTask(
+                schemaVersion: base.schemaVersion,
+                taskRef: ref,
+                executionRef: "exe_\(ref)",
+                project: "/Users/tinzleung/github/loop",
+                title: ref,
+                host: "imac",
+                state: state,
+                stage: "IMPLEMENTATION",
+                executionState: state,
+                executionStage: "IMPLEMENTATION",
+                model: base.model,
+                reasoning: base.reasoning,
+                currentActivity: base.currentActivity,
+                blocker: nil,
+                timestamps: TaskTimestamps(
+                    createdAt: createdAt,
+                    updatedAt: lastProgressAt ?? startedAt ?? createdAt,
+                    lastProgressAt: lastProgressAt,
+                    startedAt: startedAt,
+                    completedAt: nil,
+                    observedAt: lastProgressAt ?? startedAt ?? createdAt
+                ),
+                elapsedSeconds: 30,
+                codexRunning: true,
+                retryRequired: false,
+                mutationBoundary: base.mutationBoundary,
+                routing: base.routing,
+                phases: base.phases,
+                progressPercent: nil,
+                progressBasis: "live",
+                recentEvents: base.recentEvents,
+                hostOperations: [],
+                hostOperationsHasMore: false,
+                finalResult: nil,
+                artifacts: [],
+                artifactsStatus: "none",
+                menuState: state.lowercased()
+            )
+        }
+
+        // Earlier task (started at 08:00) emits fresh progress at 08:09, while newer task started at 08:05
+        // only progressed at 08:06. Running order MUST stay [newer, older] and never flicker on progress ticks.
+        let olderTask = makeTurn(
+            ref: "tsk_older",
+            createdAt: "2027-01-01T08:00:00Z",
+            startedAt: "2027-01-01T08:00:02Z",
+            lastProgressAt: "2027-01-01T08:09:50Z"
+        )
+        let newerTask = makeTurn(
+            ref: "tsk_newer",
+            createdAt: "2027-01-01T08:05:00Z",
+            startedAt: "2027-01-01T08:05:01Z",
+            lastProgressAt: "2027-01-01T08:06:00Z"
+        )
+
+        let olderStart = MonitorStore.computeRunningOrderDate(
+            threadID: "task:tsk_older",
+            turns: [olderTask],
+            turnStore: turnStore
+        )
+        let newerStart = MonitorStore.computeRunningOrderDate(
+            threadID: "task:tsk_newer",
+            turns: [newerTask],
+            turnStore: turnStore
+        )
+
+        let rowOlder = WorkspaceSidebarThread(
+            id: "task:tsk_older",
+            task: olderTask,
+            title: "早期任务",
+            status: .running,
+            lastActivity: olderTask.lastProgressDate,
+            runningOrderDate: olderStart,
+            project: olderTask.projectText
+        )
+        let rowNewer = WorkspaceSidebarThread(
+            id: "task:tsk_newer",
+            task: newerTask,
+            title: "较新任务",
+            status: .running,
+            lastActivity: newerTask.lastProgressDate,
+            runningOrderDate: newerStart,
+            project: newerTask.projectText
+        )
+
+        let initialRunning = WorkspaceStore.sortedForRunning([rowOlder, rowNewer])
+        XCTAssertEqual(initialRunning.map(\.id), ["task:tsk_newer", "task:tsk_older"])
+
+        // When the older task receives a new follow-up / queued prompt at 08:12, it moves back to the very top.
+        let followUpOnOlder = makeTurn(
+            ref: "tsk_older_turn2",
+            createdAt: "2027-01-01T08:12:00Z",
+            startedAt: nil,
+            lastProgressAt: nil,
+            state: "QUEUED"
+        )
+        let bumpedOlderDate = MonitorStore.computeRunningOrderDate(
+            threadID: "task:tsk_older",
+            turns: [olderTask, followUpOnOlder],
+            turnStore: turnStore
+        )
+        var bumpedRowOlder = rowOlder
+        bumpedRowOlder.runningOrderDate = bumpedOlderDate
+
+        let afterFollowUp = WorkspaceStore.sortedForRunning([bumpedRowOlder, rowNewer])
+        XCTAssertEqual(afterFollowUp.map(\.id), ["task:tsk_older", "task:tsk_newer"])
+
+        // Direct in-turn user reply (`sendInput` / optimistic follow-up) also bumps thread to the top immediately.
+        let replyAt = try XCTUnwrap(TimestampParser.date(from: "2027-01-01T08:15:00Z"))
+        turnStore.recordThreadPromptActivity(threadIdentity: "task:tsk_newer", at: replyAt)
+        let bumpedNewerDate = MonitorStore.computeRunningOrderDate(
+            threadID: "task:tsk_newer",
+            turns: [newerTask],
+            turnStore: turnStore
+        )
+        var bumpedRowNewer = rowNewer
+        bumpedRowNewer.runningOrderDate = bumpedNewerDate
+
+        let afterReply = WorkspaceStore.sortedForRunning([bumpedRowOlder, bumpedRowNewer])
+        XCTAssertEqual(afterReply.map(\.id), ["task:tsk_newer", "task:tsk_older"])
+    }
 }

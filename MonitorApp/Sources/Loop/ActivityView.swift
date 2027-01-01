@@ -978,16 +978,6 @@ private struct ActivityContentView: View {
                 date: section.turn.completedDate,
                 truncated: false,
                 showActions: !section.isRunning,
-                onSendToGemini: {
-                    GeminiDesktopBridge.handoff(
-                        rootTitle: turns.first?.titleText ?? section.turn.titleText,
-                        latestTurn: turns.last ?? section.turn,
-                        threadIdentity: threadIdentity,
-                        turnCount: turns.count,
-                        replyText: summary,
-                        turns: turns
-                    )
-                },
                 onRetry: (!section.turn.isExternalSession && !section.isRunning && onRetryTurn != nil)
                     ? { onRetryTurn?(section.turn) }
                     : nil
@@ -1137,16 +1127,6 @@ private struct ActivityContentView: View {
                 truncated: truncated,
                 showHeader: isFirstAssistantInRun,
                 showActions: !section.isRunning && isLastAssistantInTurn,
-                onSendToGemini: {
-                    GeminiDesktopBridge.handoff(
-                        rootTitle: turns.first?.titleText ?? turn.titleText,
-                        latestTurn: turns.last ?? turn,
-                        threadIdentity: threadIdentity,
-                        turnCount: turns.count,
-                        replyText: text,
-                        turns: turns
-                    )
-                },
                 onRetry: (!turn.isExternalSession && !section.isRunning && onRetryTurn != nil)
                     ? { onRetryTurn?(turn) }
                     : nil
@@ -1231,16 +1211,6 @@ private struct ActivityContentView: View {
                 date: section.turn.completedDate,
                 truncated: false,
                 showActions: !section.isRunning,
-                onSendToGemini: {
-                    GeminiDesktopBridge.handoff(
-                        rootTitle: turns.first?.titleText ?? section.turn.titleText,
-                        latestTurn: turns.last ?? section.turn,
-                        threadIdentity: threadIdentity,
-                        turnCount: turns.count,
-                        replyText: summary,
-                        turns: turns
-                    )
-                },
                 onRetry: (!section.turn.isExternalSession && !section.isRunning && onRetryTurn != nil)
                     ? { onRetryTurn?(section.turn) }
                     : nil
@@ -2077,10 +2047,8 @@ private struct AssistantMessageView: View {
     let truncated: Bool
     let showHeader: Bool
     let showActions: Bool
-    let onSendToGemini: (() -> Void)?
     let onRetry: (() -> Void)?
     @State private var copiedFlash = false
-    @State private var sentFlash = false
     @State private var retryFlash = false
     @State private var revealed = false
     @Environment(\.isWorkspacePaneDimmed) private var isPaneDimmed
@@ -2093,7 +2061,6 @@ private struct AssistantMessageView: View {
         truncated: Bool,
         showHeader: Bool = true,
         showActions: Bool = true,
-        onSendToGemini: (() -> Void)? = nil,
         onRetry: (() -> Void)? = nil
     ) {
         self.text = text
@@ -2103,7 +2070,6 @@ private struct AssistantMessageView: View {
         self.truncated = truncated
         self.showHeader = showHeader
         self.showActions = showActions
-        self.onSendToGemini = onSendToGemini
         self.onRetry = onRetry
     }
 
@@ -2150,19 +2116,6 @@ private struct AssistantMessageView: View {
                         }
                     }
 
-                    if let onSendToGemini {
-                        AssistantIconActionButton(
-                            systemImage: sentFlash ? "checkmark" : "sparkles",
-                            active: sentFlash,
-                            help: "发回 Gemini（按住 ⌥ 只贴不发）"
-                        ) {
-                            onSendToGemini()
-                            sentFlash = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                                sentFlash = false
-                            }
-                        }
-                    }
 
                     if let onRetry {
                         AssistantIconActionButton(

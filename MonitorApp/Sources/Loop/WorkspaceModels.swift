@@ -156,6 +156,7 @@ struct WorkspaceSidebarThread: Identifiable {
     let title: String
     let status: MonitorStatus
     let lastActivity: Date?
+    var runningOrderDate: Date? = nil
     let project: String
 
     /// The sidebar's Running section follows the same definition as the header status:
@@ -775,6 +776,8 @@ final class WorkspaceStore: ObservableObject {
     func sidebarThreads(store: MonitorStore) -> [WorkspaceSidebarThread] {
         store.sidebarSnapshot.map { row -> WorkspaceSidebarThread in
             let status = store.status(of: row.task)
+            let fallbackStart = row.task.startedDate
+                ?? TimestampParser.date(from: row.task.timestamps.createdAt)
             return WorkspaceSidebarThread(
                 id: row.id,
                 task: row.task,
@@ -782,11 +785,28 @@ final class WorkspaceStore: ObservableObject {
                 status: status,
                 // Business time only. `observedAt` changes on every selection refresh and
                 // must never participate in sidebar ordering.
-                lastActivity: row.task.lastProgressDate
-                    ?? row.task.startedDate
-                    ?? TimestampParser.date(from: row.task.timestamps.createdAt),
+                lastActivity: row.task.lastProgressDate ?? fallbackStart,
+                runningOrderDate: row.runningOrderDate ?? fallbackStart,
                 project: row.task.projectText
             )
+        }
+    }
+
+    /// Running section ordering: descending by start time (older tasks stay below),
+    /// advancing only when the user sends a new prompt to an existing thread — never
+    /// jumping around on background `lastProgressAt` ticks.
+    static func sortedForRunning(_ threads: [WorkspaceSidebarThread]) -> [WorkspaceSidebarThread] {
+        threads.sorted { lhs, rhs in
+            let left = lhs.runningOrderDate
+                ?? lhs.task.startedDate
+                ?? TimestampParser.date(from: lhs.task.timestamps.createdAt)
+                ?? .distantPast
+            let right = rhs.runningOrderDate
+                ?? rhs.task.startedDate
+                ?? TimestampParser.date(from: rhs.task.timestamps.createdAt)
+                ?? .distantPast
+            if left != right { return left > right }
+            return lhs.id < rhs.id
         }
     }
 

@@ -1063,7 +1063,6 @@ struct WorkspacePaneView: View {
     let paneHeight: CGFloat
 
     @State private var infoOpen = false
-    @State private var handoffFlash = false
     @State private var selectedExperimentRefByThread: [String: String] = [:]
 
     init(store: MonitorStore,
@@ -1081,8 +1080,6 @@ struct WorkspacePaneView: View {
         self.isSplit = isSplit
         self.paneHeight = paneHeight
     }
-
-    @State private var geminiHovering = false
 
     private var isDimmed: Bool {
         isSplit && !isFocused && !pane.target.isWebPreview
@@ -1172,37 +1169,11 @@ struct WorkspacePaneView: View {
         }
     }
 
-    private func autoCallbackToggleButton(threadID: String) -> some View {
-        let enabled = turnMetaStore.isAutoCallbackEnabled(for: threadID)
-        return PaneFloatingIconButton(
-            systemName: enabled ? "arrow.uturn.backward.circle.fill" : "arrow.uturn.backward.circle",
-            iconSize: 12,
-            active: enabled,
-            help: enabled ? "已开启：完成后自动回调 Gemini" : "完成后自动回调 Gemini"
-        ) {
-            focusWithoutAnimation()
-            turnMetaStore.toggleAutoCallback(for: threadID)
-        }
-    }
-
     private func topControlCluster(latest: ObservedTask) -> some View {
-        let turns = store.conversationTurns(for: latest)
-        let root = turns.first ?? latest
-        let threadID = store.threadIdentity(for: latest)
-
-        return GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                if let originTitle = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns) {
-                    geminiButton(latest: latest, root: root, threadID: threadID,
-                                 turns: turns, originTitle: originTitle,
-                                 embedded: false)
-                }
-
-                frostedControlPill {
-                    autoCallbackToggleButton(threadID: threadID)
-                    summaryControlButton(latest: latest)
-                    splitControlButtons
-                }
+        GlassEffectContainer(spacing: 8) {
+            frostedControlPill {
+                summaryControlButton(latest: latest)
+                splitControlButtons
             }
         }
         .opacity(isDimmed ? 0.78 : 1.0)
@@ -1210,16 +1181,6 @@ struct WorkspacePaneView: View {
 
     @ViewBuilder
     private func integratedTrailingControls(latest: ObservedTask) -> some View {
-        let turns = store.conversationTurns(for: latest)
-        let root = turns.first ?? latest
-        let threadID = store.threadIdentity(for: latest)
-
-        if let originTitle = turnMetaStore.effectiveGeminiOrigin(for: threadID, turns: turns) {
-            geminiButton(latest: latest, root: root, threadID: threadID,
-                         turns: turns, originTitle: originTitle,
-                         embedded: true)
-        }
-        autoCallbackToggleButton(threadID: threadID)
         summaryControlButton(latest: latest)
         splitControlButtons
     }
@@ -1250,51 +1211,6 @@ struct WorkspacePaneView: View {
         }
     }
 
-    private func geminiButton(latest: ObservedTask,
-                              root: ObservedTask,
-                              threadID: String,
-                              turns: [ObservedTask],
-                              originTitle: String,
-                              embedded: Bool) -> some View {
-        Button {
-            GeminiDesktopBridge.handoff(rootTitle: root.titleText,
-                                        latestTurn: latest,
-                                        threadIdentity: threadID,
-                                        turnCount: turns.count,
-                                        turns: turns)
-            handoffFlash = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                handoffFlash = false
-            }
-        } label: {
-            let size: CGFloat = embedded ? 26 : 32
-            let baseLabel = Image(systemName: handoffFlash ? "checkmark" : "sparkles")
-                .font(.system(size: embedded ? 11.5 : 12.5, weight: .medium))
-                .foregroundStyle(handoffFlash ? DS.Palette.success : DS.Palette.accent)
-                .shadow(color: (handoffFlash ? DS.Palette.success : DS.Palette.accent).opacity(0.4), radius: 4, y: 0)
-                .frame(width: size, height: size)
-                .background(
-                    Circle().fill(
-                        (handoffFlash ? DS.Palette.success : DS.Palette.accent)
-                            .opacity(geminiHovering ? 0.22 : 0.14)
-                    )
-                )
-                .contentShape(Circle())
-
-            if embedded {
-                baseLabel
-            } else {
-                baseLabel
-                    .glassEffect(.regular.interactive(), in: .circle)
-            }
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .fixedSize()
-        .onHover { geminiHovering = $0 }
-        .help("自动回推已就绪 · 源头：\(originTitle)（点击可手动回推）")
-        .accessibilityLabel("自动回推已就绪")
-    }
 
     // MARK: Content
 
@@ -1454,6 +1370,7 @@ struct WorkspacePaneView: View {
                         onAnswerQuestion: { task, input in
                             let target = ConversationTurnStore.shared.resolveTarget(for: task)
                             _ = try await DispatchClient.sendInput(target: target, taskRef: task.taskRef, input: input)
+                            ConversationTurnStore.shared.recordThreadPromptActivity(threadIdentity: threadID)
                             store.wakePolling()
                             await store.refresh()
                         },
