@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - New Task Home View (Codex Desktop style)
 
 struct NewTaskHomeView: View {
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
     @EnvironmentObject var dispatch: DispatchStore
 
     var body: some View {
@@ -33,47 +33,6 @@ struct NewTaskHomeView: View {
         .background(DS.Palette.surface)
         .task {
             await dispatch.probeSelectedTargetIfNeeded()
-        }
-    }
-}
-
-// MARK: - Follow-up Dock View (bottom of existing task)
-
-struct TaskFollowUpDockView: View {
-    @ObservedObject var store: MonitorStore
-    let task: ObservedTask
-    var threadIdentity: String? = nil
-
-    var body: some View {
-        let resolvedThreadID = threadIdentity ?? store.threadIdentity(for: task)
-        Group {
-            if task.isExternalSession {
-                HStack(spacing: 10) {
-                    Image(systemName: "eye")
-                        .font(.system(size: 11))
-                        .foregroundStyle(DS.Palette.textTertiary)
-                    Text("外部终端会话（只读）— 请在终端或 tmux 中继续交互")
-                        .font(DS.Font.meta)
-                        .foregroundStyle(DS.Palette.textSecondary)
-                    Spacer()
-                    if task.tmuxAttachCommand != nil {
-                        OpenTmuxButton(task: task)
-                    }
-                }
-                .frame(maxWidth: ActivityMarkdownView.readingWidth)
-                .padding(.horizontal, 32)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity)
-                .background(DS.Palette.surface)
-            } else {
-                TaskComposerCard(store: store, mode: .followUp(task, threadIdentity: resolvedThreadID))
-                    .frame(maxWidth: 740)
-                    .padding(.horizontal, 32)
-                    .padding(.top, 4)
-                    .padding(.bottom, 14)
-                    .frame(maxWidth: .infinity)
-                    .background(DS.Palette.surface)
-            }
         }
     }
 }
@@ -147,10 +106,10 @@ final class ComposerTargetIdentityTracker {
 struct TaskComposerCard: View {
     enum Mode {
         case newTask
-        case followUp(ObservedTask, threadIdentity: String)
     }
 
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
+    @ObservedObject private var domainStore: CapsuleCruiseStore
     @EnvironmentObject var dispatch: DispatchStore
     @EnvironmentObject var supervisor: SupervisorStore
     @EnvironmentObject private var webPreview: WebPreviewStore
@@ -171,14 +130,15 @@ struct TaskComposerCard: View {
 
     init(
         store: MonitorStore,
-        mode: Mode,
+        mode: Mode = .newTask,
         onTaskCreated: ((String) -> Void)? = nil,
         onSubmitNewTask: ((String, [ComposerAttachment]) -> Void)? = nil,
         onSubmitPreparedNewTask: ((PreparedNewTaskSubmission) -> Void)? = nil,
         restoredDraft: ComposerDraftRestore? = nil,
         entrySurface: LoopEntrySurface = .standardConversation
     ) {
-        _store = ObservedObject(wrappedValue: store)
+        self.store = store
+        _domainStore = ObservedObject(wrappedValue: store.domainStore)
         self.mode = mode
         self.onTaskCreated = onTaskCreated
         self.onSubmitNewTask = onSubmitNewTask
@@ -196,17 +156,12 @@ struct TaskComposerCard: View {
     @State private var isSubmissionInFlight = false
     @State private var hostMenuHovering = false
     @State private var sendButtonHovering = false
-    @State private var stopButtonHovering = false
-    @State private var showMidFlightChoicePopover = false
-    @State private var midFlightSelectedOption: FollowUpExecutionMode = .steerNow
-    @State private var cruiseButtonHovering = false
     @State private var usageStripHovering = false
     @State private var usagePopoverOpen = false
     @State private var learnStatusBanner: String? = nil
     @State private var learnBannerClearTask: Task<Void, Never>? = nil
     @State private var targetTracker = ComposerTargetIdentityTracker()
     @State private var lastAppliedRestoredDraftID: UUID? = nil
-    @ObservedObject private var turnStore = ConversationTurnStore.shared
     @Environment(\.isWorkspacePaneDimmed) private var isPaneDimmed
 
     /// Recognizes `/learn ...`, `学习：...`, or `学一下：...` direct-teaching prompts.
@@ -260,69 +215,8 @@ struct TaskComposerCard: View {
         return merged
     }
 
-    private var followUpPartition: MonitorStore.ThreadTurnPartition? {
-        guard case .followUp(let task, _) = mode else { return nil }
-        return store.threadTurnPartition(for: task)
-    }
-
-    private var activeFollowUpTask: ObservedTask? {
-        followUpPartition?.primaryTurn
-    }
-
-    private var queuedFollowUpTurns: [ObservedTask] {
-        followUpPartition?.queuedBehindActive ?? []
-    }
-
-    private var pendingQueuedFollowUpForActiveThread: PendingFollowUp? {
-        guard case .followUp(_, let threadID) = mode,
-              let pending = turnStore.pendingFollowUp,
-              pending.isQueuedBehindRunning,
-              pending.threadIdentity == threadID else {
-            return nil
-        }
-        if let assigned = pending.assignedTaskRef,
-           queuedFollowUpTurns.contains(where: { $0.taskRef == assigned }) {
-            return nil
-        }
-        return pending
-    }
-
-    private var pendingAssignedTaskRefForActiveThread: String? {
-        guard case .followUp(_, let threadID) = mode,
-              !isSubmissionInFlight,
-              !dispatch.isSubmitting,
-              let pending = turnStore.pendingFollowUp,
-              !pending.isQueuedBehindRunning,
-              pending.threadIdentity == threadID,
-              let assigned = pending.assignedTaskRef,
-              !assigned.isEmpty else {
-            return nil
-        }
-        return assigned
-    }
-
-    private var isFollowUpTurnBusy: Bool {
-        if pendingAssignedTaskRefForActiveThread != nil { return true }
-        guard let task = activeFollowUpTask else { return false }
-        if MonitorStore.isTurnTerminal(task) { return false }
-        return task.monitorStatus == .running ||
-            ["QUEUED", "DISPATCHING", "RUNNING"].contains(task.state)
-    }
-
-    private var activeThreadKey: String {
-        switch mode {
-        case .newTask: return "newTask"
-        case .followUp(_, let threadID): return threadID
-        }
-    }
-
     private var currentTargetIdentity: String {
-        switch mode {
-        case .newTask:
-            return "__new_task__"
-        case .followUp(let task, _):
-            return PaneComposerView.submissionTargetIdentity(for: task, in: store)
-        }
+        "__new_task__"
     }
 
     private var hasNonEmptyText: Bool {
@@ -333,24 +227,12 @@ struct TaskComposerCard: View {
         webPreview.hasActiveComposableContext
     }
 
-    private var isWaitingForUserInput: Bool {
-        guard pendingAssignedTaskRefForActiveThread == nil,
-              let task = activeFollowUpTask,
-              isFollowUpTurnBusy else { return false }
-        return task.stage == "WAITING_INPUT" || task.pendingQuestion != nil
-    }
-
     private var hasContentToSend: Bool {
         hasNonEmptyText || !attachments.isEmpty || hasWebAnnotationContext
     }
 
     private var canSend: Bool {
-        if isWaitingForUserInput {
-            return hasNonEmptyText && !isSubmissionInFlight && !dispatch.isSubmitting
-        }
-        return hasContentToSend &&
-            !isSubmissionInFlight &&
-            !dispatch.isSubmitting
+        hasContentToSend && !isSubmissionInFlight && !dispatch.isSubmitting
     }
 
     /// Circular send button lights up with theme accent color as soon as the
@@ -359,341 +241,121 @@ struct TaskComposerCard: View {
         canSend || isEditorFocused || hasContentToSend
     }
 
-    private var isFollowUpTurnStopped: Bool {
-        guard !isFollowUpTurnBusy, let task = activeFollowUpTask else { return false }
-        let stoppedStates = ["CANCELLED", "STOPPED"]
-        return stoppedStates.contains(task.state.uppercased()) ||
-            stoppedStates.contains(task.executionState.uppercased())
-    }
-
-    private var isCancellingActiveTask: Bool {
-        if let assigned = pendingAssignedTaskRefForActiveThread,
-           dispatch.isCancelling(assigned) {
-            return true
-        }
-        guard let task = activeFollowUpTask else { return false }
-        return dispatch.isCancelling(task.taskRef)
-    }
-
-    /// True only while the active agent turn is genuinely running & connected.
-    /// Immediately stops if the observer disconnects, authority is non-LIVE, or the
-    /// agent pauses for user input / completes / cancels.
-    private var isAgentActivelyThinking: Bool {
-        guard isFollowUpTurnBusy, let task = activeFollowUpTask else { return false }
-        if pendingAssignedTaskRefForActiveThread != nil {
-            return !isCancellingActiveTask
-        }
-        guard store.errorCategory == nil else { return false }
-        if let liveness = store.health?.authorityLiveness, liveness.uppercased() != "LIVE" {
-            return false
-        }
-        if task.stage == "WAITING_INPUT" || task.pendingQuestion != nil {
-            return false
-        }
-        if isCancellingActiveTask {
-            return false
-        }
-        return true
-    }
-
     var body: some View {
-        Group {
-            switch mode {
-            case .newTask:
-                newTaskCard
-            case .followUp(let task, let threadID):
-                followUpPill(for: task, threadIdentity: threadID)
-            }
-        }
-        .background {
-            if isFollowUpTurnBusy && !isCancellingActiveTask && !showMidFlightChoicePopover {
-                Button("") { cancelActiveTask() }
-                    .keyboardShortcut(.cancelAction)
-                    .frame(width: 0, height: 0)
-                    .opacity(0)
-                    .accessibilityHidden(true)
-            }
-        }
-        .onChange(of: activeThreadKey) { _ in
-            showMidFlightChoicePopover = false
-            if dispatch.submitError != nil {
-                dispatch.submitError = nil
-            }
-        }
-        .onChange(of: currentTargetIdentity) { _, newIdentity in
-            showMidFlightChoicePopover = false
-            targetTracker.currentKey = newIdentity
-            if targetTracker.inFlightSubmissionID != nil {
-                targetTracker.inFlightSubmissionID = nil
-                isSubmissionInFlight = false
-            }
-        }
-        .onChange(of: isFollowUpTurnBusy) { _, busy in
-            if !busy && showMidFlightChoicePopover {
-                showMidFlightChoicePopover = false
-            }
-        }
-        .onChange(of: hasContentToSend) { _, hasContent in
-            if !hasContent && showMidFlightChoicePopover {
-                showMidFlightChoicePopover = false
-            }
-        }
-        .onAppear {
-            targetTracker.currentKey = currentTargetIdentity
-            if let restoredDraft, text.isEmpty, attachments.isEmpty {
-                applyRestoredDraft(restoredDraft)
-            }
-            consumeStagedCruiseDraftIfNeeded()
-        }
-        .onChange(of: restoredDraft?.id) {
-            guard let restoredDraft else { return }
-            applyRestoredDraft(restoredDraft)
-        }
-        .onChange(of: store.stagedCruiseDraft?.id) {
-            consumeStagedCruiseDraftIfNeeded()
-        }
-        .onChange(of: isPaneDimmed) {
-            if !isPaneDimmed {
+        newTaskCard
+            .onAppear {
+                targetTracker.currentKey = currentTargetIdentity
+                if let restoredDraft, text.isEmpty, attachments.isEmpty {
+                    applyRestoredDraft(restoredDraft)
+                }
                 consumeStagedCruiseDraftIfNeeded()
             }
-        }
-        .onChange(of: dispatch.selectedTarget) {
-            if case .newTask = mode, hasBoundAdoptedDraft, let draft = activeAdoptedDraft {
-                _ = dispatch.applyAdoptedCruiseDraft(draft, capsules: store.capsules)
+            .onChange(of: restoredDraft?.id) {
+                guard let restoredDraft else { return }
+                applyRestoredDraft(restoredDraft)
             }
-        }
-        .onChange(of: text) {
-            if case .newTask = mode,
-               hasBoundAdoptedDraft,
-               !isSubmissionInFlight,
-               !dispatch.isSubmitting,
-               text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               attachments.isEmpty,
-               !webPreview.hasActiveComposableContext {
-                activeAdoptedDraft = nil
-                hasBoundAdoptedDraft = false
-                dispatch.resetNewTaskSubmissionBinding()
+            .onChange(of: domainStore.stagedCruiseDraft?.id) {
+                consumeStagedCruiseDraftIfNeeded()
             }
-        }
-    }
-
-    // MARK: ChatGPT-style ultra-clean single-line follow-up composer (grows upward with content)
-
-    private func followUpPill(for task: ObservedTask, threadIdentity: String) -> some View {
-        let effectiveTask = activeFollowUpTask ?? task
-        let isMultiline = editorHeight > 36
-        let followUpPlaceholder: String = {
-            if isWaitingForUserInput { return "输入回复或选择上方选项…" }
-            if isFollowUpTurnBusy { return "追加指令或纠偏…" }
-            return "回复 \(effectiveTask.providerDisplayName)…"
-        }()
-        let showCompanionStop = isFollowUpTurnBusy && !isWaitingForUserInput && hasContentToSend
-
-        return VStack(alignment: .leading, spacing: 6) {
-            if let learnMsg = learnStatusBanner {
-                Text(learnMsg)
-                    .font(DS.Font.micro)
-                    .foregroundStyle(DS.Palette.accent)
-                    .lineLimit(2)
-                    .padding(.horizontal, 12)
-            } else if let error = dispatch.submitError {
-                Text(error)
-                    .font(DS.Font.micro)
-                    .foregroundStyle(DS.Palette.error)
-                    .lineLimit(2)
-                    .padding(.horizontal, 12)
-            }
-
-            if !queuedFollowUpTurns.isEmpty || pendingQueuedFollowUpForActiveThread != nil {
-                QueuedFollowUpStrip(
-                    queuedTurns: queuedFollowUpTurns,
-                    pendingFollowUp: pendingQueuedFollowUpForActiveThread,
-                    turnStore: turnStore,
-                    dispatch: dispatch,
-                    onSteerNow: { queuedTask in
-                        Task {
-                            _ = await dispatch.promoteQueuedFollowUp(queuedTask, monitor: store)
-                        }
-                    },
-                    onCancelAndRestore: { queuedTask in
-                        Task {
-                            if let restored = await dispatch.cancelQueuedFollowUp(queuedTask, monitor: store) {
-                                let clean = restored.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !clean.isEmpty {
-                                    text = Self.mergeFailedDraftText(draftText: clean, currentText: text)
-                                    isEditorFocused = true
-                                }
-                            }
-                        }
-                    }
-                )
-                .padding(.horizontal, 4)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                if webPreview.hasActiveComposableContext {
-                    WebPreviewPinStrip(webPreview: webPreview)
-                        .padding(.horizontal, 4)
-                        .padding(.top, 2)
-                }
-
-                if !attachments.isEmpty {
-                    ComposerAttachmentStrip(attachments: $attachments)
-                        .padding(.horizontal, 4)
-                        .padding(.top, 2)
-                }
-
-                HStack(alignment: isMultiline ? .bottom : .center, spacing: 8) {
-                    ComposerAttachButton(compact: true) {
-                        appendPickedAttachments()
-                    }
-                    .padding(.bottom, isMultiline ? 2 : 0)
-
-                    EnterToSendTextEditor(
-                        text: $text,
-                        dynamicHeight: $editorHeight,
-                        isFocused: $isEditorFocused,
-                        placeholder: followUpPlaceholder,
-                        minHeight: 28,
-                        maxHeight: 168,
-                        verticalInset: 5,
-                        onSubmit: { handlePrimarySubmit() },
-                        onCommandSubmit: { handleCommandSubmit() },
-                        onOptionSubmit: { handleOptionSubmit() },
-                        onInterceptNavigationKey: { keyCode, flags in
-                            handleChoiceNavigationKey(keyCode: keyCode, flags: flags)
-                        },
-                        onEscape: {
-                            if showMidFlightChoicePopover {
-                                showMidFlightChoicePopover = false
-                            } else if isFollowUpTurnBusy && !isCancellingActiveTask {
-                                cancelActiveTask()
-                            }
-                        }
-                    )
-                    .frame(height: editorHeight)
-
-                    ModelEffortSelectorButton(
-                        dispatch: dispatch,
-                        fixedProvider: normalizedProviderID(for: effectiveTask),
-                        taskContext: ComposerTaskModelContext(task: effectiveTask, threadIdentity: threadIdentity),
-                        compact: true,
-                        isThinkingActive: isAgentActivelyThinking
-                    )
-                    .padding(.bottom, isMultiline ? 2 : 0)
-
-                    if showCompanionStop {
-                        companionStopButton(diameter: 24)
-                            .padding(.bottom, isMultiline ? 3 : 0)
-                    }
-
-                    sendButton
-                        .nativeFloatingPopover(isPresented: $showMidFlightChoicePopover, preferredEdge: .maxY) {
-                            MidFlightSubmitChoicePopover(
-                                selectedOption: $midFlightSelectedOption,
-                                onSelect: { chosen in
-                                    showMidFlightChoicePopover = false
-                                    triggerSubmit(executionMode: chosen)
-                                }
-                            )
-                        }
-                        .padding(.bottom, isMultiline ? 1 : 0)
+            .onChange(of: isPaneDimmed) {
+                if !isPaneDimmed {
+                    consumeStagedCruiseDraftIfNeeded()
                 }
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(DS.Palette.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(DS.Palette.border, lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.015), radius: 4, y: 1)
-        }
+            .onChange(of: dispatch.selectedTarget) {
+                if hasBoundAdoptedDraft, let draft = activeAdoptedDraft {
+                    _ = dispatch.applyAdoptedCruiseDraft(draft, capsules: domainStore.capsules)
+                }
+            }
+            .onChange(of: text) {
+                if hasBoundAdoptedDraft,
+                   !isSubmissionInFlight,
+                   !dispatch.isSubmitting,
+                   text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   attachments.isEmpty,
+                   !webPreview.hasActiveComposableContext {
+                    activeAdoptedDraft = nil
+                    hasBoundAdoptedDraft = false
+                    dispatch.resetNewTaskSubmissionBinding()
+                }
+            }
     }
 
     // MARK: New Task full composer card
 
     private var newTaskCard: some View {
-        VStack(spacing: 16) {
-            VStack(spacing: 0) {
-                contextStrip
-                    .padding(.horizontal, 8)
-                    .padding(.top, 4)
-                    .padding(.bottom, 14)
-                    .background(contextStripBackground)
-                    .overlay {
-                        PanelShape(radius: 14, corners: [.topLeft, .topRight])
-                            .strokeBorder(DS.Palette.border.opacity(0.75), lineWidth: 1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, -10)
-                    .zIndex(0)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if webPreview.hasActiveComposableContext {
-                        WebPreviewPinStrip(webPreview: webPreview)
-                    }
-
-                    if !attachments.isEmpty {
-                        ComposerAttachmentStrip(attachments: $attachments)
-                    }
-
-                    EnterToSendTextEditor(
-                        text: $text,
-                        dynamicHeight: $editorHeight,
-                        isFocused: $isEditorFocused,
-                        placeholder: "Start a Loop",
-                        minHeight: 38,
-                        maxHeight: 160,
-                        verticalInset: 6,
-                        onSubmit: { handlePrimarySubmit() },
-                        onCommandSubmit: { handleCommandSubmit() }
-                    )
-                    .frame(height: editorHeight)
-
-                    HStack(spacing: 8) {
-                        ComposerAttachButton(compact: false) {
-                            appendPickedAttachments()
-                        }
-
-                        if let learnMsg = learnStatusBanner {
-                            Text(learnMsg)
-                                .font(DS.Font.micro)
-                                .foregroundStyle(DS.Palette.accent)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else if let error = dispatch.submitError {
-                            Text(error)
-                                .font(DS.Font.micro)
-                                .foregroundStyle(DS.Palette.error)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Spacer(minLength: 8)
-                        cliSelector
-                        sendButton
-                    }
+        VStack(spacing: 0) {
+            contextStrip
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 14)
+                .background(contextStripBackground)
+                .overlay {
+                    PanelShape(radius: 14, corners: [.topLeft, .topRight])
+                        .strokeBorder(DS.Palette.border.opacity(0.75), lineWidth: 1)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-                .background(RoundedRectangle(cornerRadius: 16).fill(DS.Palette.surface))
-                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(DS.Palette.border, lineWidth: 1))
-                .shadow(color: .black.opacity(0.022), radius: 5, y: 1.5)
-                .zIndex(1)
-            }
+                .padding(.horizontal, 10)
+                .padding(.bottom, -10)
+                .zIndex(0)
 
-            cruiseProposalStrip
+            VStack(alignment: .leading, spacing: 8) {
+                if webPreview.hasActiveComposableContext {
+                    WebPreviewPinStrip(webPreview: webPreview)
+                }
+
+                if !attachments.isEmpty {
+                    ComposerAttachmentStrip(attachments: $attachments)
+                }
+
+                EnterToSendTextEditor(
+                    text: $text,
+                    dynamicHeight: $editorHeight,
+                    isFocused: $isEditorFocused,
+                    placeholder: "Start a Loop",
+                    minHeight: 38,
+                    maxHeight: 160,
+                    verticalInset: 6,
+                    onSubmit: { handlePrimarySubmit() },
+                    onCommandSubmit: { handleCommandSubmit() }
+                )
+                .frame(height: editorHeight)
+
+                HStack(spacing: 8) {
+                    ComposerAttachButton(compact: false) {
+                        appendPickedAttachments()
+                    }
+
+                    if let learnMsg = learnStatusBanner {
+                        Text(learnMsg)
+                            .font(DS.Font.micro)
+                            .foregroundStyle(DS.Palette.accent)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if let error = dispatch.submitError {
+                        Text(error)
+                            .font(DS.Font.micro)
+                            .foregroundStyle(DS.Palette.error)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 8)
+                    cliSelector
+                    sendButton
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+            .background(RoundedRectangle(cornerRadius: 16).fill(DS.Palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(DS.Palette.border, lineWidth: 1))
+            .shadow(color: .black.opacity(0.022), radius: 5, y: 1.5)
+            .zIndex(1)
         }
         .task {
             consumeStagedCruiseDraftIfNeeded()
             if Self.shouldResetBindingOnNewTaskAppear(
-                hasStagedDraft: store.stagedCruiseDraft != nil,
+                hasStagedDraft: domainStore.stagedCruiseDraft != nil,
                 hasBoundAdoptedDraft: hasBoundAdoptedDraft,
                 restoredDraft: restoredDraft
             ) {
@@ -702,88 +364,21 @@ struct TaskComposerCard: View {
             await store.refreshCapsules()
             if hasBoundAdoptedDraft && dispatch.selectedProject.isEmpty,
                let activeDraft = activeAdoptedDraft {
-                _ = dispatch.applyAdoptedCruiseDraft(activeDraft, capsules: store.capsules)
-            }
-            await store.refreshCruise()
-        }
-    }
-
-
-
-    private func companionStopButton(diameter: CGFloat) -> some View {
-        Button {
-            showMidFlightChoicePopover = false
-            cancelActiveTask()
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(stopButtonHovering ? DS.Palette.error.opacity(0.18) : DS.Palette.surfaceSecondary)
-                    .frame(width: diameter, height: diameter)
-                    .overlay(
-                        Circle().strokeBorder(
-                            stopButtonHovering ? DS.Palette.error.opacity(0.45) : DS.Palette.border,
-                            lineWidth: 1
-                        )
-                    )
-                if isCancellingActiveTask {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.55)
-                } else {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(stopButtonHovering ? DS.Palette.error : DS.Palette.textSecondary)
-                }
+                _ = dispatch.applyAdoptedCruiseDraft(activeDraft, capsules: domainStore.capsules)
             }
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .onHover { stopButtonHovering = $0 }
-        .disabled(isCancellingActiveTask)
-        .help("停止当前执行轮次")
     }
 
     private var sendButton: some View {
-        let hasMidFlightContent = isWaitingForUserInput ? hasNonEmptyText : hasContentToSend
-        let runningMode = isFollowUpTurnBusy && !hasMidFlightContent
-        let stoppedMode = !runningMode && isFollowUpTurnStopped && !hasContentToSend
-        let isActionMode = runningMode || stoppedMode
-        let buttonDisabled: Bool = {
-            if runningMode { return isCancellingActiveTask }
-            if stoppedMode { return dispatch.isSubmitting }
-            return !canSend
-        }()
-
         let circleFill: Color = {
-            if runningMode {
-                return sendButtonHovering ? DS.Palette.accent : DS.Palette.accent.opacity(0.45)
-            }
-            if stoppedMode {
-                return DS.Palette.accent
-            }
             if isSendHighlighted {
                 return DS.Palette.accent.opacity(canSend ? (sendButtonHovering ? 0.92 : 1.0) : 0.85)
             }
             return sendButtonHovering ? DS.Palette.hover : DS.Palette.surfaceSecondary
         }()
 
-        let helpText: String = {
-            if runningMode { return "点击停止当前任务（或按 Esc 取消）" }
-            if stoppedMode { return "点击恢复继续执行" }
-            if isFollowUpTurnBusy && !isWaitingForUserInput {
-                return "追加指令（Enter 选择 · ⌘Enter 马上追加 · ⌥Enter 按顺序执行）"
-            }
-            return "发送（Enter · Shift+Enter 换行）"
-        }()
-
         return Button {
-            if runningMode {
-                cancelActiveTask()
-            } else if stoppedMode {
-                resumeStoppedTask()
-            } else {
-                handlePrimarySubmit()
-            }
+            handlePrimarySubmit()
         } label: {
             ZStack {
                 Circle()
@@ -791,23 +386,14 @@ struct TaskComposerCard: View {
                     .frame(width: 28, height: 28)
                     .overlay(
                         Circle().strokeBorder(
-                            !isActionMode && !isSendHighlighted && sendButtonHovering ? DS.Palette.border : Color.clear,
+                            !isSendHighlighted && sendButtonHovering ? DS.Palette.border : Color.clear,
                             lineWidth: 1
                         )
                     )
-                if isSubmissionInFlight || dispatch.isSubmitting || (runningMode && isCancellingActiveTask) {
+                if isSubmissionInFlight || dispatch.isSubmitting {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.65)
-                } else if runningMode {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(sendButtonHovering ? 1.0 : 0.78))
-                } else if stoppedMode {
-                    Image(systemName: sendButtonHovering ? "play.fill" : "stop.fill")
-                        .font(.system(size: sendButtonHovering ? 10 : 9.5, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                        .offset(x: sendButtonHovering ? 0.5 : 0)
                 } else {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 12, weight: .semibold))
@@ -820,40 +406,13 @@ struct TaskComposerCard: View {
             }
             .animation(.easeOut(duration: 0.14), value: isSendHighlighted)
             .animation(.easeOut(duration: 0.14), value: canSend)
-            .animation(.easeOut(duration: 0.14), value: runningMode)
-            .animation(.easeOut(duration: 0.14), value: stoppedMode)
             .animation(.easeOut(duration: 0.14), value: sendButtonHovering)
         }
         .buttonStyle(.plain)
         .focusable(false)
         .onHover { sendButtonHovering = $0 }
-        .disabled(buttonDisabled)
-        .help(helpText)
-    }
-
-    private func cancelActiveTask() {
-        guard let task = activeFollowUpTask, isFollowUpTurnBusy, !isCancellingActiveTask else { return }
-        let overrideRef = pendingAssignedTaskRefForActiveThread
-        Task {
-            _ = await dispatch.cancelTask(task, monitor: store, overrideTaskRef: overrideRef)
-        }
-    }
-
-    private func resumeStoppedTask() {
-        guard case .followUp(let task, let threadID) = mode,
-              isFollowUpTurnStopped,
-              !dispatch.isSubmitting else { return }
-        Task {
-            if let created = await dispatch.submitFollowUpReference(
-                task: task,
-                threadIdentity: threadID,
-                prompt: "继续执行",
-                attachments: [],
-                monitor: store
-            ) {
-                onTaskCreated?(created)
-            }
-        }
+        .disabled(!canSend)
+        .help("发送（Enter · Shift+Enter 换行）")
     }
 
     private var contextStrip: some View {
@@ -929,8 +488,6 @@ struct TaskComposerCard: View {
             )
             .onHover { hostMenuHovering = $0 }
             .help("选择目标运行主机")
-
-            cruiseSafariButton
 
             Button {
                 usagePopoverOpen.toggle()
@@ -1031,87 +588,12 @@ struct TaskComposerCard: View {
         return DS.Palette.success
     }
 
-    private var cruiseSafariButton: some View {
-        let isActive = store.isCruiseActiveOrRunning
-        return Button {
-            store.toggleCruiseActivation(capsuleID: "auto")
-        } label: {
-            SafariCruiseIconView(
-                isActive: isActive,
-                isHovering: cruiseButtonHovering,
-                size: 16
-            )
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(cruiseButtonHovering ? DS.Palette.hover : Color.clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(cruiseButtonHovering ? DS.Palette.border.opacity(0.8) : Color.clear, lineWidth: 1)
-        )
-        .onHover { cruiseButtonHovering = $0 }
-        .help("后台巡航")
-        .accessibilityLabel("后台巡航")
-    }
-
-    @ViewBuilder
-    private var cruiseProposalStrip: some View {
-        let pending = Array(store.pendingCruiseProposals(for: "auto").prefix(3))
-        if let feedback = store.cruiseSkillFeedback {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DS.Palette.accent)
-                Text(feedback)
-                    .interfaceFont(size: 11.5, weight: .medium)
-                    .foregroundStyle(DS.Palette.textPrimary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(DS.Palette.surface))
-            .overlay(Capsule().strokeBorder(DS.Palette.border, lineWidth: 1))
-            .transition(.opacity)
-        }
-        if !pending.isEmpty {
-            CruiseProposalOrbStrip(
-                proposals: pending,
-                learningProposalID: store.learningProposalID,
-                onAdopt: { proposal in
-                    adoptCruiseProposal(proposal)
-                },
-                onLearnSkill: { proposal in
-                    Task {
-                        _ = await store.learnSkillFromCruiseProposal(proposal, sshAlias: p620AliasForLearning)
-                    }
-                },
-                onDismiss: { proposal in
-                    Task {
-                        await store.decideCruiseProposal(id: proposal.id, decision: "dismiss")
-                    }
-                }
-            )
-            .transition(.opacity)
-        }
-    }
-
     private var cliSelector: some View {
         ModelEffortSelectorButton(
             dispatch: dispatch,
             fixedProvider: nil,
             compact: false
         )
-    }
-
-    private func normalizedProviderID(for task: ObservedTask) -> String {
-        let raw = task.providerText.lowercased()
-        if raw.contains("pi") { return "pi" }
-        return (raw.contains("agy") || raw.contains("gemini")) ? "agy" : "claude"
     }
 
     private func appendPickedAttachments() {
@@ -1156,22 +638,14 @@ struct TaskComposerCard: View {
         hasBoundAdoptedDraft = true
         isSubmissionInFlight = false
         text = draft.actionPrompt
-        _ = dispatch.applyAdoptedCruiseDraft(draft, capsules: store.capsules)
+        _ = dispatch.applyAdoptedCruiseDraft(draft, capsules: domainStore.capsules)
         isEditorFocused = true
     }
 
     private func consumeStagedCruiseDraftIfNeeded() {
-        guard case .newTask = mode, !isPaneDimmed else { return }
+        guard !isPaneDimmed else { return }
         guard let staged = store.consumeStagedCruiseDraft() else { return }
         applyAdoptedCruiseDraft(staged)
-    }
-
-    private func adoptCruiseProposal(_ proposal: CruiseProposal) {
-        let draft = store.makeAdoptedCruiseDraft(for: proposal)
-        applyAdoptedCruiseDraft(draft)
-        Task {
-            await store.decideCruiseProposal(id: proposal.id, decision: "adopt")
-        }
     }
 
     private var p620AliasForLearning: String {
@@ -1197,50 +671,15 @@ struct TaskComposerCard: View {
 
     private func handlePrimarySubmit() {
         guard canSend else { return }
-        if isWaitingForUserInput {
-            showMidFlightChoicePopover = false
-            triggerSubmit(executionMode: .standard)
-            return
-        }
-        if isFollowUpTurnBusy {
-            if showMidFlightChoicePopover {
-                let chosen = midFlightSelectedOption
-                showMidFlightChoicePopover = false
-                triggerSubmit(executionMode: chosen)
-            } else {
-                midFlightSelectedOption = .steerNow
-                showMidFlightChoicePopover = true
-            }
-            return
-        }
-        triggerSubmit(executionMode: .standard)
+        triggerSubmit()
     }
 
     private func handleCommandSubmit() {
         guard canSend else { return }
-        showMidFlightChoicePopover = false
-        let modeToUse: FollowUpExecutionMode = (isFollowUpTurnBusy && !isWaitingForUserInput) ? .steerNow : .standard
-        triggerSubmit(executionMode: modeToUse)
+        triggerSubmit()
     }
 
-    private func handleOptionSubmit() {
-        guard canSend else { return }
-        showMidFlightChoicePopover = false
-        let modeToUse: FollowUpExecutionMode = (isFollowUpTurnBusy && !isWaitingForUserInput) ? .queueInOrder : .standard
-        triggerSubmit(executionMode: modeToUse)
-    }
-
-    private func handleChoiceNavigationKey(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
-        guard showMidFlightChoicePopover else { return false }
-        if keyCode == 126 || keyCode == 125 || keyCode == 48 {
-            midFlightSelectedOption = (midFlightSelectedOption == .steerNow) ? .queueInOrder : .steerNow
-            return true
-        }
-        return false
-    }
-
-    private func triggerSubmit(executionMode: FollowUpExecutionMode = .standard) {
-        showMidFlightChoicePopover = false
+    private func triggerSubmit() {
         let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let capturedEntrySurface = entrySurface
         let capturedTabID: UUID = {
@@ -1258,46 +697,9 @@ struct TaskComposerCard: View {
             : []
         let hasWebContext = !capturedPins.isEmpty || !capturedConsoleErrors.isEmpty
 
-        if isWaitingForUserInput,
-           let waitingTask = activeFollowUpTask {
-            guard !content.isEmpty, !isSubmissionInFlight, !dispatch.isSubmitting else { return }
-            let draftText = text
-            let submittedTargetIdentity = currentTargetIdentity
-            let submissionID = UUID()
-            targetTracker.currentKey = submittedTargetIdentity
-            targetTracker.inFlightSubmissionID = submissionID
-            isSubmissionInFlight = true
-            dispatch.submitError = nil
-            text = ""
-            Task {
-                do {
-                    let target = turnStore.resolveTarget(for: waitingTask)
-                    _ = try await DispatchClient.sendInput(target: target, taskRef: waitingTask.taskRef, input: content)
-                    turnStore.recordThreadPromptActivity(threadIdentity: store.threadIdentity(for: waitingTask))
-                    if targetTracker.inFlightSubmissionID == submissionID {
-                        targetTracker.inFlightSubmissionID = nil
-                        isSubmissionInFlight = false
-                    }
-                    store.wakePolling()
-                    await store.refresh()
-                } catch {
-                    if targetTracker.inFlightSubmissionID == submissionID {
-                        targetTracker.inFlightSubmissionID = nil
-                        isSubmissionInFlight = false
-                    }
-                    dispatch.submitError = error.localizedDescription
-                    if targetTracker.currentKey == submittedTargetIdentity {
-                        text = Self.mergeFailedDraftText(draftText: draftText, currentText: text)
-                    }
-                }
-            }
-            return
-        }
-
         guard (!content.isEmpty || !attachments.isEmpty || hasWebContext),
               !isSubmissionInFlight,
               !dispatch.isSubmitting else { return }
-        let effectiveFollowUpMode: FollowUpExecutionMode = isFollowUpTurnBusy ? executionMode : .standard
 
         let draftText = text
         let draftAttachments = attachments
@@ -1340,14 +742,8 @@ struct TaskComposerCard: View {
             return
         }
 
-        let isNewTask: Bool
-        if case .newTask = mode {
-            isNewTask = true
-        } else {
-            isNewTask = false
-        }
         // Synchronously snapshot capsule & workspace binding before any async suspension.
-        let submittedBinding = isNewTask ? dispatch.currentNewTaskSubmissionBinding() : nil
+        let submittedBinding = dispatch.currentNewTaskSubmissionBinding()
         let hadBoundAdoptedDraft = hasBoundAdoptedDraft
         let previousAdoptedDraft = activeAdoptedDraft
         let submissionID = UUID()
@@ -1356,14 +752,14 @@ struct TaskComposerCard: View {
         text = ""
         attachments = []
 
-        if !hasWebContext && isNewTask {
+        if !hasWebContext {
             let syncPrompt = WebPreviewPromptFormatter.composeSubmissionPrompt(
                 userText: content,
                 entrySurface: capturedEntrySurface,
                 pageURL: capturedPageURL,
                 viewportPreset: capturedViewport
             )
-            if let onSubmitPreparedNewTask, let submittedBinding {
+            if let onSubmitPreparedNewTask {
                 targetTracker.inFlightSubmissionID = nil
                 isSubmissionInFlight = false
                 onSubmitPreparedNewTask(
@@ -1408,7 +804,7 @@ struct TaskComposerCard: View {
                 hasAnnotatedSnapshot: hasSnapshot
             )
 
-            if isNewTask, let onSubmitPreparedNewTask, let submittedBinding {
+            if let onSubmitPreparedNewTask {
                 if targetTracker.inFlightSubmissionID == submissionID {
                     targetTracker.inFlightSubmissionID = nil
                     isSubmissionInFlight = false
@@ -1437,7 +833,7 @@ struct TaskComposerCard: View {
                 return
             }
 
-            if isNewTask, let onSubmitNewTask {
+            if let onSubmitNewTask {
                 if hasWebContext {
                     webPreview.consumeSubmittedContext(
                         for: capturedTabID,
@@ -1453,26 +849,12 @@ struct TaskComposerCard: View {
                 return
             }
 
-            let created: String?
-            switch mode {
-            case .newTask:
-                created = await dispatch.submitNewTaskReference(
-                    prompt: finalPrompt,
-                    attachments: finalAttachments,
-                    binding: submittedBinding,
-                    monitor: store
-                )
-            case .followUp(let task, let threadID):
-                let followUpAnchor = activeFollowUpTask ?? task
-                created = await dispatch.submitFollowUpReference(
-                    task: followUpAnchor,
-                    threadIdentity: threadID,
-                    prompt: finalPrompt,
-                    attachments: finalAttachments,
-                    executionMode: effectiveFollowUpMode,
-                    monitor: store
-                )
-            }
+            let created = await dispatch.submitNewTaskReference(
+                prompt: finalPrompt,
+                attachments: finalAttachments,
+                binding: submittedBinding,
+                monitor: store
+            )
             let stillSameTarget = (targetTracker.currentKey == submittedTargetIdentity)
             if targetTracker.inFlightSubmissionID == submissionID {
                 targetTracker.inFlightSubmissionID = nil
@@ -1486,25 +868,19 @@ struct TaskComposerCard: View {
                         consumedConsoleErrorIDs: consumedConsoleErrorIDs
                     )
                 }
-                if isNewTask {
-                    if stillSameTarget {
-                        activeAdoptedDraft = nil
-                        hasBoundAdoptedDraft = false
-                    }
-                    dispatch.resetNewTaskSubmissionBinding(matching: submittedBinding)
+                if stillSameTarget {
+                    activeAdoptedDraft = nil
+                    hasBoundAdoptedDraft = false
                 }
+                dispatch.resetNewTaskSubmissionBinding(matching: submittedBinding)
                 if stillSameTarget {
                     onTaskCreated?(created)
                 }
             } else {
-                if isNewTask, let submittedBinding {
-                    dispatch.restoreNewTaskSubmissionBindingIfUnchangedOrDefault(submittedBinding)
-                    if stillSameTarget {
-                        activeAdoptedDraft = previousAdoptedDraft
-                        hasBoundAdoptedDraft = hadBoundAdoptedDraft
-                    }
-                }
+                dispatch.restoreNewTaskSubmissionBindingIfUnchangedOrDefault(submittedBinding)
                 if stillSameTarget {
+                    activeAdoptedDraft = previousAdoptedDraft
+                    hasBoundAdoptedDraft = hadBoundAdoptedDraft
                     text = Self.mergeFailedDraftText(draftText: draftText, currentText: text)
                     attachments = Self.mergeFailedDraftAttachments(
                         draftAttachments: draftAttachments,
@@ -1517,131 +893,6 @@ struct TaskComposerCard: View {
 
     private func openSSHManagement() {
         SettingsOpener.open(section: .ssh)
-    }
-}
-
-private struct SafariCruiseIconView: View {
-    let isActive: Bool
-    let isHovering: Bool
-    var size: CGFloat = 16
-
-    /// Calm, steady revolution period (seconds per full 360° turn).
-    private static let revolutionPeriod: TimeInterval = 6.0
-
-    var body: some View {
-        ZStack {
-            if isActive {
-                SwiftUI.TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isActive)) { timeline in
-                    let elapsed = timeline.date.timeIntervalSinceReferenceDate
-                    let degrees = (elapsed.truncatingRemainder(dividingBy: Self.revolutionPeriod) / Self.revolutionPeriod) * 360.0
-                    coloredSafariDisc(angle: .degrees(degrees))
-                }
-            } else {
-                Image(systemName: "safari")
-                    .font(.system(size: size - 1.5, weight: .regular))
-                    .foregroundStyle(isHovering ? DS.Palette.textPrimary : DS.Palette.textTertiary)
-            }
-        }
-        .frame(width: size, height: size)
-    }
-
-    private func coloredSafariDisc(angle: Angle) -> some View {
-        Canvas { context, canvasSize in
-            let rect = CGRect(origin: .zero, size: canvasSize)
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            let radius = min(rect.width, rect.height) * 0.5
-            let discRect = rect.insetBy(dx: 0.25, dy: 0.25)
-
-            // Blue linear gradient disc (#19D7FF top -> #1E64F0 bottom), anchored upright
-            let discPath = Path(ellipseIn: discRect)
-            context.fill(
-                discPath,
-                with: .linearGradient(
-                    Gradient(colors: [
-                        Color(red: 0x19 / 255.0, green: 0xD7 / 255.0, blue: 0xFF / 255.0),
-                        Color(red: 0x1E / 255.0, green: 0x64 / 255.0, blue: 0xF0 / 255.0),
-                    ]),
-                    startPoint: CGPoint(x: center.x, y: discRect.minY),
-                    endPoint: CGPoint(x: center.x, y: discRect.maxY)
-                )
-            )
-
-            // Rotate dial ticks and compass needle strictly around the exact geometric center
-            // inside Canvas (avoids AppKit CALayer anchorPoint drift from SwiftUI .rotationEffect).
-            var rotated = context
-            rotated.translateBy(x: center.x, y: center.y)
-            rotated.rotate(by: angle)
-            rotated.translateBy(x: -center.x, y: -center.y)
-
-            // Circular white tick marks
-            let tickCount = 24
-            for idx in 0..<tickCount {
-                let tickAngle = Double(idx) * (.pi * 2.0 / Double(tickCount))
-                let isMajor = idx.isMultiple(of: 2)
-                let outerR = radius * 0.87
-                let innerR = radius * (isMajor ? 0.67 : 0.76)
-                var tick = Path()
-                tick.move(to: CGPoint(
-                    x: center.x + CGFloat(cos(tickAngle)) * innerR,
-                    y: center.y + CGFloat(sin(tickAngle)) * innerR
-                ))
-                tick.addLine(to: CGPoint(
-                    x: center.x + CGFloat(cos(tickAngle)) * outerR,
-                    y: center.y + CGFloat(sin(tickAngle)) * outerR
-                ))
-                rotated.stroke(
-                    tick,
-                    with: .color(Color.white.opacity(isMajor ? 0.92 : 0.72)),
-                    style: StrokeStyle(lineWidth: isMajor ? 0.75 : 0.55, lineCap: .round)
-                )
-            }
-
-            // Classic two-tone faceted needle (45 deg): top-right red (#FF0000 / #D01414), bottom-left white/gray (#FFFFFF / #ACACAC)
-            let tipLength = radius * 0.70
-            let waistHalf = radius * 0.17
-            let diag: CGFloat = 0.7071067811865475 // cos(45 deg)
-            let tipTR = CGPoint(x: center.x + diag * tipLength, y: center.y - diag * tipLength)
-            let tipBL = CGPoint(x: center.x - diag * tipLength, y: center.y + diag * tipLength)
-            let waistUL = CGPoint(x: center.x - diag * waistHalf, y: center.y - diag * waistHalf)
-            let waistLR = CGPoint(x: center.x + diag * waistHalf, y: center.y + diag * waistHalf)
-
-            var shadow = Path()
-            shadow.move(to: CGPoint(x: tipTR.x, y: tipTR.y + 0.35))
-            shadow.addLine(to: CGPoint(x: waistLR.x, y: waistLR.y + 0.35))
-            shadow.addLine(to: CGPoint(x: tipBL.x, y: tipBL.y + 0.35))
-            shadow.addLine(to: CGPoint(x: waistUL.x, y: waistUL.y + 0.35))
-            shadow.closeSubpath()
-            rotated.fill(shadow, with: .color(Color.black.opacity(0.22)))
-
-            var redLight = Path()
-            redLight.move(to: center)
-            redLight.addLine(to: waistUL)
-            redLight.addLine(to: tipTR)
-            redLight.closeSubpath()
-            rotated.fill(redLight, with: .color(Color(red: 1.0, green: 0.0, blue: 0.0)))
-
-            var redDark = Path()
-            redDark.move(to: center)
-            redDark.addLine(to: tipTR)
-            redDark.addLine(to: waistLR)
-            redDark.closeSubpath()
-            rotated.fill(redDark, with: .color(Color(red: 0xD0 / 255.0, green: 0x14 / 255.0, blue: 0x14 / 255.0)))
-
-            var whiteLight = Path()
-            whiteLight.move(to: center)
-            whiteLight.addLine(to: waistUL)
-            whiteLight.addLine(to: tipBL)
-            whiteLight.closeSubpath()
-            rotated.fill(whiteLight, with: .color(Color.white))
-
-            var grayDark = Path()
-            grayDark.move(to: center)
-            grayDark.addLine(to: tipBL)
-            grayDark.addLine(to: waistLR)
-            grayDark.closeSubpath()
-            rotated.fill(grayDark, with: .color(Color(red: 0xAC / 255.0, green: 0xAC / 255.0, blue: 0xAC / 255.0)))
-        }
-        .frame(width: size, height: size)
     }
 }
 
@@ -3822,404 +3073,7 @@ private struct ComposerUsagePopoverView: View {
     }
 }
 
-// MARK: - Cruise Proposal Floating Orbs (Giza-inspired) & 3-Field Disclosure
-
-/// Lightweight 2D soft-balloon physics engine for up to 3 proposal orbs:
-/// driven directly by `TimelineView(.animation)` (CVDisplayLink / vsync aligned,
-/// 60Hz/120Hz ProMotion) without `@Published` or `Task.sleep` jitter.
-@MainActor
-private final class FloatingOrbSimulation {
-    struct Body: Identifiable {
-        let id: String
-        var position: CGPoint
-        var velocity: CGVector
-        let radius: CGFloat
-        let variant: GizaOrbBackground.PaletteVariant
-        let phaseX: Double
-        let phaseY: Double
-        let freqX: Double
-        let freqY: Double
-    }
-
-    private var bodies: [Body] = []
-    private var syncedIDs: [String] = []
-    private var boundsSize: CGSize = CGSize(width: 560, height: 204)
-    private var lastTick: TimeInterval? = nil
-    private var elapsed: Double = 0
-
-    private static let diameters: [CGFloat] = [126, 118, 122]
-
-    func advance(
-        to now: TimeInterval,
-        ids: [String],
-        bounds: CGSize,
-        pinnedIDs: Set<String>
-    ) -> [Body] {
-        let capped = Array(ids.prefix(3))
-        let clampedSize = CGSize(width: max(280, bounds.width), height: max(168, bounds.height))
-
-        if capped != syncedIDs || (bodies.isEmpty && !capped.isEmpty) {
-            sync(ids: capped, in: clampedSize)
-        } else if abs(clampedSize.width - boundsSize.width) > 1 || abs(clampedSize.height - boundsSize.height) > 1 {
-            boundsSize = clampedSize
-            for idx in bodies.indices {
-                bodies[idx].position = clampedPosition(bodies[idx].position, radius: bodies[idx].radius, in: clampedSize)
-            }
-        }
-
-        guard !bodies.isEmpty else {
-            lastTick = now
-            return []
-        }
-
-        guard let last = lastTick else {
-            lastTick = now
-            return bodies
-        }
-
-        let rawDt = now - last
-        // Avoid double-stepping if SwiftUI evaluates the body twice within the same frame.
-        guard rawDt > 0.0005 else {
-            return bodies
-        }
-        let dt = min(rawDt, 1.0 / 30.0)
-        lastTick = now
-        elapsed += dt
-
-        step(dt: dt, pinnedIDs: pinnedIDs)
-        return bodies
-    }
-
-    private func sync(ids: [String], in clampedSize: CGSize) {
-        boundsSize = clampedSize
-        syncedIDs = ids
-
-        var existingByID: [String: Body] = [:]
-        for body in bodies {
-            existingByID[body.id] = body
-        }
-
-        var usedVariants = Set<GizaOrbBackground.PaletteVariant>()
-        var nextBodies: [Body] = []
-
-        for (index, id) in ids.enumerated() {
-            if var existing = existingByID[id] {
-                existing.position = clampedPosition(existing.position, radius: existing.radius, in: clampedSize)
-                usedVariants.insert(existing.variant)
-                nextBodies.append(existing)
-            } else {
-                let diameter = Self.diameters[index % Self.diameters.count]
-                let radius = diameter * 0.5
-                let variant = GizaOrbBackground.PaletteVariant.allCases.first { !usedVariants.contains($0) }
-                    ?? GizaOrbBackground.PaletteVariant(rawValue: index % GizaOrbBackground.PaletteVariant.allCases.count)
-                    ?? .amberHorizon
-                usedVariants.insert(variant)
-
-                let pos = initialPosition(index: index, count: ids.count, radius: radius, in: clampedSize)
-                let vel = initialVelocity(index: index)
-                let body = Body(
-                    id: id,
-                    position: pos,
-                    velocity: vel,
-                    radius: radius,
-                    variant: variant,
-                    phaseX: Double(index) * 2.17 + 0.4,
-                    phaseY: Double(index) * 1.63 + 1.1,
-                    freqX: 0.42 + Double(index) * 0.11,
-                    freqY: 0.36 + Double(index) * 0.13
-                )
-                nextBodies.append(body)
-            }
-        }
-
-        bodies = nextBodies
-    }
-
-    private func step(dt: Double, pinnedIDs: Set<String>) {
-        var updated = bodies
-        let center = CGPoint(x: boundsSize.width * 0.5, y: boundsSize.height * 0.5)
-        let margin: CGFloat = 10
-
-        // 1. Gentle buoyancy wandering + soft central cohesion
-        for i in updated.indices {
-            if pinnedIDs.contains(updated[i].id) {
-                let damp = CGFloat(pow(0.02, dt))
-                updated[i].velocity.dx *= damp
-                updated[i].velocity.dy *= damp
-                continue
-            }
-
-            let b = updated[i]
-            let driftX = CGFloat(sin(elapsed * b.freqX + b.phaseX)) * 12.0
-            let driftY = CGFloat(cos(elapsed * b.freqY + b.phaseY)) * 10.5
-
-            // Weak pull toward center so balloons periodically drift close, bump, and scatter
-            let pullX = (center.x - b.position.x) * 0.095
-            let pullY = (center.y - b.position.y) * 0.16
-
-            updated[i].velocity.dx += (driftX + pullX) * CGFloat(dt)
-            updated[i].velocity.dy += (driftY + pullY) * CGFloat(dt)
-
-            let airDamp = CGFloat(pow(0.88, dt))
-            updated[i].velocity.dx *= airDamp
-            updated[i].velocity.dy *= airDamp
-
-            let speed = hypot(updated[i].velocity.dx, updated[i].velocity.dy)
-            let maxSpeed: CGFloat = 32.0
-            let minSpeed: CGFloat = 8.5
-            if speed > maxSpeed {
-                let scale = maxSpeed / speed
-                updated[i].velocity.dx *= scale
-                updated[i].velocity.dy *= scale
-            } else if speed < minSpeed && speed > 0.001 {
-                let scale = (speed + (minSpeed - speed) * CGFloat(dt * 1.6)) / speed
-                updated[i].velocity.dx *= scale
-                updated[i].velocity.dy *= scale
-            }
-
-            updated[i].position.x += updated[i].velocity.dx * CGFloat(dt)
-            updated[i].position.y += updated[i].velocity.dy * CGFloat(dt)
-        }
-
-        // 2. Soft elastic balloon-to-balloon collision & rebound
-        if updated.count >= 2 {
-            for i in 0..<(updated.count - 1) {
-                for j in (i + 1)..<updated.count {
-                    let dx = updated[j].position.x - updated[i].position.x
-                    let dy = updated[j].position.y - updated[i].position.y
-                    let dist = hypot(dx, dy)
-                    let minDist = updated[i].radius + updated[j].radius + 4.0
-                    guard dist < minDist else { continue }
-
-                    let nx: CGFloat = dist > 0.001 ? dx / dist : 1.0
-                    let ny: CGFloat = dist > 0.001 ? dy / dist : 0.0
-                    let overlap = minDist - dist
-
-                    let iPinned = pinnedIDs.contains(updated[i].id)
-                    let jPinned = pinnedIDs.contains(updated[j].id)
-
-                    if iPinned && !jPinned {
-                        updated[j].position.x += nx * overlap
-                        updated[j].position.y += ny * overlap
-                    } else if jPinned && !iPinned {
-                        updated[i].position.x -= nx * overlap
-                        updated[i].position.y -= ny * overlap
-                    } else if !iPinned && !jPinned {
-                        updated[i].position.x -= nx * overlap * 0.5
-                        updated[i].position.y -= ny * overlap * 0.5
-                        updated[j].position.x += nx * overlap * 0.5
-                        updated[j].position.y += ny * overlap * 0.5
-                    }
-
-                    let rvx = updated[j].velocity.dx - updated[i].velocity.dx
-                    let rvy = updated[j].velocity.dy - updated[i].velocity.dy
-                    let velAlongNormal = rvx * nx + rvy * ny
-                    if velAlongNormal < 0 {
-                        let restitution: CGFloat = 0.88
-                        let impulse = -(1.0 + restitution) * velAlongNormal
-                        let minBounce: CGFloat = 12.0
-                        let effectiveImpulse = max(impulse, minBounce)
-
-                        let tx = -ny
-                        let ty = nx
-                        let tangentNudge: CGFloat = 4.0 * (i % 2 == 0 ? 1.0 : -1.0)
-
-                        if iPinned && !jPinned {
-                            updated[j].velocity.dx += nx * effectiveImpulse + tx * tangentNudge
-                            updated[j].velocity.dy += ny * effectiveImpulse + ty * tangentNudge
-                        } else if jPinned && !iPinned {
-                            updated[i].velocity.dx -= nx * effectiveImpulse - tx * tangentNudge
-                            updated[i].velocity.dy -= ny * effectiveImpulse - ty * tangentNudge
-                        } else if !iPinned && !jPinned {
-                            updated[i].velocity.dx -= nx * effectiveImpulse * 0.5 + tx * tangentNudge * 0.5
-                            updated[i].velocity.dy -= ny * effectiveImpulse * 0.5 + ty * tangentNudge * 0.5
-                            updated[j].velocity.dx += nx * effectiveImpulse * 0.5 + tx * tangentNudge * 0.5
-                            updated[j].velocity.dy += ny * effectiveImpulse * 0.5 + ty * tangentNudge * 0.5
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Soft boundary bounce inside the floating field
-        for i in updated.indices {
-            let r = updated[i].radius + margin
-            let minX = r
-            let maxX = max(minX, boundsSize.width - r)
-            let minY = r
-            let maxY = max(minY, boundsSize.height - r)
-
-            if updated[i].position.x < minX {
-                updated[i].position.x = minX
-                updated[i].velocity.dx = abs(updated[i].velocity.dx) * 0.85 + 2.5
-            } else if updated[i].position.x > maxX {
-                updated[i].position.x = maxX
-                updated[i].velocity.dx = -abs(updated[i].velocity.dx) * 0.85 - 2.5
-            }
-
-            if updated[i].position.y < minY {
-                updated[i].position.y = minY
-                updated[i].velocity.dy = abs(updated[i].velocity.dy) * 0.85 + 2.0
-            } else if updated[i].position.y > maxY {
-                updated[i].position.y = maxY
-                updated[i].velocity.dy = -abs(updated[i].velocity.dy) * 0.85 - 2.0
-            }
-        }
-
-        bodies = updated
-    }
-
-    private func initialPosition(index: Int, count: Int, radius: CGFloat, in size: CGSize) -> CGPoint {
-        let cx = size.width * 0.5
-        let cy = size.height * 0.5
-        let raw: CGPoint
-        switch count {
-        case 1:
-            raw = CGPoint(x: cx, y: cy)
-        case 2:
-            raw = index == 0
-                ? CGPoint(x: cx - 88, y: cy - 14)
-                : CGPoint(x: cx + 88, y: cy + 16)
-        default:
-            switch index {
-            case 0: raw = CGPoint(x: cx - 134, y: cy - 18)
-            case 1: raw = CGPoint(x: cx + 6, y: cy + 20)
-            default: raw = CGPoint(x: cx + 142, y: cy - 12)
-            }
-        }
-        return clampedPosition(raw, radius: radius, in: size)
-    }
-
-    private func initialVelocity(index: Int) -> CGVector {
-        switch index % 3 {
-        case 0: return CGVector(dx: 15, dy: 9)
-        case 1: return CGVector(dx: -14, dy: -10)
-        default: return CGVector(dx: -15, dy: 9)
-        }
-    }
-
-    private func clampedPosition(_ pos: CGPoint, radius: CGFloat, in size: CGSize) -> CGPoint {
-        let pad = radius + 10
-        let x = min(max(pos.x, pad), max(pad, size.width - pad))
-        let y = min(max(pos.y, pad), max(pad, size.height - pad))
-        return CGPoint(x: x, y: y)
-    }
-}
-
-private struct CruiseProposalOrbStrip: View {
-    let proposals: [CruiseProposal]
-    let learningProposalID: String?
-    let onAdopt: (CruiseProposal) -> Void
-    let onLearnSkill: (CruiseProposal) -> Void
-    let onDismiss: (CruiseProposal) -> Void
-
-    @State private var sim = FloatingOrbSimulation()
-    @State private var expandedProposalID: String? = nil
-    @State private var hoveredProposalID: String? = nil
-
-    private var visibleProposals: [CruiseProposal] {
-        Array(proposals.prefix(3))
-    }
-
-    private var expandedProposal: CruiseProposal? {
-        guard let id = expandedProposalID else { return nil }
-        return visibleProposals.first(where: { $0.id == id })
-    }
-
-    private var pinnedIDs: Set<String> {
-        var set = Set<String>()
-        if let hoveredProposalID { set.insert(hoveredProposalID) }
-        if let expandedProposalID { set.insert(expandedProposalID) }
-        return set
-    }
-
-    var body: some View {
-        let visible = visibleProposals
-        let visibleIDs = visible.map(\.id)
-        let byID = Dictionary(uniqueKeysWithValues: visible.map { ($0.id, $0) })
-
-        return VStack(spacing: 12) {
-            GeometryReader { geo in
-                SwiftUI.TimelineView(.animation) { timeline in
-                    let bodies = sim.advance(
-                        to: timeline.date.timeIntervalSinceReferenceDate,
-                        ids: visibleIDs,
-                        bounds: geo.size,
-                        pinnedIDs: pinnedIDs
-                    )
-                    ZStack(alignment: .topLeading) {
-                        ForEach(bodies) { bodyState in
-                            if let proposal = byID[bodyState.id] {
-                                let isExpanded = expandedProposalID == proposal.id
-                                let isHovered = hoveredProposalID == proposal.id
-                                CruiseProposalOrb(
-                                    proposal: proposal,
-                                    isExpanded: isExpanded,
-                                    variant: bodyState.variant,
-                                    size: bodyState.radius * 2.0,
-                                    onHoverChanged: { inside in
-                                        if inside {
-                                            hoveredProposalID = proposal.id
-                                        } else if hoveredProposalID == proposal.id {
-                                            hoveredProposalID = nil
-                                        }
-                                    }
-                                ) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                        expandedProposalID = isExpanded ? nil : proposal.id
-                                    }
-                                }
-                                .offset(
-                                    x: bodyState.position.x - bodyState.radius,
-                                    y: bodyState.position.y - bodyState.radius
-                                )
-                                .zIndex(isExpanded ? 3 : (isHovered ? 2 : 1))
-                            }
-                        }
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-                }
-            }
-            .frame(height: 204)
-
-            if let proposal = expandedProposal {
-                CruiseProposalDetailCard(
-                    proposal: proposal,
-                    isLearning: learningProposalID == proposal.id,
-                    onAdopt: {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            expandedProposalID = nil
-                        }
-                        onAdopt(proposal)
-                    },
-                    onLearnSkill: {
-                        onLearnSkill(proposal)
-                    },
-                    onDismiss: {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            expandedProposalID = nil
-                        }
-                        onDismiss(proposal)
-                    },
-                    onClose: {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            expandedProposalID = nil
-                        }
-                    }
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
-            }
-        }
-        .onChange(of: visibleIDs) { _, ids in
-            if let current = expandedProposalID, !ids.contains(current) {
-                expandedProposalID = nil
-            }
-            if let hovered = hoveredProposalID, !ids.contains(hovered) {
-                hoveredProposalID = nil
-            }
-        }
-    }
-}
+// MARK: - Giza Frosted Orb Surface
 
 /// Translucent frosted-glass eclipse-over-horizon circular orb surface with 3 harmonious palettes,
 /// adapting naturally to both Light Mode and Dark Mode and rasterized via Metal for 120fps motion.
@@ -4480,295 +3334,5 @@ struct GizaOrbBackground: View {
             radius: isSelected ? 14 : (isHovering ? 11 : 8),
             y: isSelected ? 6 : 4
         )
-    }
-}
-
-private struct CruiseProposalOrb: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    let proposal: CruiseProposal
-    let isExpanded: Bool
-    let variant: GizaOrbBackground.PaletteVariant
-    let size: CGFloat
-    let onHoverChanged: (Bool) -> Void
-    let onTap: () -> Void
-
-    @State private var hovering = false
-
-    private var isLight: Bool {
-        colorScheme == .light
-    }
-
-    var body: some View {
-        Button(action: onTap) {
-            ZStack {
-                GizaOrbBackground(
-                    variant: variant,
-                    isSelected: isExpanded,
-                    isHovering: hovering
-                )
-
-                VStack(spacing: 5) {
-                    Text(proposal.title)
-                        .interfaceFont(size: 12, weight: .medium)
-                        .foregroundStyle(
-                            isLight
-                                ? Color(red: 0.10, green: 0.12, blue: 0.19, opacity: 0.92)
-                                : Color.white.opacity(0.95)
-                        )
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                        .shadow(
-                            color: isLight ? Color.white.opacity(0.65) : Color.black.opacity(0.35),
-                            radius: 2,
-                            y: isLight ? 0.5 : 1
-                        )
-
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(
-                            isLight
-                                ? Color(red: 0.12, green: 0.14, blue: 0.22, opacity: isExpanded || hovering ? 0.72 : 0.38)
-                                : Color.white.opacity(isExpanded || hovering ? 0.78 : 0.36)
-                        )
-                }
-                .padding(.horizontal, 15)
-                .offset(y: -4)
-            }
-            .frame(width: size, height: size)
-            .scaleEffect(isExpanded ? 1.04 : (hovering ? 1.02 : 1.0))
-            .animation(.easeOut(duration: 0.16), value: hovering)
-            .animation(.spring(response: 0.26, dampingFraction: 0.84), value: isExpanded)
-            .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .onHover { inside in
-            hovering = inside
-            onHoverChanged(inside)
-        }
-        .help("点击展开提案说明")
-    }
-}
-
-/// Clean 3-element (标题 / 类型 / 影响) disclosure panel shown when a proposal orb is clicked.
-private struct CruiseProposalDetailCard: View {
-    let proposal: CruiseProposal
-    let isLearning: Bool
-    let onAdopt: () -> Void
-    let onLearnSkill: () -> Void
-    let onDismiss: () -> Void
-    let onClose: () -> Void
-
-    @State private var adoptHovered = false
-    @State private var geminiHovered = false
-    @State private var sentToGemini = false
-    @State private var learnHovered = false
-    @State private var dismissHovered = false
-    @State private var closeHovered = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 8) {
-                detailRow(label: "标题") {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(proposal.title)
-                            .interfaceFont(size: 13, weight: .semibold)
-                            .foregroundStyle(DS.Palette.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button(action: onClose) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(closeHovered ? DS.Palette.textPrimary : DS.Palette.textTertiary)
-                                .frame(width: 20, height: 20)
-                                .background(
-                                    Circle()
-                                        .fill(Color.primary.opacity(closeHovered ? 0.08 : 0))
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .onHover { closeHovered = $0 }
-                    }
-                }
-
-                detailRow(label: "类型") {
-                    Text(proposal.displayType)
-                        .interfaceFont(size: 11, weight: .medium)
-                        .foregroundStyle(DS.Palette.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule()
-                                .fill(Color.primary.opacity(0.06))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(DS.Palette.border.opacity(0.8), lineWidth: 0.8)
-                        )
-                }
-
-                detailRow(label: "影响") {
-                    Text(proposal.displayImpact)
-                        .font(DS.Font.body)
-                        .foregroundStyle(DS.Palette.textBody)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if let url = proposal.validSourceURL {
-                    detailRow(label: "来源") {
-                        Button {
-                            NSWorkspace.shared.open(url)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(proposal.displaySourceLabel)
-                                    .interfaceFont(size: 11.5, weight: .medium)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 9, weight: .semibold))
-                            }
-                            .foregroundStyle(DS.Palette.accent)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .onHover { inside in
-                            if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                        }
-                        .help(url.absoluteString)
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                Spacer()
-
-                Button(action: onDismiss) {
-                    Text("忽略")
-                        .interfaceFont(size: 11.5, weight: .medium)
-                        .foregroundStyle(dismissHovered ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                        .padding(.horizontal, 11)
-                        .frame(height: 26)
-                        .background(
-                            Capsule()
-                                .fill(Color.primary.opacity(dismissHovered ? 0.07 : 0.03))
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .onHover { dismissHovered = $0 }
-
-                Button(action: onLearnSkill) {
-                    HStack(spacing: 4) {
-                        if isLearning {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.75)
-                        } else {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        Text(isLearning ? "学习中…" : "学成技能")
-                            .interfaceFont(size: 11.5, weight: .medium)
-                    }
-                    .foregroundStyle(learnHovered ? DS.Palette.textPrimary : DS.Palette.textSecondary)
-                    .padding(.horizontal, 11)
-                    .frame(height: 26)
-                    .background(
-                        Capsule()
-                            .fill(Color.primary.opacity(learnHovered ? 0.08 : 0.04))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(DS.Palette.border.opacity(0.9), lineWidth: 0.8)
-                    )
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .disabled(isLearning)
-                .onHover { learnHovered = $0 }
-
-                Button {
-                    _ = GeminiReviewHandoff.sendToGemini(proposal)
-                    withAnimation(.snappy(duration: 0.18)) {
-                        sentToGemini = true
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            sentToGemini = false
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: sentToGemini ? "checkmark" : "arrow.up.forward.app")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(sentToGemini ? "已复制" : "Gemini 审查")
-                            .interfaceFont(size: 11.5, weight: .medium)
-                    }
-                    .foregroundStyle(sentToGemini ? DS.Palette.success : (geminiHovered ? DS.Palette.textPrimary : DS.Palette.textSecondary))
-                    .padding(.horizontal, 11)
-                    .frame(height: 26)
-                    .background(
-                        Capsule()
-                            .fill(sentToGemini ? DS.Palette.success.opacity(0.12) : Color.primary.opacity(geminiHovered ? 0.08 : 0.04))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(sentToGemini ? DS.Palette.success.opacity(0.32) : DS.Palette.border.opacity(0.9), lineWidth: 0.8)
-                    )
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .onHover { geminiHovered = $0 }
-                .help("复制提案上下文并切到 Gemini（⌘V 粘贴审查）")
-
-                Button(action: onAdopt) {
-                    Text("采纳")
-                        .interfaceFont(size: 11.5, weight: .medium)
-                        .foregroundStyle(DS.Palette.accent)
-                        .padding(.horizontal, 13)
-                        .frame(height: 26)
-                        .background(
-                            Capsule()
-                                .fill(DS.Palette.accent.opacity(adoptHovered ? 0.18 : 0.11))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(DS.Palette.accent.opacity(0.28), lineWidth: 1)
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .onHover { adoptHovered = $0 }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(DS.Palette.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(DS.Palette.border, lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
-    }
-
-    private func detailRow<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(label)
-                .font(DS.Font.meta)
-                .foregroundStyle(DS.Palette.textTertiary)
-                .frame(width: 32, alignment: .leading)
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
     }
 }

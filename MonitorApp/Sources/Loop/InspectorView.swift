@@ -63,7 +63,7 @@ struct InspectorView: View {
                     .equatable()
                     .id(store.activitySource + "::" + threadID)
             }
-            TaskFollowUpDockView(store: store, task: latestTurn, threadIdentity: threadID)
+            PaneComposerView(store: store, targetTask: latestTurn)
         }
     }
 

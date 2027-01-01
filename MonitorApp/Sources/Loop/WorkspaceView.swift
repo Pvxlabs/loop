@@ -857,13 +857,13 @@ private struct WorkspaceTabChip: View {
 
 /// Floating rounded workspace card holding one or two independent panes.
 struct WorkspaceCanvasView: View {
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
     @ObservedObject var workspace: WorkspaceStore
     let flushLeadingTab: Bool
     @Environment(\.displayScale) private var displayScale
 
     init(store: MonitorStore, workspace: WorkspaceStore, flushLeadingTab: Bool = true) {
-        _store = ObservedObject(wrappedValue: store)
+        self.store = store
         _workspace = ObservedObject(wrappedValue: workspace)
         self.flushLeadingTab = flushLeadingTab
     }
@@ -1050,20 +1050,15 @@ struct SplitHandleView: View {
 /// One independently-scrolling conversation pane. It resolves its own task from the
 /// reader store, so two panes never share `MonitorStore.selected` or a single composer.
 struct WorkspacePaneView: View {
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
     let workspace: WorkspaceStore
-    @EnvironmentObject private var dispatch: DispatchStore
     @EnvironmentObject private var webPreview: WebPreviewStore
-    @ObservedObject private var turnMetaStore = ConversationTurnStore.shared
 
     let side: PaneSide
     let pane: WorkspacePane
     let isFocused: Bool
     let isSplit: Bool
     let paneHeight: CGFloat
-
-    @State private var infoOpen = false
-    @State private var selectedExperimentRefByThread: [String: String] = [:]
 
     init(store: MonitorStore,
          workspace: WorkspaceStore,
@@ -1072,7 +1067,7 @@ struct WorkspacePaneView: View {
          isFocused: Bool,
          isSplit: Bool,
          paneHeight: CGFloat = 720) {
-        _store = ObservedObject(wrappedValue: store)
+        self.store = store
         self.workspace = workspace
         self.side = side
         self.pane = pane
@@ -1089,10 +1084,6 @@ struct WorkspacePaneView: View {
         isDimmed ? DS.Palette.inactivePaneSurface : DS.Palette.surface
     }
 
-    private var resolvedTask: ObservedTask? {
-        workspace.resolve(target: pane.target, store: store)
-    }
-
     var body: some View {
         ZStack(alignment: .top) {
             content
@@ -1107,7 +1098,7 @@ struct WorkspacePaneView: View {
                     )
                 )
 
-            if resolvedTask == nil && !pane.target.isWebPreview && isSplit {
+            if pane.target.taskRef == nil && !pane.target.isWebPreview && isSplit {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     GlassEffectContainer(spacing: 8) {
@@ -1148,42 +1139,7 @@ struct WorkspacePaneView: View {
         .glassEffect(.regular, in: .capsule)
     }
 
-    private func summaryControlButton(latest: ObservedTask) -> some View {
-        let turns = store.conversationTurns(for: latest)
-        return PaneFloatingIconButton(
-            systemName: "list.bullet",
-            iconSize: 12,
-            active: infoOpen,
-            help: "记忆体与调用上下文"
-        ) {
-            focusWithoutAnimation()
-            infoOpen.toggle()
-        }
-        .nativeFloatingPopover(isPresented: $infoOpen, preferredEdge: .minY) {
-            TaskSummaryPopoverView(
-                store: store,
-                latest: latest,
-                turns: turns,
-                onCopy: { copyToPasteboard($0) }
-            )
-        }
-    }
 
-    private func topControlCluster(latest: ObservedTask) -> some View {
-        GlassEffectContainer(spacing: 8) {
-            frostedControlPill {
-                summaryControlButton(latest: latest)
-                splitControlButtons
-            }
-        }
-        .opacity(isDimmed ? 0.78 : 1.0)
-    }
-
-    @ViewBuilder
-    private func integratedTrailingControls(latest: ObservedTask) -> some View {
-        summaryControlButton(latest: latest)
-        splitControlButtons
-    }
 
     @ViewBuilder
     private var splitControlButtons: some View {
@@ -1279,11 +1235,141 @@ struct WorkspacePaneView: View {
             InlineSettingsPaneView(store: store, workspace: workspace, section: section)
                 .saturation(isDimmed ? 0.35 : 1.0)
                 .opacity(isDimmed ? 0.50 : 1.0)
-        } else if let latest = resolvedTask {
-            conversation(latest)
         } else {
-            pendingContent
-                .opacity(isDimmed ? 0.50 : 1.0)
+            WorkspaceThreadPaneBody(
+                store: store,
+                workspace: workspace,
+                side: side,
+                pane: pane,
+                isFocused: isFocused,
+                isSplit: isSplit,
+                isDimmed: isDimmed,
+                paneHeight: paneHeight,
+                siblingWebPreviewPaneID: siblingWebPreviewPaneID,
+                onFocusWithoutAnimation: { focusWithoutAnimation() }
+            )
+        }
+    }
+}
+
+/// Isolates `MonitorStore` and `ConversationTurnStore` observation strictly to active `.thread` panes,
+/// keeping `Memory`, `Cruise`, `Flywheel`, `Start a Loop`, and `Settings` panes completely quiet during 2s polls.
+private struct WorkspaceThreadPaneBody: View {
+    @ObservedObject var store: MonitorStore
+    let workspace: WorkspaceStore
+    @EnvironmentObject private var dispatch: DispatchStore
+    @EnvironmentObject private var webPreview: WebPreviewStore
+    @ObservedObject private var turnMetaStore = ConversationTurnStore.shared
+
+    let side: PaneSide
+    let pane: WorkspacePane
+    let isFocused: Bool
+    let isSplit: Bool
+    let isDimmed: Bool
+    let paneHeight: CGFloat
+    let siblingWebPreviewPaneID: UUID?
+    let onFocusWithoutAnimation: () -> Void
+
+    @State private var infoOpen = false
+    @State private var selectedExperimentRefByThread: [String: String] = [:]
+
+    private var resolvedTask: ObservedTask? {
+        workspace.resolve(target: pane.target, store: store)
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if let latest = resolvedTask {
+                conversation(latest)
+            } else {
+                pendingContent
+                    .opacity(isDimmed ? 0.50 : 1.0)
+            }
+
+            if resolvedTask == nil && isSplit {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    GlassEffectContainer(spacing: 8) {
+                        frostedControlPill {
+                            splitControlButtons
+                        }
+                    }
+                }
+                .padding(.top, 10)
+                .padding(.trailing, 14)
+                .opacity(isDimmed ? 0.78 : 1.0)
+            }
+        }
+    }
+
+    private func frostedControlPill<Buttons: View>(@ViewBuilder buttons: () -> Buttons) -> some View {
+        HStack(spacing: 2) {
+            buttons()
+        }
+        .padding(3)
+        .glassEffect(.regular, in: .capsule)
+    }
+
+    private func summaryControlButton(latest: ObservedTask) -> some View {
+        let turns = store.conversationTurns(for: latest)
+        return PaneFloatingIconButton(
+            systemName: "list.bullet",
+            iconSize: 12,
+            active: infoOpen,
+            help: "记忆体与调用上下文"
+        ) {
+            onFocusWithoutAnimation()
+            infoOpen.toggle()
+        }
+        .nativeFloatingPopover(isPresented: $infoOpen, preferredEdge: .minY) {
+            TaskSummaryPopoverView(
+                store: store,
+                latest: latest,
+                turns: turns,
+                onCopy: { copyToPasteboard($0) }
+            )
+        }
+    }
+
+    private func topControlCluster(latest: ObservedTask) -> some View {
+        GlassEffectContainer(spacing: 8) {
+            frostedControlPill {
+                summaryControlButton(latest: latest)
+                splitControlButtons
+            }
+        }
+        .opacity(isDimmed ? 0.78 : 1.0)
+    }
+
+    @ViewBuilder
+    private func integratedTrailingControls(latest: ObservedTask) -> some View {
+        summaryControlButton(latest: latest)
+        splitControlButtons
+    }
+
+    @ViewBuilder
+    private var splitControlButtons: some View {
+        if isSplit {
+            PaneFloatingIconButton(
+                systemName: "arrow.left.arrow.right",
+                iconSize: 11.5,
+                help: "切换左右分屏"
+            ) {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                tx.animation = nil
+                withTransaction(tx) { workspace.swapPanes() }
+            }
+            PaneFloatingIconButton(
+                systemName: "xmark",
+                iconSize: 11,
+                help: "关闭此分屏"
+            ) {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                tx.animation = nil
+                withTransaction(tx) { workspace.closeSplit(side: side) }
+            }
         }
     }
 
@@ -1509,7 +1595,7 @@ private struct NewChatLaunchState: Equatable {
 }
 
 private struct NewPaneChatView: View {
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
     let workspace: WorkspaceStore
     var siblingWebPreviewPaneID: UUID? = nil
     @EnvironmentObject private var dispatch: DispatchStore

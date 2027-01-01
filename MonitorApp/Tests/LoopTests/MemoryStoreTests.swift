@@ -187,7 +187,8 @@ final class MemoryStoreTests: XCTestCase {
             maxChars: MemoryMarkdownCodec.defaultMaxPromptChars
         )
         XCTAssertEqual(full.maxChars, 3200)
-        XCTAssertEqual(full.maxActiveEntries, 160)
+        XCTAssertEqual(full.maxActiveEntries, 64)
+        XCTAssertEqual(MemoryMarkdownCodec.maxV2IndexItems, 8)
         XCTAssertEqual(full.activeCount, 3)
         XCTAssertEqual(full.includedIDs, ["loop_match", "loop_other", "g_old"])
         XCTAssertEqual(full.truncatedCount, 0)
@@ -526,5 +527,104 @@ final class MemoryStoreTests: XCTestCase {
         )
         XCTAssertTrue(ok)
         XCTAssertTrue(box.recorded.contains(["memory-invalidate", "--id", "v2active0001", "--by", "manual:ui", "--peer", "p620"]))
+    }
+
+    @MainActor
+    func testScanEntriesSkipsArchiveDirectoriesByDefaultAndPrecomputesAggregates() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-mem-archive-skip-\(UUID().uuidString)", isDirectory: true)
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-home-archive-skip-\(UUID().uuidString)", isDirectory: true)
+        let globalDir = tempRoot.appendingPathComponent("global", isDirectory: true)
+        let loopDir = tempRoot.appendingPathComponent("projects/loop", isDirectory: true)
+        let archiveDir = loopDir.appendingPathComponent("archive", isDirectory: true)
+        try FileManager.default.createDirectory(at: globalDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            try? FileManager.default.removeItem(at: tempHome)
+        }
+
+        try """
+        <!-- loop-mem:id=g_active_1 ts=2026-12-20T01:00:00.000Z updated_at=2026-12-20T01:00:00.000Z host=p620 task=- bucket=decisions -->
+        - **[2026-12-20 · p620]** Global SSH BatchMode rule.
+        """.write(to: globalDir.appendingPathComponent("decisions.md"), atomically: true, encoding: .utf8)
+
+        try """
+        <!-- loop-mem:id=l_active_1 ts=2026-12-21T01:00:00.000Z updated_at=2026-12-21T02:00:00.000Z host=imac task=tsk_55 bucket=decisions summary=Async%20MemoryStore -->
+        - **[2026-12-21 · imac]** Keep MemoryStore disk scan off MainActor.
+        """.write(to: loopDir.appendingPathComponent("decisions.md"), atomically: true, encoding: .utf8)
+
+        try """
+        <!-- loop-mem:id=l_archived_old ts=2026-11-01T01:00:00.000Z updated_at=2026-11-01T01:00:00.000Z host=air task=- bucket=research -->
+        - **[2026-11-01 · air]** Archived historical note.
+        """.write(to: archiveDir.appendingPathComponent("research.md"), atomically: true, encoding: .utf8)
+
+        let activeOnly = MemoryMarkdownCodec.scanEntries(root: tempRoot)
+        XCTAssertEqual(Set(activeOnly.map(\.id)), ["g_active_1", "l_active_1"])
+
+        let withArchive = MemoryMarkdownCodec.scanEntries(root: tempRoot, includeArchived: true)
+        XCTAssertEqual(Set(withArchive.map(\.id)), ["g_active_1", "l_active_1", "l_archived_old"])
+
+        let store = MemoryStore(
+            memoryRoot: tempRoot,
+            homeDirectory: tempHome,
+            localNodeLabel: "imac",
+            localBinaryResolver: { "/fake/loop-supervisor" },
+            processRunner: { _, _, _ in (0, "{}", "") }
+        )
+        XCTAssertEqual(store.entries.count, 0, "MemoryStore init must not synchronously scan disk on MainActor")
+
+        await store.reloadFromDiskAsync(scope: .all, query: "")
+        XCTAssertEqual(store.entriesRevision, 1)
+        XCTAssertEqual(store.totalActiveCount, 2)
+        XCTAssertEqual(store.globalActiveCount, 1)
+        XCTAssertEqual(store.projectsWithActiveCounts.map(\.name), ["loop"])
+        XCTAssertEqual(store.projectsWithActiveCounts.first?.count, 1)
+        XCTAssertEqual(store.meshNodeStatuses.first(where: { $0.node == "imac" })?.entryCount, 1)
+        XCTAssertTrue(store.entries.first(where: { $0.id == "l_active_1" })?.searchHaystack.contains("async memorystore") == true)
+    }
+
+    @MainActor
+    func testCapsuleCruiseStoreIsolatesDomainObserversFromMonitorTaskPolling() {
+        let monitorSuite = "loop.monitor.iso.test.\(UUID().uuidString)"
+        let monitorDefaults = UserDefaults(suiteName: monitorSuite)!
+        let monitor = MonitorStore(defaults: monitorDefaults)
+        var domainEmissions = 0
+        var monitorEmissions = 0
+        let c1 = monitor.domainStore.objectWillChange.sink { _ in domainEmissions += 1 }
+        let c2 = monitor.objectWillChange.sink { _ in monitorEmissions += 1 }
+        defer {
+            c1.cancel()
+            c2.cancel()
+            monitorDefaults.removePersistentDomain(forName: monitorSuite)
+        }
+
+        // High-frequency task polling updates MonitorStore without waking CapsuleCruiseStore observers.
+        monitor.searchText = "probe"
+        XCTAssertGreaterThan(monitorEmissions, 0)
+        XCTAssertEqual(domainEmissions, 0)
+
+        // Domain mutations wake both CapsuleCruiseStore and MonitorStore pass-through observers.
+        let prevMonitorEmissions = monitorEmissions
+        monitor.clearStagedCruiseDraft()
+        XCTAssertEqual(domainEmissions, 1)
+        XCTAssertGreaterThan(monitorEmissions, prevMonitorEmissions)
+
+        // Chrome-style Cmd+1..9 tab switching.
+        let suiteName = "loop.tab.shortcut.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let workspace = WorkspaceStore(defaults: defaults)
+        workspace.newTab()
+        workspace.newTab()
+        XCTAssertEqual(workspace.tabs.count, 3)
+        workspace.selectTabByShortcutIndex(1)
+        XCTAssertEqual(workspace.activeTabID, workspace.tabs[0].id)
+        workspace.selectTabByShortcutIndex(2)
+        XCTAssertEqual(workspace.activeTabID, workspace.tabs[1].id)
+        workspace.selectTabByShortcutIndex(9)
+        XCTAssertEqual(workspace.activeTabID, workspace.tabs[2].id)
     }
 }

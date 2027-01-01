@@ -35,9 +35,16 @@ struct CruiseView: View {
         }
     }
 
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
     @ObservedObject var workspace: WorkspaceStore
+    @ObservedObject private var domainStore: CapsuleCruiseStore
     @EnvironmentObject private var dispatch: DispatchStore
+
+    init(store: MonitorStore, workspace: WorkspaceStore) {
+        self.store = store
+        _workspace = ObservedObject(wrappedValue: workspace)
+        _domainStore = ObservedObject(wrappedValue: store.domainStore)
+    }
 
     @State private var activeTab: SectionTab = .pending
     @State private var selectedCapsuleID: String? = nil

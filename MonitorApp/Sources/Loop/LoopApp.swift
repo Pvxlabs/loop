@@ -55,9 +55,15 @@ struct LoopApp: App {
             Button("Refresh Now") { Task { await store.refresh() } }
                 .keyboardShortcut("r", modifiers: .command)
             Divider()
-            ForEach(MonitorView.allCases) { view in
-                Button("Go to \(view.label)") { store.view = view }
-                    .keyboardShortcut(KeyEquivalent(Character("\(view.shortcutIndex)")), modifiers: .command)
+            ForEach(1...9, id: \.self) { index in
+                Button(index == 9 ? "切换到最后一个标签页" : "切换到标签页 \(index)") {
+                    NotificationCenter.default.post(
+                        name: .loopSelectWorkspaceTabIndex,
+                        object: nil,
+                        userInfo: ["index": index]
+                    )
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(index)")), modifiers: .command)
             }
         }
     }

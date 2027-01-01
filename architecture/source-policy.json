@@ -1874,9 +1874,6 @@
   "MonitorApp/Sources/Loop/ActivityView.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/Loop/AppMark.swift": {
-   "role": "ui"
-  },
   "MonitorApp/Sources/Loop/AppUpdateManager.swift": {
    "role": "ui"
   },
@@ -1914,9 +1911,6 @@
    "role": "ui"
   },
   "MonitorApp/Sources/Loop/LocalArchiveEntry.swift": {
-   "role": "ui"
-  },
-  "MonitorApp/Sources/Loop/LocalArchiveView.swift": {
    "role": "ui"
   },
   "MonitorApp/Sources/Loop/LoopApp.swift": {
@@ -1958,9 +1952,6 @@
   "MonitorApp/Sources/Loop/NavigationEntry.swift": {
    "role": "ui"
   },
-  "MonitorApp/Sources/Loop/NavigationHistoryView.swift": {
-   "role": "ui"
-  },
   "MonitorApp/Sources/Loop/NetworkObservationAdapter.swift": {
    "role": "ui"
   },
@@ -1968,9 +1959,6 @@
    "role": "ui"
   },
   "MonitorApp/Sources/Loop/NetworkObservationStore.swift": {
-   "role": "ui"
-  },
-  "MonitorApp/Sources/Loop/NetworkObservationView.swift": {
    "role": "ui"
   },
   "MonitorApp/Sources/Loop/NodeServiceController.swift": {

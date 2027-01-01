@@ -308,4 +308,53 @@ final class MemoryNeuralGraphTests: XCTestCase {
         XCTAssertTrue(preview.renderedText.contains("[Active Memory Capsule: Loop 开发]"))
         XCTAssertTrue(preview.renderedText.contains("FACTS.md (35 lines)"))
     }
+
+    func testIdlePendingProposalsPauseGraphTimelineAndLiveStatusUpdatesInPlace() {
+        XCTAssertFalse(
+            MemoryNeuralGraphView.shouldAnimateTimeline(
+                cruisingCapsuleIDs: [],
+                isSyncPulsing: false
+            ),
+            "Idle pending Cruise proposals must pause the 30 FPS graph TimelineView at 0 FPS"
+        )
+        XCTAssertTrue(
+            MemoryNeuralGraphView.shouldAnimateTimeline(
+                cruisingCapsuleIDs: ["loop-dev"],
+                isSyncPulsing: false
+            )
+        )
+        XCTAssertTrue(
+            MemoryNeuralGraphView.shouldAnimateTimeline(
+                cruisingCapsuleIDs: [],
+                isSyncPulsing: true
+            )
+        )
+
+        let cap = MemoryCapsule(
+            id: "loop-dev",
+            name: "Loop 开发",
+            icon: "cpu",
+            origin: .builtin,
+            description: "引擎与客户端",
+            repos: ["loop"],
+            memoryProjects: ["loop"]
+        )
+        var model = MemoryNeuralGraphModel.build(
+            capsules: [cap],
+            entries: [],
+            pendingProposalsByCapsule: [:],
+            cruisingCapsuleIDs: [],
+            settleIterations: 12
+        )
+        let originalPos = model.node(for: "capsule:loop-dev")?.position
+
+        model.updateLiveStatus(
+            pendingProposalsByCapsule: ["loop-dev": 3],
+            cruisingCapsuleIDs: ["loop-dev"]
+        )
+        let updated = model.node(for: "capsule:loop-dev")
+        XCTAssertEqual(updated?.pendingProposalCount, 3)
+        XCTAssertEqual(updated?.isCruising, true)
+        XCTAssertEqual(updated?.position, originalPos, "In-place status update must preserve settled layout")
+    }
 }

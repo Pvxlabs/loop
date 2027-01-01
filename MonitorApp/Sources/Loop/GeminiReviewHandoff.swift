@@ -296,43 +296,6 @@ enum GeminiReviewHandoff {
         return activateGeminiApp() ? .activatedGemini : .copiedOnly
     }
 
-    @discardableResult
-    @MainActor
-    static func sendTaskCallback(
-        taskRef: String,
-        title: String,
-        capsuleId: String,
-        capsuleName: String,
-        targetChat: String?,
-        prompt: String,
-        defaults: UserDefaults = .standard,
-        autoSend: Bool? = nil
-    ) -> Outcome {
-        let resolvedAutoSend = autoSend ?? !NSEvent.modifierFlags.contains(.option)
-        let payload = makeTaskCallbackPayload(
-            taskRef: taskRef,
-            title: title,
-            capsuleId: capsuleId,
-            capsuleName: capsuleName,
-            targetChat: targetChat,
-            prompt: prompt,
-            autoSend: resolvedAutoSend
-        )
-
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(payload.prompt, forType: .string)
-
-        yieldFocusToGeminiIfRunning()
-
-        if let shortcutName = configuredShortcutName(defaults: defaults) {
-            runShortcutWithFallback(named: shortcutName, payload: payload)
-            return .triggeredShortcut(shortcutName)
-        }
-
-        return activateGeminiApp() ? .activatedGemini : .copiedOnly
-    }
-
     @MainActor
     private static func findRunningGeminiApp() -> NSRunningApplication? {
         if let exact = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).first {

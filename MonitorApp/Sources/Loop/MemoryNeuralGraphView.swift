@@ -47,8 +47,8 @@ struct NeuralGraphNode: Identifiable, Sendable, Equatable {
     var velocity: CGPoint
     let baseRadius: CGFloat
     let clusterCapsuleID: String?
-    let isCruising: Bool
-    let pendingProposalCount: Int
+    var isCruising: Bool
+    var pendingProposalCount: Int
     var isPinned: Bool = false
 
     var isCapsule: Bool {
@@ -79,6 +79,8 @@ struct MemoryNeuralGraphModel: Sendable {
     var edges: [NeuralGraphEdge]
     var nodeIndexByID: [String: Int]
     var adjacency: [String: Set<String>]
+    var drawOrderIndices: [Int] = []
+    var baseLabelOrderIndices: [Int] = []
 
     func node(for id: String) -> NeuralGraphNode? {
         guard let idx = nodeIndexByID[id], idx < nodes.count else { return nil }
@@ -125,10 +127,7 @@ struct MemoryNeuralGraphModel: Sendable {
                     hits.insert(node.id)
                 }
             case .entry(let entry):
-                let hay = [
-                    entry.text, entry.project, entry.host, entry.bucket.rawValue, entry.id, entry.taskRef ?? ""
-                ].joined(separator: " ").lowercased()
-                if hay.contains(query) {
+                if entry.searchHaystack.contains(query) {
                     hits.insert(node.id)
                 }
             case .repo(let payload):
@@ -527,16 +526,54 @@ struct MemoryNeuralGraphModel: Sendable {
             adjacency[edge.targetID, default: []].insert(edge.sourceID)
         }
 
+        let drawOrder = nodes.indices.sorted { lhs, rhs in
+            let rank: (NeuralGraphNode) -> Int = { n in
+                switch n.kind {
+                case .entry: return 0
+                case .tool: return 1
+                case .repo: return 2
+                case .globalHub: return 3
+                case .capsule: return 4
+                }
+            }
+            return rank(nodes[lhs]) < rank(nodes[rhs])
+        }
+        let labelOrder = nodes.indices.sorted { lhs, rhs in
+            let prio: (NeuralGraphNode) -> Int = { n in
+                switch n.kind {
+                case .capsule: return 1
+                case .globalHub: return 2
+                case .repo: return 3
+                case .tool: return 4
+                case .entry: return 5
+                }
+            }
+            return prio(nodes[lhs]) < prio(nodes[rhs])
+        }
+
         var model = MemoryNeuralGraphModel(
             nodes: nodes,
             edges: edges,
             nodeIndexByID: indexByID,
-            adjacency: adjacency
+            adjacency: adjacency,
+            drawOrderIndices: drawOrder,
+            baseLabelOrderIndices: labelOrder
         )
         if settleIterations > 0 {
             model.settle(iterations: settleIterations)
         }
         return model
+    }
+
+    mutating func updateLiveStatus(
+        pendingProposalsByCapsule: [String: Int],
+        cruisingCapsuleIDs: Set<String>
+    ) {
+        for idx in nodes.indices {
+            guard case .capsule(let cap) = nodes[idx].kind else { continue }
+            nodes[idx].pendingProposalCount = pendingProposalsByCapsule[cap.id] ?? 0
+            nodes[idx].isCruising = cruisingCapsuleIDs.contains(cap.id)
+        }
     }
 
     mutating func pinNode(id: String, at position: CGPoint) {
@@ -719,6 +756,40 @@ struct MemoryNeuralGraphView: View {
     static let minZoom: CGFloat = 0.30
     static let maxZoom: CGFloat = 4.00
 
+    @MainActor private static var validatedSymbolCache: [String: String] = [:]
+
+    private static let decisionsNormalGradient = Gradient(colors: [
+        DS.Palette.accent.opacity(0.16),
+        DS.Palette.accent.opacity(0.36)
+    ])
+    private static let decisionsBridgeGradient = Gradient(colors: [
+        DS.Palette.accent.opacity(0.42),
+        DS.Palette.accent.opacity(0.62)
+    ])
+    private static let decisionsEmphasizedGradient = Gradient(colors: [
+        DS.Palette.accent.opacity(0.50),
+        DS.Palette.accent.opacity(0.82)
+    ])
+    private static let researchNormalGradient = Gradient(colors: [
+        DS.Palette.synthetic.opacity(0.16),
+        DS.Palette.synthetic.opacity(0.36)
+    ])
+    private static let researchBridgeGradient = Gradient(colors: [
+        DS.Palette.synthetic.opacity(0.42),
+        DS.Palette.synthetic.opacity(0.62)
+    ])
+    private static let researchEmphasizedGradient = Gradient(colors: [
+        DS.Palette.synthetic.opacity(0.50),
+        DS.Palette.synthetic.opacity(0.82)
+    ])
+
+    static func shouldAnimateTimeline(
+        cruisingCapsuleIDs: Set<String>,
+        isSyncPulsing: Bool
+    ) -> Bool {
+        !cruisingCapsuleIDs.isEmpty || isSyncPulsing
+    }
+
     let capsules: [MemoryCapsule]
     let entries: [MemoryEntryItem]
     let pendingProposalsByCapsule: [String: Int]
@@ -730,8 +801,10 @@ struct MemoryNeuralGraphView: View {
     var onDeleteEntry: ((MemoryEntryItem) async -> Void)? = nil
     var onOpenTask: ((String) -> Void)? = nil
     var onCopyText: ((String, String) -> Void)? = nil
+    var onSearchMatchCountChanged: ((Int) -> Void)? = nil
 
     @State private var graph = MemoryNeuralGraphModel(nodes: [], edges: [], nodeIndexByID: [:], adjacency: [:])
+    @State private var cachedSearchMatchedIDs: Set<String> = []
     @State private var showRepos = true
     @State private var showTools = true
     @State private var showEntries = true
@@ -744,32 +817,35 @@ struct MemoryNeuralGraphView: View {
     @State private var magnifyBaseScale: CGFloat?
 
     @State private var hoveredNodeID: String?
+    @State private var lastHoverPoint = CGPoint(x: -9_999, y: -9_999)
     @State private var draggedNodeID: String?
     @State private var isDraggingActive = false
     @State private var lastEmptyTapDate: Date = .distantPast
     @State private var physicsActive = false
-    @State private var lastSyncPulseUntil: Date = .distantPast
+    @State private var isSyncPulsing = false
+    @State private var syncPulseResetTask: Task<Void, Never>?
     @State private var canvasSize: CGSize = CGSize(width: 900, height: 600)
     @State private var hasAutoFitted = false
 
-    private var topologySignature: String {
+    private var structuralTopologySignature: String {
         let capSig = capsules.map {
             "\($0.id):\($0.origin.rawValue):\($0.useCount):\($0.repos.count):\($0.memoryProjects.count):\($0.mcps.count):\($0.skillsAndRunbooks.count):\($0.repoFacts.filter(\.exists).count)"
         }.joined(separator: "|")
         let entrySig = entries.prefix(120).map { "\($0.id):\($0.project):\($0.bucket.rawValue)" }.joined(separator: ",")
+        return "\(capSig)#\(entrySig)#\(showRepos)#\(showTools)#\(showEntries)#\(showGlobal)"
+    }
+
+    private var liveStatusSignature: String {
         let propSig = pendingProposalsByCapsule.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ",")
         let cruiseSig = cruisingCapsuleIDs.sorted().joined(separator: ",")
-        return "\(capSig)#\(entrySig)#\(propSig)#\(cruiseSig)#\(showRepos)#\(showTools)#\(showEntries)#\(showGlobal)"
+        return "\(propSig)#\(cruiseSig)"
     }
 
     private var shouldAnimatePulse: Bool {
-        !cruisingCapsuleIDs.isEmpty
-            || pendingProposalsByCapsule.values.contains(where: { $0 > 0 })
-            || Date() < lastSyncPulseUntil
-    }
-
-    private var searchMatchedIDs: Set<String> {
-        graph.matchingNodeIDs(for: searchText)
+        Self.shouldAnimateTimeline(
+            cruisingCapsuleIDs: cruisingCapsuleIDs,
+            isSyncPulsing: isSyncPulsing
+        )
     }
 
     private var focusedNodeIDs: Set<String>? {
@@ -800,7 +876,7 @@ struct MemoryNeuralGraphView: View {
                             drawNodes(context: &context, size: canvasSize, time: timeline.date.timeIntervalSinceReferenceDate)
                         } symbols: {
                             ForEach(capsules) { cap in
-                                Image(systemName: validatedSymbol(cap.icon))
+                                Image(systemName: Self.validatedSymbol(cap.icon))
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(capsuleIconColor(for: cap))
                                     .tag("capsule-icon:\(cap.id)")
@@ -815,9 +891,19 @@ struct MemoryNeuralGraphView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let pt):
-                            hoveredNodeID = hitTestNode(at: pt, size: size)
+                            guard !isDraggingActive else { return }
+                            if hypot(pt.x - lastHoverPoint.x, pt.y - lastHoverPoint.y) >= 2.0 {
+                                lastHoverPoint = pt
+                                let hit = hitTestNode(at: pt, size: size)
+                                if hoveredNodeID != hit {
+                                    hoveredNodeID = hit
+                                }
+                            }
                         case .ended:
-                            hoveredNodeID = nil
+                            lastHoverPoint = CGPoint(x: -9_999, y: -9_999)
+                            if hoveredNodeID != nil {
+                                hoveredNodeID = nil
+                            }
                         }
                     }
                     .gesture(unifiedPointerGesture(in: size))
@@ -915,13 +1001,27 @@ struct MemoryNeuralGraphView: View {
                 hasAutoFitted = true
             }
         }
-        .onChange(of: topologySignature) {
+        .onDisappear {
+            syncPulseResetTask?.cancel()
+            syncPulseResetTask = nil
+            isSyncPulsing = false
+            physicsActive = false
+        }
+        .onChange(of: structuralTopologySignature) {
             rebuildGraph(preserveExistingPositions: true)
         }
-        .onChange(of: lastSyncDate) {
-            if lastSyncDate != nil {
-                lastSyncPulseUntil = Date().addingTimeInterval(5.0)
-            }
+        .onChange(of: liveStatusSignature) {
+            graph.updateLiveStatus(
+                pendingProposalsByCapsule: pendingProposalsByCapsule,
+                cruisingCapsuleIDs: cruisingCapsuleIDs
+            )
+        }
+        .onChange(of: searchText) {
+            refreshSearchMatches(in: graph)
+        }
+        .onChange(of: lastSyncDate) { oldValue, newValue in
+            guard oldValue != nil, let newValue, newValue != oldValue else { return }
+            triggerShortSyncPulse()
         }
         .task(id: physicsActive) {
             guard physicsActive else { return }
@@ -937,6 +1037,24 @@ struct MemoryNeuralGraphView: View {
     }
 
     // MARK: - Graph Lifecycle & Coordinate Transforms
+
+    private func triggerShortSyncPulse() {
+        syncPulseResetTask?.cancel()
+        isSyncPulsing = true
+        syncPulseResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard !Task.isCancelled else { return }
+            isSyncPulsing = false
+        }
+    }
+
+    private func refreshSearchMatches(in model: MemoryNeuralGraphModel) {
+        let matches = model.matchingNodeIDs(for: searchText)
+        if cachedSearchMatchedIDs != matches {
+            cachedSearchMatchedIDs = matches
+        }
+        onSearchMatchCountChanged?(matches.count)
+    }
 
     private func rebuildGraph(preserveExistingPositions: Bool) {
         let oldPositions = preserveExistingPositions
@@ -954,6 +1072,7 @@ struct MemoryNeuralGraphView: View {
             showGlobal: showGlobal,
             settleIterations: preserveExistingPositions ? 14 : 48
         )
+        var needsPhysicsWake = false
         if !oldPositions.isEmpty {
             for idx in built.nodes.indices {
                 let id = built.nodes[idx].id
@@ -963,11 +1082,19 @@ struct MemoryNeuralGraphView: View {
                     built.nodes[idx].isPinned = true
                 } else if let prev = oldPositions[id] {
                     built.nodes[idx].position = prev
+                } else {
+                    needsPhysicsWake = true
                 }
+            }
+            if oldPositions.count != built.nodes.count {
+                needsPhysicsWake = true
             }
         }
         graph = built
-        physicsActive = true
+        refreshSearchMatches(in: built)
+        if needsPhysicsWake {
+            physicsActive = true
+        }
     }
 
     private func screenPoint(for graphPoint: CGPoint, in size: CGSize) -> CGPoint {
@@ -1178,9 +1305,22 @@ struct MemoryNeuralGraphView: View {
         context.fill(path, with: .color(dotColor))
     }
 
+    private func synapticGradient(for target: NeuralGraphNode, isEmphasized: Bool, isBridge: Bool) -> Gradient {
+        let isResearch: Bool = {
+            if case .entry(let e) = target.kind { return e.bucket == .research }
+            return false
+        }()
+        if isResearch {
+            if isEmphasized { return Self.researchEmphasizedGradient }
+            return isBridge ? Self.researchBridgeGradient : Self.researchNormalGradient
+        }
+        if isEmphasized { return Self.decisionsEmphasizedGradient }
+        return isBridge ? Self.decisionsBridgeGradient : Self.decisionsNormalGradient
+    }
+
     private func drawEdges(context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
         let focus = focusedNodeIDs
-        let activeSearch = searchMatchedIDs
+        let activeSearch = cachedSearchMatchedIDs
         let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let selectedCenter = selection?.nodeID
         let hoveredCenter = hoveredNodeID
@@ -1241,13 +1381,7 @@ struct MemoryNeuralGraphView: View {
                     style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
                 )
             } else if edge.kind == .capsuleToEntry || edge.kind == .hubToEntry {
-                // Organic synaptic gradient: soft fade near capsule core, crisper near tip
-                let startAlpha = isEmphasizedEdge ? 0.50 : (edge.isBridge ? 0.42 : 0.16)
-                let endAlpha = isEmphasizedEdge ? 0.82 : (edge.isBridge ? 0.62 : 0.36)
-                let gradient = Gradient(colors: [
-                    strokeColor.opacity(startAlpha),
-                    strokeColor.opacity(endAlpha)
-                ])
+                let gradient = synapticGradient(for: target, isEmphasized: isEmphasizedEdge, isBridge: edge.isBridge)
                 context.stroke(
                     bezier,
                     with: .linearGradient(gradient, startPoint: p1, endPoint: p2),
@@ -1271,7 +1405,7 @@ struct MemoryNeuralGraphView: View {
             }
 
             // Subtle synaptic signal dot gliding along active cruise / sync edges
-            if pulseActive && !isDimmed && (source.isCruising || Date() < lastSyncPulseUntil) && edge.kind != .hubToCapsule {
+            if pulseActive && !isDimmed && (source.isCruising || isSyncPulsing) && edge.kind != .hubToCapsule {
                 let speed = source.isCruising ? 0.55 : 0.75
                 let phase = (time * speed + Double(edgeIdx) * 0.19).truncatingRemainder(dividingBy: 1.0)
                 let pt = quadBezierPoint(p1: p1, control: control, p2: p2, t: CGFloat(phase))
@@ -1283,29 +1417,20 @@ struct MemoryNeuralGraphView: View {
 
     private func drawNodes(context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
         let focus = focusedNodeIDs
-        let activeSearch = searchMatchedIDs
+        let activeSearch = cachedSearchMatchedIDs
         let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let selectedID = selection?.nodeID
 
-        // Draw micro-nodes first, then hubs/capsules on top
-        let ordered = graph.nodes.sorted { lhs, rhs in
-            let rank: (NeuralGraphNode) -> Int = { n in
-                switch n.kind {
-                case .entry: return 0
-                case .tool: return 1
-                case .repo: return 2
-                case .globalHub: return 3
-                case .capsule: return 4
-                }
-            }
-            return rank(lhs) < rank(rhs)
-        }
+        let drawIndices = graph.drawOrderIndices.count == graph.nodes.count
+            ? graph.drawOrderIndices
+            : Array(graph.nodes.indices)
 
         // Track label rects to prevent any overlapping text clutter
         var placedLabels: [CGRect] = []
 
         // First pass: draw all node shapes
-        for node in ordered {
+        for idx in drawIndices {
+            let node = graph.nodes[idx]
             let pt = screenPoint(for: node.position, in: size)
             let r = visualRadius(for: node)
             let isSelected = (node.id == selectedID)
@@ -1375,21 +1500,26 @@ struct MemoryNeuralGraphView: View {
 
         // Second pass: semantic zoom (LOD) labels with collision avoidance
         // Priority: hovered/selected > capsules > repos > tools (>115%) > entries (>195%)
-        let labelOrder = graph.nodes.sorted { lhs, rhs in
-            let prio: (NeuralGraphNode) -> Int = { n in
-                if n.id == hoveredNodeID || n.id == selectedID { return 0 }
-                switch n.kind {
-                case .capsule: return 1
-                case .globalHub: return 2
-                case .repo: return 3
-                case .tool: return 4
-                case .entry: return 5
-                }
+        let baseLabelIndices = graph.baseLabelOrderIndices.count == graph.nodes.count
+            ? graph.baseLabelOrderIndices
+            : Array(graph.nodes.indices)
+        var prioritizedLabelIndices: [Int] = []
+        prioritizedLabelIndices.reserveCapacity(baseLabelIndices.count)
+        for idx in baseLabelIndices {
+            let id = graph.nodes[idx].id
+            if id == hoveredNodeID || id == selectedID {
+                prioritizedLabelIndices.append(idx)
             }
-            return prio(lhs) < prio(rhs)
+        }
+        for idx in baseLabelIndices {
+            let id = graph.nodes[idx].id
+            if id != hoveredNodeID && id != selectedID {
+                prioritizedLabelIndices.append(idx)
+            }
         }
 
-        for node in labelOrder {
+        for idx in prioritizedLabelIndices {
+            let node = graph.nodes[idx]
             let isPriority = (node.id == hoveredNodeID || node.id == selectedID || activeSearch.contains(node.id))
             let pt = screenPoint(for: node.position, in: size)
             let r = visualRadius(for: node)
@@ -1501,16 +1631,20 @@ struct MemoryNeuralGraphView: View {
         let accent = capsuleAccentColor(for: capsule)
         let drawR = isHovered ? r * 1.09 : r
 
-        // Concentric pulse ripples when cruising or holding pending cruise proposals
-        if node.isCruising || node.pendingProposalCount > 0 {
-            let period = node.isCruising ? 1.8 : 2.8
+        // Concentric pulse ripples while actively cruising; static ambient ring when holding pending proposals
+        if node.isCruising {
+            let period = 1.8
             for ringIdx in 0..<2 {
                 let p = ((time / period) + Double(ringIdx) * 0.5).truncatingRemainder(dividingBy: 1.0)
                 let ringR = drawR + CGFloat(p) * 24.0
-                let ringAlpha = (1.0 - p) * (node.isCruising ? 0.40 : 0.24)
+                let ringAlpha = (1.0 - p) * 0.40
                 let ringRect = CGRect(x: pt.x - ringR, y: pt.y - ringR, width: ringR * 2, height: ringR * 2)
                 context.stroke(Path(ellipseIn: ringRect), with: .color(accent.opacity(ringAlpha)), lineWidth: 1.2)
             }
+        } else if node.pendingProposalCount > 0 {
+            let ringR = drawR + 8.5
+            let ringRect = CGRect(x: pt.x - ringR, y: pt.y - ringR, width: ringR * 2, height: ringR * 2)
+            context.stroke(Path(ellipseIn: ringRect), with: .color(accent.opacity(0.24)), lineWidth: 1.1)
         }
 
         // Soft breathing halo scaled by useCount
@@ -1712,13 +1846,20 @@ struct MemoryNeuralGraphView: View {
         capsuleAccentColor(for: cap)
     }
 
-    private func validatedSymbol(_ raw: String) -> String {
+    @MainActor
+    private static func validatedSymbol(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              NSImage(systemSymbolName: trimmed, accessibilityDescription: nil) != nil else {
-            return "sparkles"
+        if let cached = validatedSymbolCache[trimmed] {
+            return cached
         }
-        return trimmed
+        let resolved: String
+        if !trimmed.isEmpty, NSImage(systemSymbolName: trimmed, accessibilityDescription: nil) != nil {
+            resolved = trimmed
+        } else {
+            resolved = "sparkles"
+        }
+        validatedSymbolCache[trimmed] = resolved
+        return resolved
     }
 
     // MARK: - Floating Control Pills

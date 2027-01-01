@@ -108,6 +108,15 @@ struct MonitorRootView: View {
                     }
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .loopSelectWorkspaceTabIndex)) { note in
+                guard let shortcutIndex = note.userInfo?["index"] as? Int else { return }
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                tx.animation = nil
+                withTransaction(tx) {
+                    workspace.selectTabByShortcutIndex(shortcutIndex)
+                }
+            }
             .onChange(of: proxy.size.width) { workspace.updateWindowWidth($0) }
             .onChange(of: store.selectedRef) { _ in workspace.followSelection(store: store) }
             .onChange(of: workspace.activeTabHasWebPreview) { _, hasPreview in
@@ -336,19 +345,14 @@ struct MonitorRootView: View {
 
     @ViewBuilder
     private var popoverOverlay: some View {
-        if let popover = listPopover {
+        if listPopover == .options {
             ZStack(alignment: .topLeading) {
                 Color.clear.contentShape(Rectangle())
                     .onTapGesture { listPopover = nil }
-                Group {
-                    switch popover {
-                    case .archive: LocalArchiveView(store: store)
-                    case .options: FilterPopover(store: store)
-                    }
-                }
-                .loopPopoverGlassSurface(cornerRadius: DS.Glass.cornerRadius)
-                .padding(.leading, popover == .archive ? 12 : 96)
-                .padding(.top, DS.Metric.contentHeaderHeight)
+                FilterPopover(store: store)
+                    .loopPopoverGlassSurface(cornerRadius: DS.Glass.cornerRadius)
+                    .padding(.leading, 96)
+                    .padding(.top, DS.Metric.contentHeaderHeight)
             }
             .ignoresSafeArea()
             .background {
@@ -453,48 +457,6 @@ private struct AppUpdatePill: View {
 
 // MARK: - Chrome pieces
 
-struct ConnectivityStrip: View {
-    @ObservedObject var store: MonitorStore
-    let note: String
-
-    private var color: Color {
-        switch store.connection7 {
-        case .connected: return DS.Palette.success
-        case .degraded: return DS.Palette.stale
-        case .offline: return DS.Palette.error
-        }
-    }
-
-    private var glyph: StatusGlyph {
-        store.connection7 == .offline ? .squareCross : .triangle
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            StatusGlyphView(glyph: glyph, color: color, size: 11)
-            Text(note)
-                .interfaceFont(size: 11.5, weight: .semibold)
-                .foregroundStyle(DS.Palette.textPrimary)
-            if let detail = store.connectivityDetail {
-                Text(detail)
-                    .interfaceFont(size: 11.5)
-                    .foregroundStyle(DS.Palette.textSecondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            if let tail = store.connectivityTail {
-                Text(tail)
-                    .font(DS.Font.mono(10))
-                    .foregroundStyle(DS.Palette.textTertiary)
-            }
-        }
-        .padding(.horizontal, 16)
-        .frame(height: DS.Metric.connectivityStripHeight)
-        .background(color.opacity(0.08))
-        .overlay(alignment: .bottom) { Rectangle().fill(color.opacity(0.25)).frame(height: 1) }
-    }
-}
-
 /// Selectively rounded corners (macOS 13 has no `UnevenRoundedRectangle`).
 struct PanelShape: InsettableShape {
     enum Corner { case topLeft, topRight, bottomLeft, bottomRight }
@@ -569,4 +531,8 @@ enum SettingsOpener {
         NSApp.activate(ignoringOtherApps: true)
         inlineHandler?(section)
     }
+}
+
+extension Notification.Name {
+    static let loopSelectWorkspaceTabIndex = Notification.Name("com.pvxlabs.loop.selectWorkspaceTabIndex")
 }

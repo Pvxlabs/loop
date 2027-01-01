@@ -97,6 +97,7 @@ struct MemoryEntryItem: Identifiable, Equatable, Hashable, Sendable {
     let timestamp: String
     let updatedAt: String
     let host: String
+    let lowercasedHost: String
     let project: String
     let bucket: MemoryBucket
     let taskRef: String?
@@ -112,6 +113,12 @@ struct MemoryEntryItem: Identifiable, Equatable, Hashable, Sendable {
     let expansions: Int
     let invalidatedAt: String?
     let supersededBy: String?
+    let effectiveUpdatedAt: String
+    let createdDate: Date?
+    let effectiveDate: Date?
+    let isInvalidated: Bool
+    let isFalsified: Bool
+    let searchHaystack: String
 
     init(
         id: String,
@@ -138,6 +145,8 @@ struct MemoryEntryItem: Identifiable, Equatable, Hashable, Sendable {
         self.timestamp = timestamp
         self.updatedAt = updatedAt
         self.host = host
+        let lowerHost = host.lowercased()
+        self.lowercasedHost = lowerHost
         self.project = project
         self.bucket = bucket
         self.taskRef = taskRef
@@ -153,20 +162,30 @@ struct MemoryEntryItem: Identifiable, Equatable, Hashable, Sendable {
         self.expansions = expansions
         self.invalidatedAt = invalidatedAt
         self.supersededBy = supersededBy
-    }
 
-    var isInvalidated: Bool {
+        let trimmedUpdated = updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedUpdated = trimmedUpdated.isEmpty ? timestamp : trimmedUpdated
+        self.effectiveUpdatedAt = resolvedUpdated
+        let parsedCreated = TimestampParser.date(from: timestamp)
+        self.createdDate = parsedCreated
+        self.effectiveDate = (resolvedUpdated == timestamp ? parsedCreated : TimestampParser.date(from: resolvedUpdated)) ?? parsedCreated
+
         let hasInv = !(invalidatedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasSup = !(supersededBy?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return hasInv || hasSup
+        self.isInvalidated = hasInv || hasSup
+        self.isFalsified = text.range(of: "[FALSIFIED]", options: [.caseInsensitive]) != nil
+
+        var hay = text
+        if let summary, !summary.isEmpty { hay += " " + summary }
+        if !paths.isEmpty { hay += " " + paths.joined(separator: " ") }
+        if let supersededBy, !supersededBy.isEmpty { hay += " " + supersededBy }
+        hay += " " + project + " " + lowerHost + " " + bucket.rawValue + " " + id
+        if let taskRef, !taskRef.isEmpty { hay += " " + taskRef }
+        self.searchHaystack = hay.lowercased()
     }
 
     var isActive: Bool {
         !deleted && !isArchived && !isInvalidated
-    }
-
-    var isFalsified: Bool {
-        text.uppercased().contains("[FALSIFIED]")
     }
 
     var effectiveSummary: String {
@@ -187,19 +206,6 @@ struct MemoryEntryItem: Identifiable, Equatable, Hashable, Sendable {
         guard let first = paths.first, !first.isEmpty else { return nil }
         if paths.count == 1 { return first }
         return "\(first) +\(paths.count - 1)"
-    }
-
-    var effectiveUpdatedAt: String {
-        let trimmed = updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? timestamp : trimmed
-    }
-
-    var createdDate: Date? {
-        TimestampParser.date(from: timestamp)
-    }
-
-    var effectiveDate: Date? {
-        TimestampParser.date(from: effectiveUpdatedAt) ?? createdDate
     }
 
     var shortDay: String {
@@ -499,8 +505,8 @@ enum MemoryMarkdownCodec {
     static let defaultGlobalIronRulesChars = 1000
     static let defaultV2IndexMaxChars = 900
     static let defaultV2InlineSkillsMaxChars = 460
-    static let maxActiveEntriesPerFile = 160
-    static let maxV2IndexItems = 12
+    static let maxActiveEntriesPerFile = 64
+    static let maxV2IndexItems = 8
     static let promptHeader = "[Loop Shared Memory — cross-host decisions & research]"
     static let v2IndexHeader = "[Loop Memory Index — progressive disclosure]"
     static let globalIronRulesHeader = "[Loop Global Iron Rules — cross-project constraints]"
@@ -1010,10 +1016,11 @@ enum MemoryMarkdownCodec {
         return entries
     }
 
-    static func scanEntries(root: URL) -> [MemoryEntryItem] {
+    static func scanEntries(root: URL, includeArchived: Bool = false) -> [MemoryEntryItem] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: root.path) else { return [] }
         let resolvedRoot = root.resolvingSymlinksInPath()
+        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
 
         guard let enumerator = fm.enumerator(
             at: resolvedRoot,
@@ -1025,20 +1032,29 @@ enum MemoryMarkdownCodec {
 
         var byKey: [String: MemoryEntryItem] = [:]
         for case let fileURL as URL in enumerator {
-            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+            if !includeArchived,
+               values?.isDirectory == true,
+               fileURL.lastPathComponent.caseInsensitiveCompare("archive") == .orderedSame {
+                enumerator.skipDescendants()
+                continue
+            }
             guard values?.isRegularFile == true, fileURL.pathExtension.lowercased() == "md" else {
                 continue
             }
             let filePath = fileURL.resolvingSymlinksInPath().path
-            let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
             guard filePath.hasPrefix(rootPrefix) else { continue }
             let rel = String(filePath.dropFirst(rootPrefix.count)).replacingOccurrences(of: "\\", with: "/")
-            guard isSafeRelativeMarkdownPath(rel),
-                  let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            guard isSafeRelativeMarkdownPath(rel) else { continue }
+
+            let info = inferProjectAndBucket(fromRelativePath: rel)
+            if !includeArchived && info.isArchived {
+                continue
+            }
+            guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
                 continue
             }
 
-            let info = inferProjectAndBucket(fromRelativePath: rel)
             let parsed = parseMarkdownDocument(
                 raw,
                 project: info.project,
@@ -1401,6 +1417,113 @@ enum MemoryInstructionMountService {
 
 // MARK: - Memory Store
 
+private struct MemoryDiskSnapshot: Sendable {
+    let entries: [MemoryEntryItem]
+    let activeEntries: [MemoryEntryItem]
+    let totalActiveCount: Int
+    let globalActiveCount: Int
+    let invalidatedEntriesCount: Int
+    let projectsWithActiveCounts: [(name: String, count: Int)]
+    let availableProjects: [String]
+    let meshNodeStatuses: [MeshNodeStatus]
+    let mountItems: [InstructionMountItem]
+    let promptPreview: MemoryPromptPreview
+
+    static func emptyMeshNodeStatuses(localNodeLabel: String) -> [MeshNodeStatus] {
+        ["p620", "imac", "air"].map { node in
+            MeshNodeStatus(
+                node: node,
+                isLocal: localNodeLabel == node,
+                isHub: node == "p620",
+                entryCount: 0,
+                lastActivityDate: nil
+            )
+        }
+    }
+
+    static func load(
+        root: URL,
+        homeDirectory: URL,
+        localNodeLabel: String,
+        scope: MemoryScope,
+        query: String
+    ) -> MemoryDiskSnapshot {
+        let mounts = MemoryInstructionMountService.checkMounts(homeDirectory: homeDirectory)
+        let scanned = MemoryMarkdownCodec.scanEntries(root: root, includeArchived: false)
+        let preview = MemoryMarkdownCodec.renderPromptPreview(
+            entries: scanned,
+            scope: scope,
+            query: query
+        )
+
+        var active: [MemoryEntryItem] = []
+        active.reserveCapacity(scanned.count)
+        var globalCount = 0
+        var invalidatedCount = 0
+        var projectCounts: [String: Int] = [:]
+        var allProjectNames = Set<String>()
+        var nodeCounts: [String: Int] = ["p620": 0, "imac": 0, "air": 0]
+        var nodeLatestDate: [String: Date] = [:]
+
+        for entry in scanned {
+            if entry.project != "global" {
+                allProjectNames.insert(entry.project)
+            }
+            if !entry.deleted && !entry.isArchived {
+                if entry.isInvalidated {
+                    invalidatedCount += 1
+                } else {
+                    active.append(entry)
+                    if entry.project == "global" {
+                        globalCount += 1
+                    } else {
+                        projectCounts[entry.project, default: 0] += 1
+                    }
+                    let node = entry.lowercasedHost
+                    if nodeCounts[node] != nil {
+                        nodeCounts[node, default: 0] += 1
+                        if let dt = entry.effectiveDate {
+                            if let prev = nodeLatestDate[node] {
+                                if dt > prev { nodeLatestDate[node] = dt }
+                            } else {
+                                nodeLatestDate[node] = dt
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sortedProjectCounts = projectCounts
+            .map { (name: $0.key, count: $0.value) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let sortedAvailableProjects = allProjectNames
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let meshStatuses = ["p620", "imac", "air"].map { node in
+            MeshNodeStatus(
+                node: node,
+                isLocal: localNodeLabel == node,
+                isHub: node == "p620",
+                entryCount: nodeCounts[node] ?? 0,
+                lastActivityDate: nodeLatestDate[node]
+            )
+        }
+
+        return MemoryDiskSnapshot(
+            entries: scanned,
+            activeEntries: active,
+            totalActiveCount: active.count,
+            globalActiveCount: globalCount,
+            invalidatedEntriesCount: invalidatedCount,
+            projectsWithActiveCounts: sortedProjectCounts,
+            availableProjects: sortedAvailableProjects,
+            meshNodeStatuses: meshStatuses,
+            mountItems: mounts,
+            promptPreview: preview
+        )
+    }
+}
+
 @MainActor
 final class MemoryStore: ObservableObject {
     typealias ProcessRunner = @Sendable (_ executable: String, _ arguments: [String], _ stdinData: Data?) -> (status: Int32, stdout: String, stderr: String)
@@ -1408,6 +1531,7 @@ final class MemoryStore: ObservableObject {
     static let shared = MemoryStore()
 
     @Published private(set) var entries: [MemoryEntryItem] = []
+    @Published private(set) var entriesRevision: UInt64 = 0
     @Published private(set) var promptPreview: MemoryPromptPreview?
     @Published private(set) var lastSyncReport: MemorySyncReport?
     @Published private(set) var lastSyncDate: Date?
@@ -1424,6 +1548,14 @@ final class MemoryStore: ObservableObject {
     @Published private(set) var localNodeLabel: String
     @Published private(set) var pendingUndoEntry: MemoryEntryItem?
 
+    private(set) var activeEntries: [MemoryEntryItem] = []
+    private(set) var invalidatedEntriesCount: Int = 0
+    private(set) var totalActiveCount: Int = 0
+    private(set) var globalActiveCount: Int = 0
+    private(set) var projectsWithActiveCounts: [(name: String, count: Int)] = []
+    private(set) var availableProjects: [String] = []
+    private(set) var meshNodeStatuses: [MeshNodeStatus] = []
+
     private let customMemoryRootURL: URL?
     private let mountHomeDirectory: URL
     private let localBinaryResolver: @MainActor () -> String?
@@ -1432,6 +1564,8 @@ final class MemoryStore: ObservableObject {
     private var activeScope: MemoryScope = .all
     private var activeQuery: String = ""
     private var pollTask: Task<Void, Never>?
+    private var reloadTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
     private var undoClearTask: Task<Void, Never>?
 
     init(
@@ -1442,16 +1576,14 @@ final class MemoryStore: ObservableObject {
         processRunner: @escaping ProcessRunner = { DispatchClient.runProcess(executable: $0, arguments: $1, stdinData: $2) }
     ) {
         let resolvedBinaryFn = localBinaryResolver ?? { Self.resolveLocalSupervisorBinary() }
+        let detectedLabel = localNodeLabel ?? MemoryNodeIdentity.detectLocalNodeLabel()
         self.customMemoryRootURL = memoryRoot
         self.mountHomeDirectory = homeDirectory
         self.localBinaryResolver = resolvedBinaryFn
         self.processRunner = processRunner
-        self.localNodeLabel = localNodeLabel ?? MemoryNodeIdentity.detectLocalNodeLabel()
+        self.localNodeLabel = detectedLabel
         self.localBinaryPath = resolvedBinaryFn()
-        self.mountItems = MemoryInstructionMountService.checkMounts(homeDirectory: homeDirectory)
-        let scanned = MemoryMarkdownCodec.scanEntries(root: memoryRoot ?? MemoryMarkdownCodec.defaultMemoryRoot())
-        self.entries = scanned
-        self.promptPreview = MemoryMarkdownCodec.renderPromptPreview(entries: scanned, scope: .all, query: "")
+        self.meshNodeStatuses = MemoryDiskSnapshot.emptyMeshNodeStatuses(localNodeLabel: detectedLabel)
     }
 
     var memoryRootURL: URL {
@@ -1470,53 +1602,35 @@ final class MemoryStore: ObservableObject {
         !mountItems.isEmpty && mountItems.allSatisfy { $0.state == .mounted }
     }
 
-    var activeEntries: [MemoryEntryItem] {
-        entries.filter { $0.isActive }
-    }
-
-    var invalidatedEntriesCount: Int {
-        entries.filter { !$0.deleted && !$0.isArchived && $0.isInvalidated }.count
-    }
-
-    var totalActiveCount: Int {
-        activeEntries.count
-    }
-
-    var globalActiveCount: Int {
-        activeEntries.filter { $0.project == "global" }.count
-    }
-
-    var projectsWithActiveCounts: [(name: String, count: Int)] {
-        var counts: [String: Int] = [:]
-        for entry in activeEntries where entry.project != "global" {
-            counts[entry.project, default: 0] += 1
+    private func applyDiskSnapshot(_ snapshot: MemoryDiskSnapshot) {
+        activeEntries = snapshot.activeEntries
+        invalidatedEntriesCount = snapshot.invalidatedEntriesCount
+        totalActiveCount = snapshot.totalActiveCount
+        globalActiveCount = snapshot.globalActiveCount
+        projectsWithActiveCounts = snapshot.projectsWithActiveCounts
+        availableProjects = snapshot.availableProjects
+        meshNodeStatuses = snapshot.meshNodeStatuses
+        mountItems = snapshot.mountItems
+        if entries != snapshot.entries {
+            entries = snapshot.entries
+            entriesRevision &+= 1
         }
-        return counts
-            .map { (name: $0.key, count: $0.value) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        promptPreview = snapshot.promptPreview
     }
 
-    var availableProjects: [String] {
-        var names = Set<String>()
-        for entry in entries where entry.project != "global" {
-            names.insert(entry.project)
-        }
-        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-
-    var meshNodeStatuses: [MeshNodeStatus] {
-        let active = activeEntries
-        return ["p620", "imac", "air"].map { node in
-            let nodeEntries = active.filter { $0.host.lowercased() == node }
-            let latestDate = nodeEntries.compactMap(\.effectiveDate).max()
-            return MeshNodeStatus(
-                node: node,
-                isLocal: localNodeLabel == node,
-                isHub: node == "p620",
-                entryCount: nodeEntries.count,
-                lastActivityDate: latestDate
+    private func loadDiskSnapshotOffMain(scope: MemoryScope, query: String) async -> MemoryDiskSnapshot {
+        let root = memoryRootURL
+        let home = mountHomeDirectory
+        let nodeLabel = localNodeLabel
+        return await Task.detached(priority: .userInitiated) {
+            MemoryDiskSnapshot.load(
+                root: root,
+                homeDirectory: home,
+                localNodeLabel: nodeLabel,
+                scope: scope,
+                query: query
             )
-        }
+        }.value
     }
 
     // MARK: - Lifecycle & Polling
@@ -1525,9 +1639,10 @@ final class MemoryStore: ObservableObject {
         stopPolling()
         activeScope = scope
         activeQuery = query
-        reloadFromDisk(scope: scope, query: query)
         pollTask = Task { [weak self] in
             guard let self else { return }
+            await self.reloadFromDiskAsync(scope: scope, query: query)
+            if Task.isCancelled { return }
             await self.syncNow(sshAlias: sshAlias, scope: self.activeScope, query: self.activeQuery)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
@@ -1540,6 +1655,10 @@ final class MemoryStore: ObservableObject {
     func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+        reloadTask?.cancel()
+        reloadTask = nil
+        previewTask?.cancel()
+        previewTask = nil
     }
 
     func reloadFromDisk(scope: MemoryScope? = nil, query: String? = nil) {
@@ -1547,20 +1666,22 @@ final class MemoryStore: ObservableObject {
         let resolvedQuery = query ?? activeQuery
         activeScope = resolvedScope
         activeQuery = resolvedQuery
+        reloadTask?.cancel()
+        reloadTask = Task { [weak self] in
+            await self?.reloadFromDiskAsync(scope: resolvedScope, query: resolvedQuery)
+        }
+    }
+
+    func reloadFromDiskAsync(scope: MemoryScope? = nil, query: String? = nil) async {
+        let resolvedScope = scope ?? activeScope
+        let resolvedQuery = query ?? activeQuery
+        activeScope = resolvedScope
+        activeQuery = resolvedQuery
 
         let bin = localBinaryResolver()
-        let mounts = MemoryInstructionMountService.checkMounts(homeDirectory: mountHomeDirectory)
-        let scanned = MemoryMarkdownCodec.scanEntries(root: memoryRootURL)
-        let preview = MemoryMarkdownCodec.renderPromptPreview(
-            entries: scanned,
-            scope: resolvedScope,
-            query: resolvedQuery
-        )
-
+        let snapshot = await loadDiskSnapshotOffMain(scope: resolvedScope, query: resolvedQuery)
         localBinaryPath = bin
-        mountItems = mounts
-        entries = scanned
-        promptPreview = preview
+        applyDiskSnapshot(snapshot)
     }
 
     func repairInstructionMounts() {
@@ -1615,38 +1736,22 @@ final class MemoryStore: ObservableObject {
                 report = try await syncViaMergeStdin(sshAlias: peer)
             }
 
-            let mounts = MemoryInstructionMountService.checkMounts(homeDirectory: mountHomeDirectory)
-            let scanned = MemoryMarkdownCodec.scanEntries(root: memoryRootURL)
-            let preview = MemoryMarkdownCodec.renderPromptPreview(
-                entries: scanned,
-                scope: activeScope,
-                query: activeQuery
-            )
+            let snapshot = await loadDiskSnapshotOffMain(scope: activeScope, query: activeQuery)
 
             // Apply all published state atomically after completion to prevent layout flicker.
             localBinaryPath = bin
             usingSSHRelayFallback = usedFallback
-            mountItems = mounts
-            entries = scanned
-            promptPreview = preview
+            applyDiskSnapshot(snapshot)
             if let report {
                 lastSyncReport = report
             }
             lastSyncDate = Date()
             errorMessage = nil
         } catch {
-            let mounts = MemoryInstructionMountService.checkMounts(homeDirectory: mountHomeDirectory)
-            let scanned = MemoryMarkdownCodec.scanEntries(root: memoryRootURL)
-            let preview = MemoryMarkdownCodec.renderPromptPreview(
-                entries: scanned,
-                scope: activeScope,
-                query: activeQuery
-            )
+            let snapshot = await loadDiskSnapshotOffMain(scope: activeScope, query: activeQuery)
 
             localBinaryPath = bin
-            mountItems = mounts
-            entries = scanned
-            promptPreview = preview
+            applyDiskSnapshot(snapshot)
             if !silent || lastSyncDate == nil {
                 errorMessage = error.localizedDescription
             }
@@ -1656,11 +1761,19 @@ final class MemoryStore: ObservableObject {
     func refreshPromptPreview(scope: MemoryScope, query: String) {
         activeScope = scope
         activeQuery = query
-        promptPreview = MemoryMarkdownCodec.renderPromptPreview(
-            entries: entries,
-            scope: scope,
-            query: query
-        )
+        let snapshotEntries = entries
+        previewTask?.cancel()
+        previewTask = Task { [weak self] in
+            let preview = await Task.detached(priority: .userInitiated) {
+                MemoryMarkdownCodec.renderPromptPreview(
+                    entries: snapshotEntries,
+                    scope: scope,
+                    query: query
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.promptPreview = preview
+        }
     }
 
     // MARK: - Mutations (Local Binary or Air SSH Hub Fallback)
@@ -1698,7 +1811,7 @@ final class MemoryStore: ObservableObject {
                 remoteArgs: remoteArgs,
                 sshAlias: peer
             )
-            applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
+            await applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -1733,7 +1846,7 @@ final class MemoryStore: ObservableObject {
                 remoteArgs: remoteArgs,
                 sshAlias: peer
             )
-            applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
+            await applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -1765,7 +1878,7 @@ final class MemoryStore: ObservableObject {
                 sshAlias: peer
             )
             scheduleUndoBanner(for: entry)
-            applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
+            await applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -1798,7 +1911,7 @@ final class MemoryStore: ObservableObject {
                 remoteArgs: remoteArgs,
                 sshAlias: peer
             )
-            applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
+            await applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -1832,7 +1945,7 @@ final class MemoryStore: ObservableObject {
             if pendingUndoEntry?.id == entry.id {
                 dismissUndoBanner()
             }
-            applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
+            await applyMutationSuccess(outcome: outcome, scope: activeScope, query: query)
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -1906,7 +2019,7 @@ final class MemoryStore: ObservableObject {
                 }
             }
 
-            applyMutationSuccess(
+            await applyMutationSuccess(
                 outcome: MutationExecutionOutcome(
                     syncReport: syncReport,
                     usedSSHFallback: usedFallback,
@@ -1970,16 +2083,19 @@ final class MemoryStore: ObservableObject {
             if !trimmedInput.isEmpty {
                 localArgs.append(contentsOf: ["--text", trimmedInput])
             }
-            // For remote SSH fallback, inline local file text so P620 does not need Air's local path.
-            var combinedRemote = trimmedInput
-            for fileURL in fileURLs.prefix(3) {
-                if let raw = try? String(contentsOf: fileURL, encoding: .utf8) {
-                    let snippet = String(raw.prefix(6000))
-                    let header = "\n[File: \(fileURL.lastPathComponent)]\n"
-                    combinedRemote += header + snippet
+            // For remote SSH fallback, inline local file text off the main thread so P620 does not need Air's local path.
+            let urlsToRead = Array(fileURLs.prefix(3))
+            let remoteText = await Task.detached(priority: .userInitiated) {
+                var combined = trimmedInput
+                for fileURL in urlsToRead {
+                    if let raw = try? String(contentsOf: fileURL, encoding: .utf8) {
+                        let snippet = String(raw.prefix(6000))
+                        let header = "\n[File: \(fileURL.lastPathComponent)]\n"
+                        combined += header + snippet
+                    }
                 }
-            }
-            let remoteText = combinedRemote.trimmingCharacters(in: .whitespacesAndNewlines)
+                return combined.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.value
             if !remoteText.isEmpty {
                 remoteArgs.append(contentsOf: ["--text", remoteText])
             } else {
@@ -2033,7 +2149,7 @@ final class MemoryStore: ObservableObject {
                 if syncReport == nil { syncReport = envelope.synced }
             }
 
-            applyMutationSuccess(
+            await applyMutationSuccess(
                 outcome: MutationExecutionOutcome(
                     syncReport: syncReport,
                     usedSSHFallback: usedFallback,
@@ -2077,7 +2193,7 @@ final class MemoryStore: ObservableObject {
                 remoteArgs: remoteArgs,
                 sshAlias: peer
             )
-            applyMutationSuccess(outcome: outcome, scope: activeScope, query: activeQuery)
+            await applyMutationSuccess(outcome: outcome, scope: activeScope, query: activeQuery)
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -2136,20 +2252,12 @@ final class MemoryStore: ObservableObject {
         outcome: MutationExecutionOutcome,
         scope: MemoryScope,
         query: String
-    ) {
-        let mounts = MemoryInstructionMountService.checkMounts(homeDirectory: mountHomeDirectory)
-        let scanned = MemoryMarkdownCodec.scanEntries(root: memoryRootURL)
-        let preview = MemoryMarkdownCodec.renderPromptPreview(
-            entries: scanned,
-            scope: scope,
-            query: query
-        )
+    ) async {
+        let snapshot = await loadDiskSnapshotOffMain(scope: scope, query: query)
 
         localBinaryPath = outcome.resolvedBinary
         usingSSHRelayFallback = outcome.usedSSHFallback
-        mountItems = mounts
-        entries = scanned
-        promptPreview = preview
+        applyDiskSnapshot(snapshot)
         if let report = outcome.syncReport {
             lastSyncReport = report
         }
@@ -2185,23 +2293,27 @@ final class MemoryStore: ObservableObject {
 
     private func syncViaMergeStdin(sshAlias: String) async throws -> MemorySyncReport {
         let root = memoryRootURL
-        let localSnapshot = MemoryMarkdownCodec.collectLocalMarkdownMap(root: root)
-        let payload = try JSONEncoder().encode(localSnapshot)
+        let payload = try await Task.detached(priority: .userInitiated) {
+            let localSnapshot = MemoryMarkdownCodec.collectLocalMarkdownMap(root: root)
+            return try JSONEncoder().encode(localSnapshot)
+        }.value
         let stdout = try await runRemoteSupervisor(["memory-merge-stdin"], sshAlias: sshAlias, stdinData: payload)
         guard let data = stdout.data(using: .utf8) else {
             throw MemoryStoreError.invalidResponse("memory-merge-stdin 返回空输出")
         }
-        let mergedMap = try JSONDecoder().decode([String: String].self, from: data)
-        try MemoryMarkdownCodec.writeLocalMarkdownMap(mergedMap, root: root)
-        let activeCount = MemoryMarkdownCodec.scanEntries(root: root)
-            .filter { !$0.deleted && !$0.isArchived }
-            .count
-        return MemorySyncReport(
-            peer: sshAlias,
-            filesMerged: mergedMap.count,
-            entriesTotal: activeCount,
-            pushedToPeer: true
-        )
+        return try await Task.detached(priority: .userInitiated) {
+            let mergedMap = try JSONDecoder().decode([String: String].self, from: data)
+            try MemoryMarkdownCodec.writeLocalMarkdownMap(mergedMap, root: root)
+            let activeCount = MemoryMarkdownCodec.scanEntries(root: root, includeArchived: false)
+                .filter { !$0.deleted && !$0.isArchived }
+                .count
+            return MemorySyncReport(
+                peer: sshAlias,
+                filesMerged: mergedMap.count,
+                entriesTotal: activeCount,
+                pushedToPeer: true
+            )
+        }.value
     }
 
     static func isUnknownSubcommandError(stderr: String, stdout: String = "") -> Bool {

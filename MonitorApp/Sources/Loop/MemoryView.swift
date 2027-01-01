@@ -26,18 +26,54 @@ enum MemoryCanvasMode: String, CaseIterable, Identifiable, Sendable {
 /// - Deterministic `VStack` inside `ScrollView` (never variable-height `LazyVStack`) per `794d20f`.
 /// - Isolated `TimelineView` inside the mesh status capsule so relative timestamps tick without
 ///   forcing full list recomputation.
+@MainActor
+private final class MemoryFilterMemoCache {
+    struct ListKey: Equatable {
+        let revision: UInt64
+        let scope: MemoryScope
+        let bucket: MemoryBucketFilter
+        let last24hOnly: Bool
+        let showInvalidated: Bool
+        let node: MemoryNodeFilter
+        let query: String
+        let timeBucket: Int
+    }
+
+    struct GraphKey: Equatable {
+        let revision: UInt64
+        let bucket: MemoryBucketFilter
+        let last24hOnly: Bool
+        let node: MemoryNodeFilter
+        let timeBucket: Int
+    }
+
+    var listKey: ListKey?
+    var listEntries: [MemoryEntryItem] = []
+    var graphKey: GraphKey?
+    var graphEntries: [MemoryEntryItem] = []
+}
+
 struct MemoryView: View {
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
+    @ObservedObject private var domainStore: CapsuleCruiseStore
     @ObservedObject var workspace: WorkspaceStore
     @EnvironmentObject private var dispatch: DispatchStore
     @ObservedObject private var memoryStore = MemoryStore.shared
 
+    init(store: MonitorStore, workspace: WorkspaceStore) {
+        self.store = store
+        _domainStore = ObservedObject(wrappedValue: store.domainStore)
+        _workspace = ObservedObject(wrappedValue: workspace)
+    }
+
+    @State private var filterCache = MemoryFilterMemoCache()
     @State private var selectedScope: MemoryScope = .all
     @State private var bucketFilter: MemoryBucketFilter = .all
     @State private var last24hOnly = false
     @State private var showInvalidated = false
     @State private var nodeFilter: MemoryNodeFilter = .all
     @State private var searchText = ""
+    @State private var graphSearchMatchCount = 0
     @State private var canvasMode: MemoryCanvasMode = .graph
     @State private var graphSelection: MemoryGraphSelection?
     @State private var previewCapsuleID: String?
@@ -57,6 +93,8 @@ struct MemoryView: View {
     @State private var editingDraft = ""
     @State private var copiedLabel: String?
     @State private var visibleLimit = 120
+    @State private var hoveredMenuTargetID: String?
+    @State private var openMenuTargetID: String?
 
     @State private var meshPopoverPresented = false
     @State private var meshAnchorHover = false
@@ -92,9 +130,23 @@ struct MemoryView: View {
 
     private var filteredEntries: [MemoryEntryItem] {
         let now = Date()
+        let timeBucket = last24hOnly ? Int(now.timeIntervalSinceReferenceDate / 60.0) : 0
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = MemoryFilterMemoCache.ListKey(
+            revision: memoryStore.entriesRevision,
+            scope: selectedScope,
+            bucket: bucketFilter,
+            last24hOnly: last24hOnly,
+            showInvalidated: showInvalidated,
+            node: nodeFilter,
+            query: trimmedQuery,
+            timeBucket: timeBucket
+        )
+        if filterCache.listKey == key {
+            return filterCache.listEntries
+        }
 
-        return memoryStore.entries.filter { entry in
+        let filtered = memoryStore.entries.filter { entry in
             if entry.deleted || entry.isArchived {
                 return false
             }
@@ -119,34 +171,36 @@ struct MemoryView: View {
                 return false
             }
 
-            if nodeFilter != .all && entry.host.lowercased() != nodeFilter.rawValue {
+            if nodeFilter != .all && entry.lowercasedHost != nodeFilter.rawValue {
                 return false
             }
 
-            if !trimmedQuery.isEmpty {
-                let haystack = [
-                    entry.text,
-                    entry.summary ?? "",
-                    entry.paths.joined(separator: " "),
-                    entry.supersededBy ?? "",
-                    entry.project,
-                    entry.host,
-                    entry.bucket.rawValue,
-                    entry.id,
-                    entry.taskRef ?? ""
-                ].joined(separator: " ").lowercased()
-                if !haystack.contains(trimmedQuery) {
-                    return false
-                }
+            if !trimmedQuery.isEmpty && !entry.searchHaystack.contains(trimmedQuery) {
+                return false
             }
 
             return true
         }
+        filterCache.listKey = key
+        filterCache.listEntries = filtered
+        return filtered
     }
 
     private var filteredEntriesForGraph: [MemoryEntryItem] {
         let now = Date()
-        return memoryStore.entries.filter { entry in
+        let timeBucket = last24hOnly ? Int(now.timeIntervalSinceReferenceDate / 60.0) : 0
+        let key = MemoryFilterMemoCache.GraphKey(
+            revision: memoryStore.entriesRevision,
+            bucket: bucketFilter,
+            last24hOnly: last24hOnly,
+            node: nodeFilter,
+            timeBucket: timeBucket
+        )
+        if filterCache.graphKey == key {
+            return filterCache.graphEntries
+        }
+
+        let filtered = memoryStore.entries.filter { entry in
             if entry.deleted || entry.isArchived || entry.isInvalidated {
                 return false
             }
@@ -156,16 +210,19 @@ struct MemoryView: View {
             if last24hOnly && !entry.isWithin24Hours(now: now) {
                 return false
             }
-            if nodeFilter != .all && entry.host.lowercased() != nodeFilter.rawValue {
+            if nodeFilter != .all && entry.lowercasedHost != nodeFilter.rawValue {
                 return false
             }
             return true
         }
+        filterCache.graphKey = key
+        filterCache.graphEntries = filtered
+        return filtered
     }
 
     private var pendingProposalsByCapsule: [String: Int] {
         var counts: [String: Int] = [:]
-        for prop in store.cruiseProposals where prop.status.lowercased() == "pending" {
+        for prop in domainStore.cruiseProposals where prop.status.lowercased() == "pending" {
             counts[prop.capsuleId, default: 0] += 1
         }
         return counts
@@ -173,11 +230,11 @@ struct MemoryView: View {
 
     private var activePreviewCapsule: MemoryCapsule? {
         if let id = previewCapsuleID,
-           let matched = store.capsules.first(where: { $0.id == id }) {
+           let matched = domainStore.capsules.first(where: { $0.id == id }) {
             return matched
         }
         if case .capsule(let id) = graphSelection,
-           let matched = store.capsules.first(where: { $0.id == id }) {
+           let matched = domainStore.capsules.first(where: { $0.id == id }) {
             return matched
         }
         return nil
@@ -250,6 +307,21 @@ struct MemoryView: View {
             }
             searchFocused = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+            if let targetID = hoveredMenuTargetID {
+                openMenuTargetID = targetID
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+            if openMenuTargetID != nil {
+                openMenuTargetID = nil
+            }
+        }
+        .onChange(of: editingEntryID) {
+            if editingEntryID != nil {
+                openMenuTargetID = nil
+            }
+        }
         .onChange(of: graphSelection) {
             if case .capsule(let id) = graphSelection {
                 previewCapsuleID = id
@@ -262,6 +334,9 @@ struct MemoryView: View {
         }
         .onChange(of: searchText) {
             visibleLimit = 120
+            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                graphSearchMatchCount = 0
+            }
             memoryStore.refreshPromptPreview(scope: selectedScope, query: searchText)
         }
     }
@@ -506,12 +581,7 @@ struct MemoryView: View {
             Spacer(minLength: 4)
 
             if canvasMode == .graph && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let matchCount = MemoryNeuralGraphModel.build(
-                    capsules: store.capsules,
-                    entries: filteredEntriesForGraph,
-                    settleIterations: 0
-                ).matchingNodeIDs(for: searchText).count
-                Text("高亮 \(matchCount) 个节点")
+                Text("高亮 \(graphSearchMatchCount) 个节点")
                     .font(DS.Font.mono(9.5, weight: .medium))
                     .foregroundStyle(DS.Palette.accent)
                     .padding(.horizontal, 8)
@@ -590,7 +660,7 @@ struct MemoryView: View {
 
     private var promptBudgetIndicator: some View {
         let totalActive = memoryStore.totalActiveCount
-        let capsuleCount = store.capsules.count
+        let capsuleCount = domainStore.capsules.count
 
         return Button {
             withAnimation(.easeInOut(duration: 0.18)) {
@@ -634,12 +704,17 @@ struct MemoryView: View {
                 } else {
                     VStack(spacing: 0) {
                         ForEach(visibleItems) { entry in
+                            let menuTargetID = "entry:\(entry.id)"
                             MemoryEntryRow(
                                 entry: entry,
                                 showScopeBadge: selectedScope == .all,
                                 isExpanded: expandedEntryID == entry.id,
                                 isEditing: editingEntryID == entry.id,
+                                isMenuOpen: openMenuTargetID == menuTargetID,
                                 editingDraft: $editingDraft,
+                                onMenuHoverChanged: { active in
+                                    updateHoveredMenuTarget(id: menuTargetID, active: active)
+                                },
                                 onToggleExpand: {
                                     expandedEntryID = (expandedEntryID == entry.id) ? nil : entry.id
                                 },
@@ -874,10 +949,10 @@ struct MemoryView: View {
 
         return ZStack(alignment: .trailing) {
             MemoryNeuralGraphView(
-                capsules: store.capsules,
+                capsules: domainStore.capsules,
                 entries: filteredEntriesForGraph,
                 pendingProposalsByCapsule: pendingProposalsByCapsule,
-                cruisingCapsuleIDs: store.cruiseRunningCapsules,
+                cruisingCapsuleIDs: domainStore.cruiseRunningCapsules,
                 searchText: searchText,
                 lastSyncDate: memoryStore.lastSyncDate,
                 selection: $graphSelection,
@@ -903,6 +978,11 @@ struct MemoryView: View {
                 },
                 onCopyText: { value, label in
                     copyValue(value, label: label)
+                },
+                onSearchMatchCountChanged: { count in
+                    if graphSearchMatchCount != count {
+                        graphSearchMatchCount = count
+                    }
                 }
             )
 
@@ -947,11 +1027,11 @@ struct MemoryView: View {
     private var skillsCanvas: some View {
         let capsulesToShow: [MemoryCapsule] = {   
             if let filterID = skillFilterCapsuleID {
-                return store.capsules.filter { $0.id == filterID }
+                return domainStore.capsules.filter { $0.id == filterID }
             }
-            return store.capsules
+            return domainStore.capsules
         }()
-        let totalSkills = store.capsules.reduce(0) { $0 + $1.effectiveSkills.count }
+        let totalSkills = domainStore.capsules.reduce(0) { $0 + $1.effectiveSkills.count }
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -966,7 +1046,7 @@ struct MemoryView: View {
                         ) {
                             skillFilterCapsuleID = nil
                         }
-                        ForEach(store.capsules) { cap in
+                        ForEach(domainStore.capsules) { cap in
                             skillCapsuleFilterPill(
                                 title: cap.name,
                                 countText: "\(cap.effectiveSkills.count)/\(MemoryCapsule.maxSkillsPerCapsule)",
@@ -1009,7 +1089,7 @@ struct MemoryView: View {
     private var inlineLearnSkillBar: some View {
         let targetName: String = {
             if learnTargetCapsuleID == "auto" { return "自动归类" }
-            return store.capsules.first(where: { $0.id == learnTargetCapsuleID })?.name ?? "自动归类"
+            return domainStore.capsules.first(where: { $0.id == learnTargetCapsuleID })?.name ?? "自动归类"
         }()
         let canSubmit = (!learnInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || learnAttachmentURL != nil)
             && !memoryStore.isLearningSkill
@@ -1018,9 +1098,9 @@ struct MemoryView: View {
             HStack(spacing: 8) {
                 Menu {
                     Button("自动归类") { learnTargetCapsuleID = "auto" }
-                    if !store.capsules.isEmpty {
+                    if !domainStore.capsules.isEmpty {
                         Divider()
-                        ForEach(store.capsules) { cap in
+                        ForEach(domainStore.capsules) { cap in
                             Button(cap.name) { learnTargetCapsuleID = cap.id }
                         }
                     }
@@ -1179,8 +1259,13 @@ struct MemoryView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(skills) { skill in
+                        let menuTargetID = "skill:\(capsule.id):\(skill.id)"
                         MemorySkillRow(
                             skill: skill,
+                            isMenuOpen: openMenuTargetID == menuTargetID,
+                            onMenuHoverChanged: { active in
+                                updateHoveredMenuTarget(id: menuTargetID, active: active)
+                            },
                             onCopy: {
                                 let text = skill.body.isEmpty ? skill.title : "\(skill.title)：\(skill.body)"
                                 copyValue(text, label: skill.title)
@@ -1350,7 +1435,7 @@ struct MemoryView: View {
                     capsulePreviewPill(title: "仅 Shared Memory (\(selectedScope.title))", selected: previewCapsuleID == nil) {
                         previewCapsuleID = nil
                     }
-                    ForEach(store.capsules) { cap in
+                    ForEach(domainStore.capsules) { cap in
                         capsulePreviewPill(title: cap.name, selected: activePreviewCapsule?.id == cap.id) {
                             previewCapsuleID = cap.id
                         }
@@ -1643,9 +1728,17 @@ struct MemoryView: View {
         }
     }
 
+    private func updateHoveredMenuTarget(id: String, active: Bool) {
+        if active {
+            hoveredMenuTargetID = id
+        } else if hoveredMenuTargetID == id {
+            hoveredMenuTargetID = nil
+        }
+    }
+
     private func adoptCruiseProposal(_ proposal: CruiseProposal) {
         let draft = store.stageAdoptedCruiseProposal(proposal)
-        _ = dispatch.applyAdoptedCruiseDraft(draft, capsules: store.capsules)
+        _ = dispatch.applyAdoptedCruiseDraft(draft, capsules: domainStore.capsules)
         workspace.openNewChat(placement: .currentPane)
         Task {
             await store.decideCruiseProposal(id: proposal.id, decision: "adopt")
@@ -1773,8 +1866,10 @@ private struct MemoryEntryRow: View {
     let showScopeBadge: Bool
     let isExpanded: Bool
     let isEditing: Bool
+    let isMenuOpen: Bool
     @Binding var editingDraft: String
 
+    let onMenuHoverChanged: (Bool) -> Void
     let onToggleExpand: () -> Void
     let onStartEdit: () -> Void
     let onSaveEdit: () -> Void
@@ -1789,7 +1884,6 @@ private struct MemoryEntryRow: View {
 
     @State private var hovering = false
     @State private var menuButtonHovering = false
-    @State private var isMenuOpen = false
 
     private var barColor: Color {
         if entry.isInvalidated {
@@ -1852,21 +1946,9 @@ private struct MemoryEntryRow: View {
         .opacity(entry.isInvalidated ? 0.76 : 1.0)
         .background((hovering || isMenuOpen) ? DS.Palette.hover : Color.clear)
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
-            if hovering || menuButtonHovering {
-                isMenuOpen = true
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
-            if isMenuOpen {
-                isMenuOpen = false
-            }
-        }
-        .onChange(of: isEditing) {
-            if isEditing {
-                isMenuOpen = false
-            }
+        .onHover {
+            hovering = $0
+            onMenuHoverChanged($0 || menuButtonHovering)
         }
         .onTapGesture {
             guard !isEditing else { return }
@@ -1982,7 +2064,10 @@ private struct MemoryEntryRow: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .onHover { menuButtonHovering = $0 }
+            .onHover {
+                menuButtonHovering = $0
+                onMenuHoverChanged(hovering || $0)
+            }
             .opacity(showActionMenu ? 1 : 0)
             .allowsHitTesting(showActionMenu)
             .help("更多操作")
@@ -2058,12 +2143,13 @@ private struct MemoryEntryRow: View {
 
 private struct MemorySkillRow: View {
     let skill: CapsuleSkill
+    let isMenuOpen: Bool
+    let onMenuHoverChanged: (Bool) -> Void
     let onCopy: () -> Void
     let onDelete: () -> Void
 
     @State private var hovering = false
     @State private var menuButtonHovering = false
-    @State private var isMenuOpen = false
 
     private var showActionMenu: Bool {
         hovering || menuButtonHovering || isMenuOpen
@@ -2157,7 +2243,10 @@ private struct MemorySkillRow: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .onHover { menuButtonHovering = $0 }
+                    .onHover {
+                        menuButtonHovering = $0
+                        onMenuHoverChanged(hovering || $0)
+                    }
                     .opacity(showActionMenu ? 1 : 0)
                     .allowsHitTesting(showActionMenu)
                 }
@@ -2169,12 +2258,9 @@ private struct MemorySkillRow: View {
         .padding(.vertical, 9)
         .background((hovering || isMenuOpen) ? DS.Palette.hover : Color.clear)
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
-            if hovering || menuButtonHovering { isMenuOpen = true }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
-            if isMenuOpen { isMenuOpen = false }
+        .onHover {
+            hovering = $0
+            onMenuHoverChanged($0 || menuButtonHovering)
         }
     }
 }

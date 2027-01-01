@@ -70,7 +70,6 @@ enum DS {
         static let listHeaderHeight: CGFloat = 40
         static let listGroupHeaderHeight: CGFloat = 32
         static let paginationHeight: CGFloat = 26
-        static let connectivityStripHeight: CGFloat = 28
         static let inspectorTabsHeight: CGFloat = 34
         static let sidebarItemHeight: CGFloat = 28
         static let sidebarRailWidth: CGFloat = 52

@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 
 struct MemoryCapsuleInspectorView: View {
-    @ObservedObject var store: MonitorStore
+    let store: MonitorStore
+    @ObservedObject private var domainStore: CapsuleCruiseStore
     @ObservedObject var memoryStore: MemoryStore
 
     let selection: MemoryGraphSelection
@@ -14,6 +15,33 @@ struct MemoryCapsuleInspectorView: View {
     let onOpenTask: (String) -> Void
     let onCopyText: (String, String) -> Void
     let onClose: () -> Void
+
+    init(
+        store: MonitorStore,
+        memoryStore: MemoryStore,
+        selection: MemoryGraphSelection,
+        sshAlias: String,
+        activeScope: MemoryScope,
+        searchText: String,
+        onSelectCapsule: @escaping (String) -> Void,
+        onAdoptProposal: @escaping (CruiseProposal) -> Void,
+        onOpenTask: @escaping (String) -> Void,
+        onCopyText: @escaping (String, String) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.store = store
+        _domainStore = ObservedObject(wrappedValue: store.domainStore)
+        _memoryStore = ObservedObject(wrappedValue: memoryStore)
+        self.selection = selection
+        self.sshAlias = sshAlias
+        self.activeScope = activeScope
+        self.searchText = searchText
+        self.onSelectCapsule = onSelectCapsule
+        self.onAdoptProposal = onAdoptProposal
+        self.onOpenTask = onOpenTask
+        self.onCopyText = onCopyText
+        self.onClose = onClose
+    }
 
     @State private var draftID = ""
     @State private var draftName = ""

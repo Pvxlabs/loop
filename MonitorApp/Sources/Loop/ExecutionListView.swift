@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-enum ListPopover { case archive, options }
+enum ListPopover { case options }
 
 /// Level 2 — the execution list. Header, grouped rows, pagination.
 struct ExecutionListView: View {

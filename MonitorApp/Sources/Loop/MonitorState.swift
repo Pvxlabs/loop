@@ -136,8 +136,30 @@ private struct ConversationThreadRecord {
     }
 }
 
+/// Low-frequency control-plane store for Memory Capsules, Cruise 2.0, and Routing Policy.
+/// Isolated from `MonitorStore`'s 2-second task/event polling so `MemoryView`,
+/// `MemoryCapsuleInspectorView`, and `CruiseView` incur zero redraws while background tasks run.
+@MainActor
+final class CapsuleCruiseStore: ObservableObject {
+    @Published fileprivate(set) var capsules: [MemoryCapsule] = MemoryCapsule.builtinDefaults
+    @Published fileprivate(set) var isMutatingCapsule = false
+    @Published fileprivate(set) var capsuleError: String? = nil
+    @Published fileprivate(set) var routingPolicy: RoutingPolicy = .defaultPolicy
+    @Published fileprivate(set) var routingPolicyError: String? = nil
+    @Published fileprivate(set) var cruiseConfig: CruiseConfig = .defaultConfig
+    @Published fileprivate(set) var cruiseProposals: [CruiseProposal] = []
+    @Published fileprivate(set) var cruiseLastRuns: [String: CruiseRunStatus] = [:]
+    @Published fileprivate(set) var cruiseRunningCapsules: Set<String> = []
+    @Published fileprivate(set) var cruiseActivated: Bool = false
+    @Published fileprivate(set) var cruiseError: String? = nil
+    @Published fileprivate(set) var learningProposalID: String? = nil
+    @Published fileprivate(set) var cruiseSkillFeedback: String? = nil
+    @Published fileprivate(set) var stagedCruiseDraft: AdoptedCruiseDraft? = nil
+}
+
 @MainActor
 final class MonitorStore: ObservableObject {
+    let domainStore = CapsuleCruiseStore()
     // Canonical pages
     @Published private(set) var active: [ObservedTask] = [] { didSet { bumpDataRevision() } }
     @Published private(set) var recent: [ObservedTask] = [] { didSet { bumpDataRevision() } }
@@ -177,22 +199,64 @@ final class MonitorStore: ObservableObject {
     /// True when the connected Observer persists archives (`/v1/archives`).
     @Published private(set) var archiveSyncActive = false { didSet { bumpDataRevision() } }
     /// Available Memory Capsules fetched from `GET /v1/capsules` (seeded with built-in defaults).
-    @Published private(set) var capsules: [MemoryCapsule] = MemoryCapsule.builtinDefaults
-    @Published private(set) var isMutatingCapsule = false
-    @Published private(set) var capsuleError: String? = nil
+    private(set) var capsules: [MemoryCapsule] {
+        get { domainStore.capsules }
+        set { domainStore.capsules = newValue }
+    }
+    private(set) var isMutatingCapsule: Bool {
+        get { domainStore.isMutatingCapsule }
+        set { domainStore.isMutatingCapsule = newValue }
+    }
+    private(set) var capsuleError: String? {
+        get { domainStore.capsuleError }
+        set { domainStore.capsuleError = newValue }
+    }
     /// Hot-reloadable control-plane model routing policy (`/v1/routing/policy`).
-    @Published private(set) var routingPolicy: RoutingPolicy = .defaultPolicy
-    @Published private(set) var routingPolicyError: String? = nil
+    private(set) var routingPolicy: RoutingPolicy {
+        get { domainStore.routingPolicy }
+        set { domainStore.routingPolicy = newValue }
+    }
+    private(set) var routingPolicyError: String? {
+        get { domainStore.routingPolicyError }
+        set { domainStore.routingPolicyError = newValue }
+    }
     /// Proactive Cruise configuration, proposals, and per-capsule run status (`/v1/cruise`).
-    @Published private(set) var cruiseConfig: CruiseConfig = .defaultConfig
-    @Published private(set) var cruiseProposals: [CruiseProposal] = []
-    @Published private(set) var cruiseLastRuns: [String: CruiseRunStatus] = [:]
-    @Published private(set) var cruiseRunningCapsules: Set<String> = []
-    @Published private(set) var cruiseActivated: Bool = false
-    @Published private(set) var cruiseError: String? = nil
-    @Published private(set) var learningProposalID: String? = nil
-    @Published private(set) var cruiseSkillFeedback: String? = nil
-    @Published private(set) var stagedCruiseDraft: AdoptedCruiseDraft? = nil
+    private(set) var cruiseConfig: CruiseConfig {
+        get { domainStore.cruiseConfig }
+        set { domainStore.cruiseConfig = newValue }
+    }
+    private(set) var cruiseProposals: [CruiseProposal] {
+        get { domainStore.cruiseProposals }
+        set { domainStore.cruiseProposals = newValue }
+    }
+    private(set) var cruiseLastRuns: [String: CruiseRunStatus] {
+        get { domainStore.cruiseLastRuns }
+        set { domainStore.cruiseLastRuns = newValue }
+    }
+    private(set) var cruiseRunningCapsules: Set<String> {
+        get { domainStore.cruiseRunningCapsules }
+        set { domainStore.cruiseRunningCapsules = newValue }
+    }
+    private(set) var cruiseActivated: Bool {
+        get { domainStore.cruiseActivated }
+        set { domainStore.cruiseActivated = newValue }
+    }
+    private(set) var cruiseError: String? {
+        get { domainStore.cruiseError }
+        set { domainStore.cruiseError = newValue }
+    }
+    private(set) var learningProposalID: String? {
+        get { domainStore.learningProposalID }
+        set { domainStore.learningProposalID = newValue }
+    }
+    private(set) var cruiseSkillFeedback: String? {
+        get { domainStore.cruiseSkillFeedback }
+        set { domainStore.cruiseSkillFeedback = newValue }
+    }
+    private(set) var stagedCruiseDraft: AdoptedCruiseDraft? {
+        get { domainStore.stagedCruiseDraft }
+        set { domainStore.stagedCruiseDraft = newValue }
+    }
     @Published private(set) var navigationHistory: [NavigationEntry] = []
     @Published private(set) var navigationIndex: Int?
     /// Distilled concise titles (~10 CJK chars) extracted from P620 task transcripts.
@@ -236,11 +300,11 @@ final class MonitorStore: ObservableObject {
     private var forceFullNextRefresh = true
     private var lastFullRefreshAt: Date?
     private var lastActivePollIdentities: Set<String> = []
-    private var seenLiveManagedTaskRefs: Set<String> = []
     private var titleExtractionTask: Task<Void, Never>?
     private var titleExtractionInFlight: Set<String> = []
     private var titleExtractionAttempts: [String: Date] = [:]
     private var turnMetaCancellable: AnyCancellable?
+    private var domainStoreCancellable: AnyCancellable?
     private var eventCursor: String?
     private var selectionToken = 0
     private var sourceToken = 0
@@ -309,6 +373,10 @@ final class MonitorStore: ObservableObject {
         }
         turnMetaCancellable = ConversationTurnStore.shared.$revision
             .dropFirst()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        domainStoreCancellable = domainStore.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
@@ -2111,7 +2179,6 @@ final class MonitorStore: ObservableObject {
         forceFullNextRefresh = true
         lastFullRefreshAt = nil
         lastActivePollIdentities.removeAll()
-        seenLiveManagedTaskRefs.removeAll()
         isRefreshing = false
         navigationHistory = []
         navigationIndex = nil
@@ -2381,38 +2448,6 @@ final class MonitorStore: ObservableObject {
                 objectWillChange.send()
             }
             reprojectObservations()
-        }
-    }
-
-    private func processAutoCallbacks(activeTasks: [ObservedTask], recentTasks: [ObservedTask]) {
-        for task in activeTasks where !task.isExternalSession && (task.state == "QUEUED" || task.state == "RUNNING") {
-            seenLiveManagedTaskRefs.insert(task.taskRef)
-        }
-        guard !recentTasks.isEmpty else { return }
-
-        let turnStore = ConversationTurnStore.shared
-        for task in recentTasks {
-            guard !task.isExternalSession,
-                  task.state == "COMPLETED" || task.state == "FAILED",
-                  seenLiveManagedTaskRefs.remove(task.taskRef) != nil else {
-                continue
-            }
-            let threadID = threadIdentity(for: task)
-            guard turnStore.isAutoCallbackEnabled(for: threadID),
-                  !turnStore.hasFiredAutoCallback(for: task.taskRef) else {
-                continue
-            }
-            turnStore.markAutoCallbackFired(for: task.taskRef)
-            let turns = conversationTurns(for: task)
-            GeminiDesktopBridge.handoff(
-                rootTitle: turns.first?.titleText ?? task.titleText,
-                latestTurn: task,
-                threadIdentity: threadID,
-                turnCount: max(turns.count, 1),
-                replyText: task.exactResult?.summary,
-                turns: turns,
-                autoSendOverride: true
-            )
         }
     }
 

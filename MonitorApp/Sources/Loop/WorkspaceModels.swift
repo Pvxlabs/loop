@@ -579,6 +579,19 @@ final class WorkspaceStore: ObservableObject {
         reconcileSidebarForLayout()
     }
 
+    /// Chrome-style `⌘1..⌘9` tab selection: `1..8` selects the corresponding 1-based tab index
+    /// when within bounds; `9` always selects the rightmost tab.
+    func selectTabByShortcutIndex(_ shortcutNumber: Int) {
+        guard !tabs.isEmpty, (1...9).contains(shortcutNumber) else { return }
+        if shortcutNumber == 9 {
+            selectTabAndSyncSettings(tabs[tabs.count - 1].id)
+            return
+        }
+        let targetIdx = shortcutNumber - 1
+        guard targetIdx < tabs.count else { return }
+        selectTabAndSyncSettings(tabs[targetIdx].id)
+    }
+
     /// Reorders `id` to `targetIndex` atomically in a single `@Published` assignment
     /// so observers never see an intermediate array with the dragged tab temporarily removed.
     func moveTab(id: UUID, toIndex targetIndex: Int) {
