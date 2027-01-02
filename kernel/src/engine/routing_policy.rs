@@ -1001,16 +1001,12 @@ pub fn load_for_db(db_path: &Path) -> RoutingPolicy {
 }
 
 pub fn load_default() -> RoutingPolicy {
+    // Isolate unit tests from host daemon LOOP_ENGINE_DB / LOOP_MEMORY_DIR env vars
+    // injected into Loop agent tmux sessions unless LOOP_ROUTING_POLICY_DIR is set.
     #[cfg(test)]
     if std::env::var_os("LOOP_ROUTING_POLICY_DIR")
         .filter(|v| !v.is_empty())
         .is_none()
-        && std::env::var_os("LOOP_ENGINE_DB")
-            .filter(|v| !v.is_empty())
-            .is_none()
-        && std::env::var_os("LOOP_MEMORY_DIR")
-            .filter(|v| !v.is_empty())
-            .is_none()
     {
         return RoutingPolicy::default();
     }

@@ -5,9 +5,26 @@ ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$ROOT"
 
 echo "[check] 1/4 rustfmt --check (changed .rs files only)"
-CHANGED_RS="$(git status --porcelain | awk '{print $NF}' | grep -E '\.rs$' | while read -r f; do [ -f "$f" ] && echo "$f"; done || true)"
-if [ -n "$CHANGED_RS" ]; then
-  echo "$CHANGED_RS" | xargs rustfmt --edition 2024 --check
+CHANGED_RS_FILES=()
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  while IFS= read -r -d '' f; do
+    if [ -f "$f" ]; then
+      CHANGED_RS_FILES+=("$f")
+    fi
+  done < <(
+    {
+      if git rev-parse --verify HEAD >/dev/null 2>&1; then
+        git diff --name-only -z HEAD -- '*.rs'
+      else
+        git diff --name-only -z -- '*.rs'
+      fi
+      git diff --cached --name-only -z -- '*.rs'
+      git ls-files --others --exclude-standard -z -- '*.rs'
+    } | LC_ALL=C sort -zu
+  )
+fi
+if [ "${#CHANGED_RS_FILES[@]}" -gt 0 ]; then
+  rustfmt --edition 2024 --check "${CHANGED_RS_FILES[@]}"
 else
   echo "  (no changed .rs files, skipped)"
 fi
@@ -27,10 +44,12 @@ cargo run --quiet --locked --manifest-path kernel/Cargo.toml --bin loop-source-a
 
 if [ "$(uname -s)" = "Linux" ]; then
   echo "[check] 4/4 cargo test --lib (kernel full unit tests on Linux)"
-  cargo test --locked --manifest-path kernel/Cargo.toml --lib
+  env -u LOOP_ENGINE_DB -u LOOP_MEMORY_DIR -u LOOP_CAPSULES_DIR -u LOOP_CRUISE_DIR -u LOOP_ROUTING_POLICY_DIR \
+    cargo test --locked --manifest-path kernel/Cargo.toml --lib
 else
   echo "[check] 4/4 cargo test --lib (kernel unit tests on macOS, skipping 4 Linux-only/private-var tests)"
-  cargo test --locked --manifest-path kernel/Cargo.toml --lib -- \
+  env -u LOOP_ENGINE_DB -u LOOP_MEMORY_DIR -u LOOP_CAPSULES_DIR -u LOOP_CRUISE_DIR -u LOOP_ROUTING_POLICY_DIR \
+    cargo test --locked --manifest-path kernel/Cargo.toml --lib -- \
     --skip authority_store::writer_lock_regression::closed_store_releases_writer_lock_while_unrelated_child_keeps_inherited_fd \
     --skip host_executor::tests::all_34_command_vectors_match_retired_python \
     --skip runtime_config::native::tests::existing_link_parent_precedes_lexical_parent_and_missing_suffix \
