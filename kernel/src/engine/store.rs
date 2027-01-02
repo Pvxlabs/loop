@@ -3751,11 +3751,14 @@ impl Store {
             })
             .unwrap_or_default();
 
-        let (already_settled, expanded_memory_ids, expanded_skill_ids, has_pass_exp, has_nogo_exp) = {
-            let Ok(conn) = self.lock() else {
+        let (expanded_memory_ids, expanded_skill_ids, polarity, settled_seq) = {
+            let Ok(mut conn) = self.lock() else {
                 return;
             };
-            let settled_exists = conn
+            let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+                return;
+            };
+            let settled_exists = tx
                 .query_row(
                     "SELECT 1 FROM events WHERE task_ref = ?1 AND execution_ref = ?2 \
                      AND kind = 'memory.settled' LIMIT 1",
@@ -3764,102 +3767,115 @@ impl Store {
                 )
                 .is_ok();
             if settled_exists {
-                (true, Vec::new(), Vec::new(), false, false)
-            } else {
-                let is_first_attempt = conn
-                    .query_row(
-                        "SELECT attempt FROM executions WHERE execution_ref = ?1",
-                        params![execution_ref],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(1)
-                    <= 1;
-                let mut exp_mem = Vec::new();
-                let mut exp_skill = inlined_skill_ids;
-                let expand_sql = if is_first_attempt {
-                    "SELECT payload FROM events WHERE task_ref = ?1 AND kind = 'memory.expanded' \
-                     AND (execution_ref IS NULL OR execution_ref = ?2) ORDER BY seq ASC"
-                } else {
-                    "SELECT payload FROM events WHERE task_ref = ?1 AND kind = 'memory.expanded' \
-                     AND execution_ref = ?2 ORDER BY seq ASC"
-                };
-                if let Ok(mut stmt) = conn.prepare(expand_sql)
-                    && let Ok(rows) =
-                        stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
-                {
-                    for raw in rows.flatten() {
-                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(arr) =
-                                val.get("expanded_memory_ids").and_then(Value::as_array)
-                            {
-                                for v in arr.iter().filter_map(Value::as_str) {
-                                    if !exp_mem.iter().any(|e| e == v) {
-                                        exp_mem.push(v.to_owned());
-                                    }
-                                }
-                            }
-                            if let Some(arr) =
-                                val.get("expanded_skill_ids").and_then(Value::as_array)
-                            {
-                                for v in arr.iter().filter_map(Value::as_str) {
-                                    if !exp_skill.iter().any(|e| e == v) {
-                                        exp_skill.push(v.to_owned());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut pass = false;
-                let mut nogo = false;
-                let exp_sql = if is_first_attempt {
-                    "SELECT e.verdict FROM experiments e \
-                     LEFT JOIN task_jobs j ON j.job_ref = e.job_ref \
-                     WHERE e.task_ref = ?1 AND (j.execution_ref IS NULL OR j.execution_ref = ?2)"
-                } else {
-                    "SELECT e.verdict FROM experiments e \
-                     JOIN task_jobs j ON j.job_ref = e.job_ref \
-                     WHERE e.task_ref = ?1 AND j.execution_ref = ?2"
-                };
-                if let Ok(mut stmt) = conn.prepare(exp_sql)
-                    && let Ok(rows) =
-                        stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
-                {
-                    for verdict in rows.flatten() {
-                        match verdict.as_str() {
-                            "PASS" => pass = true,
-                            "NO_GO" => nogo = true,
-                            _ => {}
-                        }
-                    }
-                }
-                (false, exp_mem, exp_skill, pass, nogo)
+                return;
             }
-        };
-        if already_settled {
-            return;
-        }
+            let is_first_attempt = tx
+                .query_row(
+                    "SELECT attempt FROM executions WHERE execution_ref = ?1",
+                    params![execution_ref],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(1)
+                <= 1;
+            let mut exp_mem = Vec::new();
+            let mut exp_skill = inlined_skill_ids;
+            let expand_sql = if is_first_attempt {
+                "SELECT payload FROM events WHERE task_ref = ?1 AND kind = 'memory.expanded' \
+                 AND (execution_ref IS NULL OR execution_ref = ?2) ORDER BY seq ASC"
+            } else {
+                "SELECT payload FROM events WHERE task_ref = ?1 AND kind = 'memory.expanded' \
+                 AND execution_ref = ?2 ORDER BY seq ASC"
+            };
+            if let Ok(mut stmt) = tx.prepare(expand_sql)
+                && let Ok(rows) =
+                    stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
+            {
+                for raw in rows.flatten() {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(arr) = val.get("expanded_memory_ids").and_then(Value::as_array)
+                        {
+                            for v in arr.iter().filter_map(Value::as_str) {
+                                if !exp_mem.iter().any(|e| e == v) {
+                                    exp_mem.push(v.to_owned());
+                                }
+                            }
+                        }
+                        if let Some(arr) = val.get("expanded_skill_ids").and_then(Value::as_array) {
+                            for v in arr.iter().filter_map(Value::as_str) {
+                                if !exp_skill.iter().any(|e| e == v) {
+                                    exp_skill.push(v.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
-        let polarity = if finish_state == model::TASK_CANCELLED {
-            crate::engine::memory::OutcomePolarity::Neutral
-        } else if has_nogo_exp || finish_state == model::TASK_FAILED {
-            crate::engine::memory::OutcomePolarity::Negative(1)
-        } else if has_pass_exp {
-            crate::engine::memory::OutcomePolarity::Positive(3)
-        } else if finish_state == model::TASK_COMPLETED {
-            crate::engine::memory::OutcomePolarity::Positive(2)
-        } else {
-            crate::engine::memory::OutcomePolarity::Neutral
+            let mut pass = false;
+            let mut nogo = false;
+            let exp_sql = if is_first_attempt {
+                "SELECT e.verdict FROM experiments e \
+                 LEFT JOIN task_jobs j ON j.job_ref = e.job_ref \
+                 WHERE e.task_ref = ?1 AND (j.execution_ref IS NULL OR j.execution_ref = ?2)"
+            } else {
+                "SELECT e.verdict FROM experiments e \
+                 JOIN task_jobs j ON j.job_ref = e.job_ref \
+                 WHERE e.task_ref = ?1 AND j.execution_ref = ?2"
+            };
+            if let Ok(mut stmt) = tx.prepare(exp_sql)
+                && let Ok(rows) =
+                    stmt.query_map(params![task_ref, execution_ref], |r| r.get::<_, String>(0))
+            {
+                for verdict in rows.flatten() {
+                    match verdict.as_str() {
+                        "PASS" => pass = true,
+                        "NO_GO" => nogo = true,
+                        _ => {}
+                    }
+                }
+            }
+
+            let polarity = if finish_state == model::TASK_CANCELLED {
+                crate::engine::memory::OutcomePolarity::Neutral
+            } else if nogo || finish_state == model::TASK_FAILED {
+                crate::engine::memory::OutcomePolarity::Negative(1)
+            } else if pass {
+                crate::engine::memory::OutcomePolarity::Positive(3)
+            } else if finish_state == model::TASK_COMPLETED {
+                crate::engine::memory::OutcomePolarity::Positive(2)
+            } else {
+                crate::engine::memory::OutcomePolarity::Neutral
+            };
+
+            let Ok(settled_seq) = insert_event(
+                &tx,
+                task_ref,
+                Some(execution_ref),
+                "memory.settled",
+                "exact",
+                None,
+                &json!({
+                    "execution_ref": execution_ref,
+                    "polarity_delta": polarity.delta(),
+                    "expanded_memory_count": exp_mem.len(),
+                    "skill_count": exp_skill.len(),
+                }),
+            ) else {
+                return;
+            };
+            let _ = prune_one_task_events(&tx, task_ref);
+            if tx.commit().is_err() {
+                return;
+            }
+            (exp_mem, exp_skill, polarity, settled_seq)
         };
 
         let mem_root = crate::engine::memory::memory_root_for_db(&self.path);
         let cap_root = crate::engine::capsules::capsules_root_for_db(&self.path);
-        if !exposed_memory_ids.is_empty()
+        if (!exposed_memory_ids.is_empty()
             || !expanded_memory_ids.is_empty()
-            || !expanded_skill_ids.is_empty()
-        {
-            if crate::engine::memory::settle_task_memory_feedback(
+            || !expanded_skill_ids.is_empty())
+            && crate::engine::memory::settle_task_memory_feedback(
                 &mem_root,
                 &cap_root,
                 task.capsule_id.as_deref(),
@@ -3868,22 +3884,12 @@ impl Store {
                 &expanded_skill_ids,
                 polarity,
             )
-            .is_ok()
-            {
-                let _ = self.append_event(
-                    task_ref,
-                    Some(execution_ref),
-                    "memory.settled",
-                    "exact",
-                    None,
-                    &json!({
-                        "execution_ref": execution_ref,
-                        "polarity_delta": polarity.delta(),
-                        "expanded_memory_count": expanded_memory_ids.len(),
-                        "skill_count": expanded_skill_ids.len(),
-                    }),
-                );
+            .is_err()
+        {
+            if let Ok(conn) = self.lock() {
+                let _ = conn.execute("DELETE FROM events WHERE seq = ?1", params![settled_seq]);
             }
+            return;
         }
 
         let is_read_only = crate::engine::tmux_runner::is_read_only_task(Some(self), &task);
@@ -9266,5 +9272,278 @@ value = 0.0
             CancelOutcome::Terminal
         );
         assert!(test_hook::take(&task.task_ref).is_empty());
+    }
+
+    #[test]
+    fn settle_memory_and_capsule_ledger_is_idempotent_across_repeat_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("settle_idempotent.sqlite3");
+        let store = Store::open(&db_path).unwrap().with_host("imac");
+        let mem_root = crate::engine::memory::memory_root_for_db(store.path());
+        let cap_root = crate::engine::capsules::capsules_root_for_db(store.path());
+        crate::engine::capsules::ensure_builtin_capsules(&cap_root).unwrap();
+
+        let ws = dir.path().join("loop");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let m_expanded = crate::engine::memory::append_entry_with_meta(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_idem_seed_1"),
+            "Store::settle_memory_and_capsule_ledger 必须在单事务内原子写入 memory.settled",
+            Some("原子结算哨兵约束"),
+            vec!["kernel/src/engine/store.rs".into()],
+        )
+        .unwrap();
+        let m_ignored = crate::engine::memory::append_entry_with_meta(
+            &mem_root,
+            Some("loop"),
+            "decisions",
+            "imac",
+            Some("tsk_idem_seed_2"),
+            "MonitorApp 侧边栏胶囊芯片保持中性色层级",
+            Some("胶囊芯片视觉规范"),
+            vec!["MonitorApp/**".into()],
+        )
+        .unwrap();
+
+        let task = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "修改 kernel/src/engine/store.rs 原子结算逻辑并检查 MonitorApp 展示".into(),
+                title: Some("原子结算幂等测试".into()),
+                project: Some("loop".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("loop-dev".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+
+        let queued = store
+            .latest_event_payload(&task.task_ref, "task.queued")
+            .unwrap()
+            .unwrap();
+        let exposed: Vec<String> = queued["exposed_memory_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        assert!(exposed.contains(&m_expanded.id));
+        assert!(exposed.contains(&m_ignored.id));
+
+        let exec_ref = "exe_settle_idem_1";
+        assert!(store.claim(&task.task_ref, exec_ref).unwrap());
+        store
+            .append_event(
+                &task.task_ref,
+                Some(exec_ref),
+                "memory.expanded",
+                "exact",
+                None,
+                &json!({
+                    "requested_ids": [format!("m:{}", m_expanded.id)],
+                    "expanded_memory_ids": [m_expanded.id],
+                    "expanded_skill_ids": [],
+                    "not_found": [],
+                }),
+            )
+            .unwrap();
+
+        store
+            .finish(
+                &task.task_ref,
+                exec_ref,
+                Finish {
+                    state: model::TASK_COMPLETED,
+                    result_status: Some("PASS".into()),
+                    result_text: Some("首次终态结算完成".into()),
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+
+        // Immediate repeat settlement (both direct and via finish) must be no-ops.
+        store.settle_memory_and_capsule_ledger(
+            &task.task_ref,
+            exec_ref,
+            model::TASK_COMPLETED,
+            Some("首次终态结算完成"),
+        );
+
+        // Exceed MANAGED_EVENT_PER_TASK and prune; protected `memory.settled` must survive.
+        for i in 0..(MANAGED_EVENT_PER_TASK + 25) {
+            store
+                .append_event(
+                    &task.task_ref,
+                    Some(exec_ref),
+                    "provider.assistant.message",
+                    "exact",
+                    None,
+                    &json!({"step": i}),
+                )
+                .unwrap();
+        }
+        assert!(store.prune_managed_events().unwrap() > 0);
+
+        store
+            .finish(
+                &task.task_ref,
+                exec_ref,
+                Finish {
+                    state: model::TASK_COMPLETED,
+                    result_status: Some("PASS".into()),
+                    result_text: Some("裁剪后重复 finish".into()),
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+        store.settle_memory_and_capsule_ledger(
+            &task.task_ref,
+            exec_ref,
+            model::TASK_COMPLETED,
+            Some("裁剪后再次直接结算"),
+        );
+
+        let entries = crate::engine::memory::read_entries(&mem_root, Some("loop"), None, None, 10);
+        let refreshed_exp = entries.iter().find(|e| e.id == m_expanded.id).unwrap();
+        let refreshed_ign = entries.iter().find(|e| e.id == m_ignored.id).unwrap();
+        assert_eq!(refreshed_exp.utility, 2);
+        assert_eq!(refreshed_exp.exposures, 0);
+        assert!(refreshed_exp.expansions >= 1);
+        assert_eq!(refreshed_ign.utility, 0);
+        assert_eq!(refreshed_ign.exposures, 1);
+
+        let settled_count: i64 = {
+            let conn = store.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE task_ref = ?1 AND execution_ref = ?2 \
+                 AND kind = 'memory.settled'",
+                params![task.task_ref, exec_ref],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(settled_count, 1);
+
+        let ledger = crate::engine::capsules::load_capsule_ledger(&cap_root, "loop-dev")
+            .unwrap()
+            .expect("capsule ledger created on finish");
+        assert_eq!(ledger.verified_artifacts.len(), 1);
+    }
+
+    #[test]
+    fn settle_empty_memory_and_skills_writes_sentinel_and_prevents_duplicate_capsule_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("settle_empty_sentinel.sqlite3");
+        let store = Store::open(&db_path).unwrap().with_host("imac");
+        let cap_root = crate::engine::capsules::capsules_root_for_db(store.path());
+
+        let empty_cap = crate::engine::capsules::MemoryCapsule {
+            id: "empty-ledger-cap".into(),
+            name: "Empty Ledger Capsule".into(),
+            icon: "circle".into(),
+            origin: crate::engine::capsules::CapsuleOrigin::Custom,
+            description: "Test capsule with zero skills".into(),
+            repos: Vec::new(),
+            memory_projects: Vec::new(),
+            mcps: Vec::new(),
+            skills_and_runbooks: Vec::new(),
+            routing_hint: String::new(),
+            keywords: Vec::new(),
+            use_count: 0,
+            updated_at: model::now(),
+            preference_signals: Default::default(),
+            external_sources: Vec::new(),
+            learned_skills: Vec::new(),
+        };
+        crate::engine::capsules::save_capsule(&cap_root, &empty_cap).unwrap();
+
+        let ws = dir.path().join("empty_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let task = store
+            .submit(SubmitRequest {
+                provider: "agy".into(),
+                workspace: ws.to_string_lossy().into_owned(),
+                prompt: "无记忆与技能的普通任务".into(),
+                title: Some("空记忆哨兵幂等".into()),
+                project: Some("empty_proj".into()),
+                model: None,
+                parent_task_id: None,
+                execution_mode: Some("stdio".into()),
+                tmux_tag: None,
+                continue_session: false,
+                capsule_id: Some("empty-ledger-cap".into()),
+                callback_chat: None,
+            })
+            .unwrap();
+
+        let queued = store
+            .latest_event_payload(&task.task_ref, "task.queued")
+            .unwrap()
+            .unwrap();
+        assert!(queued["exposed_memory_ids"].as_array().unwrap().is_empty());
+        assert!(queued["inlined_skill_ids"].as_array().unwrap().is_empty());
+
+        let exec_ref = "exe_empty_sentinel_1";
+        assert!(store.claim(&task.task_ref, exec_ref).unwrap());
+        store
+            .finish(
+                &task.task_ref,
+                exec_ref,
+                Finish {
+                    state: model::TASK_COMPLETED,
+                    result_status: Some("PASS".into()),
+                    result_text: Some("空列表终态完成".into()),
+                    error_code: None,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+
+        // Sentinel must be recorded even when exposed/expanded memory and skills are all empty.
+        let settled_payload = store
+            .latest_event_payload(&task.task_ref, "memory.settled")
+            .unwrap()
+            .expect("memory.settled sentinel must exist for empty memory/skill settlement");
+        assert_eq!(settled_payload["execution_ref"], exec_ref);
+        assert_eq!(settled_payload["expanded_memory_count"], 0);
+        assert_eq!(settled_payload["skill_count"], 0);
+
+        // Repeat settlement must not append a duplicate CapsuleLedger artifact or second sentinel.
+        store.settle_memory_and_capsule_ledger(
+            &task.task_ref,
+            exec_ref,
+            model::TASK_COMPLETED,
+            Some("空列表重复结算"),
+        );
+
+        let settled_count: i64 = {
+            let conn = store.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE task_ref = ?1 AND execution_ref = ?2 \
+                 AND kind = 'memory.settled'",
+                params![task.task_ref, exec_ref],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(settled_count, 1);
+
+        let ledger = crate::engine::capsules::load_capsule_ledger(&cap_root, "empty-ledger-cap")
+            .unwrap()
+            .expect("capsule ledger created on first finish");
+        assert_eq!(ledger.verified_artifacts.len(), 1);
+        assert_eq!(ledger.verified_artifacts[0], "空列表终态完成");
     }
 }
